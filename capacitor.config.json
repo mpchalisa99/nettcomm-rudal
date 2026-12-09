@@ -1,0 +1,31 @@
+{
+  "appId": "id.tniau.subdisrudal.tacticalptt",
+  "appName": "TACTICAL NET-COMM SUBDISRUDAL",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true,
+    "allowNavigation": [
+      "127.0.0.1",
+      "localhost",
+      "192.168.*",
+      "10.*",
+      "172.*"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false,
+    "backgroundColor": "#021024"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 800,
+      "backgroundColor": "#021024",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": false
+    }
+  }
+}
