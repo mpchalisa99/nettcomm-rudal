@@ -100,10 +100,14 @@ export function getOrCreateCompatibleAudioContext(
       if (!AudioCtxClass) return null;
 
       try {
-        ctx = new AudioCtxClass({ latencyHint: 'interactive' });
+        ctx = new AudioCtxClass({ latencyHint: 'interactive', sampleRate: 16000 });
       } catch {
-        // Fallback for older iOS Safari / HarmonyOS WebViews that reject AudioContextOptions
-        ctx = new AudioCtxClass();
+        try {
+          ctx = new AudioCtxClass({ latencyHint: 'interactive' });
+        } catch {
+          // Fallback for older iOS Safari / HarmonyOS WebViews that reject AudioContextOptions
+          ctx = new AudioCtxClass();
+        }
       }
 
       // Auto-recover when iOS Safari or Android Chrome puts AudioContext into 'suspended' or 'interrupted' state

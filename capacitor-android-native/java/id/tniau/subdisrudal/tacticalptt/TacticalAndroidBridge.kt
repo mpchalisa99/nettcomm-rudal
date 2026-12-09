@@ -407,6 +407,7 @@ class TacticalAndroidBridge(private val context: Context) {
             wsClients.add(session)
 
             val fragmentedBuffer = ByteArrayOutputStream()
+            var fragmentedOpcode = 0x1
             while (isRunning.get() && !socket.isClosed) {
                 val frame = readWebSocketFrame(input) ?: break
                 when (frame.opcode) {
@@ -420,15 +421,20 @@ class TacticalAndroidBridge(private val context: Context) {
                     0xA -> { // Pong
                         // Ignore
                     }
-                    0x1, 0x0 -> { // Text or Continuation
+                    0x1, 0x2, 0x0 -> { // Text, Binary, or Continuation
+                        if (frame.opcode != 0x0) {
+                            fragmentedOpcode = frame.opcode
+                        }
                         fragmentedBuffer.write(frame.payload)
                         if (frame.fin) {
-                            val textMessage = String(
-                                fragmentedBuffer.toByteArray(),
-                                StandardCharsets.UTF_8
-                            )
+                            val fullBytes = fragmentedBuffer.toByteArray()
                             fragmentedBuffer.reset()
-                            broadcastToOtherClients(session, textMessage)
+                            if (fragmentedOpcode == 0x2) {
+                                broadcastBinaryToOtherClients(session, fullBytes)
+                            } else {
+                                val textMessage = String(fullBytes, StandardCharsets.UTF_8)
+                                broadcastToOtherClients(session, textMessage)
+                            }
                         }
                     }
                 }
@@ -453,6 +459,17 @@ class TacticalAndroidBridge(private val context: Context) {
         for (client in wsClients) {
             if (client !== sender) {
                 if (!client.sendTextFrame(bytes)) {
+                    wsClients.remove(client)
+                    client.close()
+                }
+            }
+        }
+    }
+
+    private fun broadcastBinaryToOtherClients(sender: WsClientSession, payload: ByteArray) {
+        for (client in wsClients) {
+            if (client !== sender) {
+                if (!client.sendBinaryFrame(payload)) {
                     wsClients.remove(client)
                     client.close()
                 }
@@ -561,6 +578,8 @@ class TacticalAndroidBridge(private val context: Context) {
         private val writeLock = Any()
 
         fun sendTextFrame(payload: ByteArray): Boolean = sendFrame(0x1, payload)
+
+        fun sendBinaryFrame(payload: ByteArray): Boolean = sendFrame(0x2, payload)
 
         fun sendControlFrame(opcode: Int, payload: ByteArray): Boolean = sendFrame(opcode, payload)
 

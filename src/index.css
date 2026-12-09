@@ -149,21 +149,3 @@
     opacity: 0;
   }
 }
-
-.petir-bolt-red-flash {
-  animation: petirBoltRedFlash 1.1s ease-in-out infinite;
-  will-change: opacity, filter, transform;
-}
-
-@keyframes petirBoltRedFlash {
-  0%, 100% {
-    opacity: 0.25;
-    transform: scale(0.98);
-    filter: drop-shadow(0 0 2px rgba(239, 68, 68, 0.55));
-  }
-  45%, 55% {
-    opacity: 1;
-    transform: scale(1.03);
-    filter: drop-shadow(0 0 9px rgba(255, 45, 45, 0.98)) drop-shadow(0 0 18px rgba(239, 68, 68, 0.85));
-  }
-}

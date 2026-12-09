@@ -137,7 +137,7 @@ export interface StarWebRtcMeshCallbacks {
   sendSignal: (env: OfflineRtcSignalEnvelope) => void;
   onDataChannelOpen: (remoteId: string, dc: RTCDataChannel) => void;
   onDataChannelClose: (remoteId: string) => void;
-  onDataChannelMessage: (remoteId: string, rawJson: string) => void;
+  onDataChannelMessage: (remoteId: string, rawData: string | ArrayBuffer) => void;
   onCapacityFull?: (maxClients: number) => void;
 }
 
@@ -328,12 +328,26 @@ export class OfflineStarWebRtcManager {
   }
 
   private attachDataChannel(remoteId: string, dc: RTCDataChannel): void {
+    dc.binaryType = 'arraybuffer';
     this.channels.set(remoteId, dc);
     dc.onopen = () => {
       this.callbacks.onDataChannelOpen(remoteId, dc);
     };
     dc.onmessage = (ev) => {
-      this.callbacks.onDataChannelMessage(remoteId, String(ev.data));
+      if (ev.data instanceof ArrayBuffer) {
+        this.callbacks.onDataChannelMessage(remoteId, ev.data);
+      } else if (ArrayBuffer.isView(ev.data)) {
+        const view = ev.data as ArrayBufferView;
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+        this.callbacks.onDataChannelMessage(remoteId, copy.buffer);
+      } else if (ev.data instanceof Blob) {
+        ev.data.arrayBuffer().then((buf) => {
+          this.callbacks.onDataChannelMessage(remoteId, buf);
+        }).catch(() => {});
+      } else {
+        this.callbacks.onDataChannelMessage(remoteId, String(ev.data));
+      }
     };
     dc.onclose = () => {
       if (this.channels.get(remoteId) === dc) {

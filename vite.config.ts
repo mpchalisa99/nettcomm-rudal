@@ -11,7 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'prompt',
-        includeAssets: ['app-icon.png', 'icon-192.png', 'icon-512.png', 'logo-swabuana.png', 'logo-petir.png', 'logo-petir-red-bolt.png'],
+        includeAssets: ['app-icon.png', 'icon-192.png', 'icon-512.png', 'logo-swabuana.png', 'logo-petir.png', 'tactical-audio-worklet.js'],
         manifest: {
           id: '/',
           name: 'TACTICAL NET-COMM SUBDISRUDAL',

@@ -23,7 +23,6 @@ import {
 } from '../utils/androidBridge';
 import { MAX_STAR_CLIENTS } from '../utils/hybridSignaling';
 import { PASSCODE_HARIAN, deriveLocalPasscodeFingerprint } from '../utils/tacticalCrypto';
-import { LogoPetirBadge } from './LogoPetirBadge';
 
 interface TacticalAuthScreenProps {
   connectionMode: ConnectionMode;
@@ -89,19 +88,6 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   const nativeBridgeReady = hasAndroidBridge();
   const [showManualIpInput, setShowManualIpInput] = useState<boolean>(!nativeBridgeReady);
   const [localKeyFingerprint, setLocalKeyFingerprint] = useState<string>('MENUNGGU');
-  const [isDeviceOnline, setIsDeviceOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : false
-  );
-
-  useEffect(() => {
-    const syncOnline = () => setIsDeviceOnline(navigator.onLine);
-    window.addEventListener('online', syncOnline);
-    window.addEventListener('offline', syncOnline);
-    return () => {
-      window.removeEventListener('online', syncOnline);
-      window.removeEventListener('offline', syncOnline);
-    };
-  }, []);
 
   const isOffline = connectionMode === 'OFFLINE_HOTSPOT';
   const effectivePasscode = isPasscodeAuthenticated ? PASSCODE_HARIAN : passcodeInput;
@@ -142,9 +128,10 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 </span>
               </h1>
             </div>
-            <LogoPetirBadge
-              isOnlineActive={!isOffline && isDeviceOnline}
-              className="w-10 h-10 sm:w-12 sm:h-12"
+            <img
+              src="/logo-petir.png"
+              alt="Logo Petir Komlek"
+              className="w-10 h-10 sm:w-12 sm:h-12 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(96,165,250,0.65)]"
             />
           </div>
 
