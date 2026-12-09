@@ -386,18 +386,18 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
   const initialSnap = liveAudioMeterStore.getSnapshot();
 
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-0.5">
       <div className="flex items-center justify-between gap-2">
         <span
           title="Ambang Batas Sensitivitas VOX (Tenang 20%, Ramai 50%, Angin 80%)"
-          className="font-telemetry text-[12px] font-bold text-cyan-100 shrink-0"
+          className="font-telemetry text-[11px] font-bold text-cyan-100 shrink-0"
         >
-          THRESHOLD: <strong className="text-[#60a5fa] text-[13px]">{voxThreshold}%</strong>
+          THRESHOLD: <strong className="text-[#00E5FF] text-[12px]">{voxThreshold}%</strong>
         </span>
 
         <span
           ref={statusTextRef}
-          className="font-telemetry text-[11px] font-bold text-cyan-100/95 shrink-0 text-right"
+          className="font-telemetry text-[10.5px] font-bold text-cyan-100/95 shrink-0 text-right"
         >
           {isPttLocked
             ? `LOCKED (${activeLockSpeaker})`
@@ -407,13 +407,13 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
         </span>
       </div>
 
-      <div className="relative w-full h-6 flex items-center">
+      <div className="relative w-full h-5 flex items-center">
         {/* Track Background + Live Vocal Level Bar */}
-        <div className="w-full h-3 rounded-full bg-[#021220] border border-cyan-400/50 overflow-hidden relative">
+        <div className="w-full h-2.5 rounded-full bg-[#061022] border border-[#00E5FF]/45 overflow-hidden relative">
           <div
             ref={barFillRef}
             style={{ width: `${Math.min(100, initialSnap.voxInputLevel)}%` }}
-            className="h-full transition-all duration-100 bg-cyan-500/55"
+            className="h-full bg-[#2563EB]/65"
           />
         </div>
 
@@ -422,7 +422,7 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
           style={{
             left: `${((voxThreshold - 5) / (85 - 5)) * 100}%`,
           }}
-          className="absolute top-0 bottom-0 w-1.5 -ml-[3px] rounded-full bg-white shadow-[0_0_8px_#60a5fa] pointer-events-none"
+          className="absolute top-0.5 bottom-0.5 w-1.5 -ml-[3px] rounded-full bg-[#00E5FF] pointer-events-none"
         />
 
         {/* Input Range Slider Interaktif Besar */}
@@ -434,7 +434,7 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
           value={voxThreshold}
           onChange={(e) => onChangeThreshold(Number(e.target.value))}
           aria-label="Pengatur Sensitivitas VOX Threshold Slider"
-          className="absolute inset-0 w-full h-full accent-[#60a5fa] opacity-95 cursor-pointer"
+          className="absolute inset-0 w-full h-full accent-[#00E5FF] opacity-95 cursor-pointer"
         />
       </div>
     </div>
@@ -7464,7 +7464,18 @@ export default function App() {
   }
 
   return (
-    <div className="h-[100dvh] max-h-[100dvh] w-full bg-[#021024] text-[#e6f2ff] flex flex-col items-center justify-center overflow-hidden select-none relative">
+    <div
+      style={{
+        height: '100dvh',
+        maxHeight: '100dvh',
+        overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'space-between',
+        touchAction: 'none',
+      }}
+      className="w-full bg-[#0A162B] text-[#e6f2ff] items-center select-none relative"
+    >
       {/* =====================================================================
           ELEMEN TERSEMBUNYI UNTUK BYPASS BACKGROUND OS SELULER:
           1. <canvas> + <video> tersembunyi untuk aliran keep-alive / PiP Mikro
@@ -7520,10 +7531,10 @@ export default function App() {
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     isTransmitting
-                      ? 'bg-blue-300 animate-ping'
+                      ? 'bg-[#00E5FF]'
                       : activeLockSpeaker
-                      ? 'bg-sky-300 animate-pulse'
-                      : 'bg-blue-400'
+                      ? 'bg-[#60a5fa]'
+                      : 'bg-[#2563EB]'
                   }`}
                 />
                 <span className="font-tactical text-[9.5px] font-extrabold tracking-tight text-white truncate">
@@ -7541,10 +7552,10 @@ export default function App() {
                 requestFloatingPipWidget();
               }}
               title="Tampilkan Widget Mikro PiP di Atas Aplikasi Lain"
-              className={`w-6 h-6 rounded-full border flex items-center justify-center transition-transform active:scale-90 cursor-pointer shrink-0 ${
+              className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer shrink-0 ${
                 isPipFloatingActive
-                  ? 'bg-blue-500/30 border-blue-300 text-blue-200'
-                  : 'bg-[#051d42] border-blue-400/70 text-blue-300'
+                  ? 'bg-[#2563EB]/40 border-[#00E5FF] text-[#00E5FF]'
+                  : 'bg-[#0A162B] border-[#2563EB] text-blue-300'
               }`}
             >
               <Smartphone className="w-3 h-3" />
@@ -7554,7 +7565,7 @@ export default function App() {
               type="button"
               onClick={handleRestoreFromMinimizedMode}
               title="Kembali ke Antarmuka Penuh"
-              className="w-6 h-6 rounded-full cyan-btn-glow border border-white text-[#02182b] flex items-center justify-center shadow-[0_0_8px_#60a5fa] active:scale-90 transition-transform cursor-pointer shrink-0"
+              className="w-6 h-6 rounded-full cyan-btn-glow border border-[#00E5FF] text-[#0A162B] flex items-center justify-center cursor-pointer shrink-0"
             >
               <Maximize2 className="w-3 h-3" />
             </button>
@@ -7563,33 +7574,42 @@ export default function App() {
       )}
 
       <main
-        className={`w-full h-[100dvh] max-h-[100dvh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] tactical-grid-bg flex flex-col justify-between relative overflow-hidden transition-all ${
-          isMinimizedMode ? 'opacity-25 pointer-events-none scale-[0.98]' : 'opacity-100'
+        style={{
+          height: '100dvh',
+          maxHeight: '100dvh',
+          overflow: 'hidden',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          touchAction: 'none',
+        }}
+        className={`w-full pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] tactical-grid-bg relative ${
+          isMinimizedMode ? 'opacity-25 pointer-events-none' : 'opacity-100'
         } ${
           fullScreenStretch
             ? 'max-w-full'
-            : 'max-w-[460px] sm:border-x-2 sm:border-[#60a5fa]/45 sm:shadow-[0_0_60px_rgba(37,99,235,0.25)]'
+            : 'max-w-[460px] sm:border-x-2 sm:border-[#00E5FF]/35 sm:shadow-[0_0_50px_rgba(37,99,235,0.22)]'
         }`}
       >
-        {/* TOP TELEMETRY STATUS STRIP - RAMAH USIA 50+ (TEBAL & MUDAH DIBACA) */}
-        <header className="px-2.5 py-1.5 flex items-center justify-between gap-1.5 text-[10.5px] sm:text-xs font-telemetry text-cyan-100 border-b border-cyan-400/25 bg-[#03192e]/95 backdrop-blur-xs shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        {/* TOP TELEMETRY STATUS STRIP - JARAK TEGAS ANTI-TUMPUK */}
+        <header className="px-2.5 py-1 flex items-center justify-between gap-2 text-[10px] sm:text-[11px] font-telemetry text-cyan-100 border-b border-[#00E5FF]/25 bg-[#0A162B]/95 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <span
-              className={`px-2 py-0.5 rounded-md border font-extrabold text-[10px] sm:text-[11px] tracking-wide flex items-center gap-1 whitespace-nowrap shrink-0 ${
+              className={`px-2 py-0.5 rounded-md border font-extrabold text-[10px] tracking-wide flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 connectionMode === 'OFFLINE_HOTSPOT'
-                  ? 'bg-[#0b2a5e] border-blue-400 text-blue-100 shadow-[0_0_8px_rgba(59,130,246,0.35)]'
-                  : 'bg-[#063169] border-sky-400 text-sky-100 shadow-[0_0_8px_rgba(56,189,248,0.32)]'
+                  ? 'bg-[#2563EB]/25 border-[#00E5FF]/65 text-white'
+                  : 'bg-[#0c2654] border-[#00E5FF]/65 text-white'
               }`}
             >
               {connectionMode === 'OFFLINE_HOTSPOT' ? (
-                <WifiOff className="w-3 h-3 shrink-0" />
+                <WifiOff className="w-3 h-3 text-[#00E5FF] shrink-0" />
               ) : (
-                <Globe className="w-3 h-3 shrink-0" />
+                <Globe className="w-3 h-3 text-[#00E5FF] shrink-0" />
               )}
               <span>{connectionMode === 'OFFLINE_HOTSPOT' ? 'OFFLINE LAN' : 'ONLINE NET'}</span>
             </span>
 
-            <span className="font-bold text-[#93c5fd] whitespace-nowrap shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-[#0c2244] border border-[#2563EB]/60 font-bold text-[#93c5fd] whitespace-nowrap shrink-0">
               OPUS {opusBitrateKbps}kbps
             </span>
 
@@ -7598,15 +7618,15 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className="text-[#60a5fa] font-extrabold whitespace-nowrap">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-[#0c2244] border border-[#00E5FF]/50 text-[#00E5FF] font-extrabold whitespace-nowrap">
               {Math.min(48, pingMs)}ms
             </span>
             <button
               type="button"
               onClick={handleEnterMinimizedMode}
               title="Minimalkan ke Floating Mini Widget / Mode Latar Belakang"
-              className="px-2 py-0.5 rounded-md border border-[#60a5fa] text-[10px] font-extrabold text-[#93c5fd] bg-[#042440] hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              className="px-2 py-0.5 rounded-md border border-[#2563EB] text-[10px] font-extrabold text-cyan-100 bg-[#0c2244] hover:bg-[#2563EB] hover:text-white flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <Minimize2 className="w-3 h-3 shrink-0" />
               <span>MINI</span>
@@ -7615,7 +7635,7 @@ export default function App() {
               type="button"
               onClick={handleToggleFullScreen}
               title="Layar Penuh HP (Fullscreen)"
-              className="px-2 py-0.5 rounded-md border border-cyan-400/65 text-[10px] font-bold text-cyan-100 bg-cyan-950/85 hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              className="px-2 py-0.5 rounded-md border border-[#00E5FF]/55 text-[10px] font-bold text-cyan-100 bg-[#0c2244] hover:bg-[#2563EB] hover:text-white flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               {isFullScreen ? (
                 <Minimize2 className="w-3 h-3 shrink-0" />
@@ -7627,81 +7647,68 @@ export default function App() {
           </div>
         </header>
 
-        {/* MAIN VERTICAL TACTICAL STACK - RAMAH LANSIA/SENIOR (FONT BESAR, KONTRAS TINGGI, ZERO CHAT) */}
-        <div className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-3 py-1.5 flex flex-col justify-between gap-2 overflow-y-auto no-scrollbar">
-          {/* 1. HEADER DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR BIRU NORMAL (KANAN ATAS) */}
+        {/* MAIN VERTICAL TACTICAL STACK - FIXED SATU LAYAR PENUH TANPA SCROLL */}
+        <div
+          style={{ touchAction: 'none' }}
+          className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-2.5 py-1 flex flex-col justify-between gap-1 overflow-hidden"
+        >
+          {/* 1. HEADER DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR BIRU (KANAN ATAS) */}
           <div className="flex items-center justify-between gap-2 shrink-0 px-0.5">
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-10 h-10 sm:w-12 sm:h-12 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(96,165,250,0.65)]"
+              className="w-8 h-8 sm:w-10 sm:h-10 object-contain shrink-0 bg-transparent"
             />
-            <h1 className="flex-1 text-center font-tactical text-[18px] sm:text-[23px] leading-tight font-extrabold tracking-[0.04em] text-white cyan-glow-text">
+            <h1 className="flex-1 text-center font-tactical text-[16px] sm:text-[20px] leading-none font-extrabold tracking-[0.04em] text-white cyan-glow-text truncate">
               TACTICAL NET-COMM SUBDISRUDAL
             </h1>
             <img
               src="/logo-petir.png"
               alt="Logo Petir Komlek"
-              className="w-10 h-10 sm:w-12 sm:h-12 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(96,165,250,0.65)]"
+              className="w-8 h-8 sm:w-10 sm:h-10 object-contain shrink-0 bg-transparent"
             />
           </div>
 
-          {/* 2. CARD STATUS JARINGAN (FONT & TOMBOL DIPERBESAR, KONTRAS TINGGI) */}
-          <section className="tactical-panel rounded-2xl px-3 py-2.5 space-y-2 shrink-0">
+          {/* 2. CARD STATUS JARINGAN COMPACT & KONTRAS TINGGI */}
+          <section className="tactical-panel rounded-xl px-2.5 py-1.5 space-y-1 shrink-0">
             <div className="flex items-center justify-between gap-1.5">
               {/* Sinyal 4 Bar Cyan/Biru + PING Besar + Status Latency */}
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="px-2 py-1.5 rounded-xl bg-[#03192e] border border-cyan-400/50 flex items-end gap-0.5 shrink-0">
-                  <span className="w-1.5 h-2 rounded-xs bg-[#60a5fa]" />
-                  <span className="w-1.5 h-3 rounded-xs bg-[#60a5fa]" />
-                  <span className="w-1.5 h-4 rounded-xs bg-[#60a5fa]" />
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="px-1.5 py-1 rounded-lg bg-[#0A162B] border border-[#00E5FF]/45 flex items-end gap-0.5 shrink-0">
+                  <span className="w-1 h-1.5 rounded-xs bg-[#00E5FF]" />
+                  <span className="w-1 h-2.5 rounded-xs bg-[#00E5FF]" />
+                  <span className="w-1 h-3 rounded-xs bg-[#00E5FF]" />
                   <span
-                    className={`w-1.5 h-5 rounded-xs ${
-                      !isHighLatency ? 'bg-[#60a5fa]' : 'bg-cyan-900/70'
+                    className={`w-1 h-4 rounded-xs ${
+                      !isHighLatency ? 'bg-[#00E5FF]' : 'bg-[#2563EB]/45'
                     }`}
                   />
                 </div>
 
                 <div className="font-telemetry leading-none whitespace-nowrap">
-                  <span className="text-[12px] font-bold text-cyan-200 mr-1">PING:</span>
-                  <span className="text-[17px] sm:text-[19px] font-extrabold text-white">
+                  <span className="text-[11px] font-bold text-cyan-200 mr-1">PING:</span>
+                  <span className="text-[15px] sm:text-[17px] font-extrabold text-white">
                     {pingMs}ms
                   </span>
                 </div>
 
                 <span
-                  className={`px-2 py-1 rounded-lg border border-cyan-400/50 bg-[#031b32]/90 font-telemetry text-[10px] font-extrabold leading-tight text-center shrink-0 ${
-                    isHighLatency ? 'text-cyan-200' : 'text-[#93c5fd]'
+                  className={`px-1.5 py-0.5 rounded border border-[#00E5FF]/45 bg-[#0A162B] font-telemetry text-[9px] font-extrabold leading-tight text-center shrink-0 ${
+                    isHighLatency ? 'text-cyan-200' : 'text-[#00E5FF]'
                   }`}
                 >
-                  {isHighLatency ? (
-                    <>
-                      LATENCY
-                      <br />
-                      TINGGI
-                    </>
-                  ) : (
-                    <>
-                      LATENCY
-                      <br />
-                      RENDAH
-                    </>
-                  )}
+                  {isHighLatency ? 'LAT TINGGI' : 'LAT RENDAH'}
                 </span>
               </div>
 
-              {/* Tombol PING & CLEAR Besar */}
+              {/* Tombol PING & CLEAR Statis */}
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={handleRefreshPing}
-                  className="px-2.5 min-h-[38px] rounded-xl bg-[#05233e] hover:bg-[#09224d] border border-cyan-400/65 flex items-center gap-1.5 text-[12px] font-extrabold text-white transition-colors whitespace-nowrap cursor-pointer"
+                  className="px-2 min-h-[28px] rounded-lg bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/55 flex items-center gap-1 text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer"
                 >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 text-[#60a5fa] ${
-                      isRefreshingPing ? 'animate-spin' : ''
-                    }`}
-                  />
+                  <RefreshCw className="w-3 h-3 text-[#00E5FF]" />
                   <span>PING</span>
                 </button>
 
@@ -7709,20 +7716,20 @@ export default function App() {
                   type="button"
                   onClick={handleEmergencyClear}
                   title="CLEAR: Putuskan Koneksi, Matikan Mikrofon, Hapus Cache & Reset ke Login"
-                  className="px-3 min-h-[38px] rounded-xl bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border border-red-300/85 shadow-[0_0_12px_rgba(239,68,68,0.5)] text-white font-tactical text-[13px] font-extrabold tracking-wider flex items-center justify-center gap-1.5 active:scale-95 transition-all whitespace-nowrap cursor-pointer"
+                  className="px-2.5 min-h-[28px] rounded-lg bg-red-700 hover:bg-red-600 border border-red-300/80 text-white font-tactical text-[11.5px] font-extrabold tracking-wider flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
                 >
-                  <ShieldAlert className="w-4 h-4 text-white shrink-0" />
+                  <ShieldAlert className="w-3.5 h-3.5 text-white shrink-0" />
                   <span>CLEAR</span>
                 </button>
               </div>
             </div>
 
-            {/* Baris Informasi Peran, IP, Peer & Target Besar & Kontras */}
-            <div className="flex items-center justify-between font-telemetry text-[11px] sm:text-[12px] text-white border-t border-cyan-400/25 pt-1.5 gap-2">
+            {/* Baris Informasi Peran, IP, Peer & Target */}
+            <div className="flex items-center justify-between font-telemetry text-[10.5px] text-white border-t border-[#00E5FF]/20 pt-1 gap-2">
               <div className="truncate min-w-0 font-bold">
                 <span className="text-cyan-200">PERAN:</span>{' '}
                 <span className="text-white">{permanentRoleLabel}</span>{' '}
-                <span className="text-sky-300">
+                <span className="text-[#00E5FF]">
                   (
                   {connectionMode === 'OFFLINE_HOTSPOT' && isMasterDevice
                     ? detectedMasterHostIp
@@ -7730,7 +7737,7 @@ export default function App() {
                   )
                 </span>
                 {isNativeBgServiceActive && (
-                  <span className="ml-1 text-sky-300 text-[9.5px]">• FG-SVC</span>
+                  <span className="ml-1 text-[#00E5FF] text-[9px]">• FG</span>
                 )}
               </div>
               <div className="shrink-0 whitespace-nowrap font-bold">
@@ -7745,26 +7752,22 @@ export default function App() {
               </div>
             </div>
 
-            {/* Baris Signaling OFFLINE HOTSPOT dengan Tombol SCAN IP & IP MANUAL Besar */}
+            {/* Baris Signaling OFFLINE HOTSPOT */}
             {connectionMode === 'OFFLINE_HOTSPOT' && (
               <div
-                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border font-telemetry text-[11px] ${
+                className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg border font-telemetry text-[10px] ${
                   isHotspotLanHubConnected
-                    ? 'bg-blue-950/80 border-blue-400/80 text-blue-100'
-                    : offlineSignalingState === 'BROWSER_FALLBACK'
-                    ? 'bg-[#071e42] border-blue-400/65 text-blue-100'
-                    : 'bg-[#02122b] border-blue-400/50 text-blue-100'
+                    ? 'bg-[#2563EB]/25 border-[#00E5FF]/65 text-white'
+                    : 'bg-[#0A162B] border-[#2563EB]/65 text-cyan-100'
                 }`}
               >
                 <div className="flex items-center gap-1.5 min-w-0 truncate font-semibold">
                   {offlineSignalingState === 'BROWSER_FALLBACK' && !isHotspotLanHubConnected ? (
-                    <AlertTriangle className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                    <AlertTriangle className="w-3 h-3 text-[#00E5FF] shrink-0" />
                   ) : (
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
-                        isHotspotLanHubConnected
-                          ? 'bg-sky-300 shadow-[0_0_8px_#60a5fa]'
-                          : 'bg-blue-400 animate-pulse'
+                        isHotspotLanHubConnected ? 'bg-[#00E5FF]' : 'bg-[#2563EB]'
                       }`}
                     />
                   )}
@@ -7784,7 +7787,7 @@ export default function App() {
                 </div>
 
                 {!isMasterDevice && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       disabled={isDiscoveringMasterIp}
@@ -7797,7 +7800,7 @@ export default function App() {
                         }
                       }}
                       title="Auto-Discover IP Master via AndroidBridge / DHCP Gateway"
-                      className="px-2.5 min-h-[32px] rounded-lg bg-blue-900/90 hover:bg-blue-800 border border-blue-300/80 text-white text-[11px] font-extrabold whitespace-nowrap cursor-pointer"
+                      className="px-2 min-h-[24px] rounded bg-[#2563EB] hover:bg-[#1d4ed8] border border-[#00E5FF]/70 text-white text-[10px] font-extrabold whitespace-nowrap cursor-pointer"
                     >
                       {isDiscoveringMasterIp ? '...' : 'SCAN IP'}
                     </button>
@@ -7805,7 +7808,7 @@ export default function App() {
                       type="button"
                       onClick={() => setIsManualIpModalOpen(true)}
                       title="Input IP Manual WebSocket Master (ws://<IP>:8080)"
-                      className="px-2.5 min-h-[32px] rounded-lg bg-[#082c61] hover:bg-[#0d408c] border border-sky-300/80 text-sky-100 text-[11px] font-extrabold whitespace-nowrap cursor-pointer"
+                      className="px-2 min-h-[24px] rounded bg-[#0c2244] hover:bg-[#2563EB] border border-[#00E5FF]/70 text-[#00E5FF] text-[10px] font-extrabold whitespace-nowrap cursor-pointer"
                     >
                       IP MANUAL
                     </button>
@@ -7815,70 +7818,66 @@ export default function App() {
             )}
 
             {capacityWarningNotice && (
-              <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-amber-950/85 border border-amber-400 text-amber-100 font-telemetry text-[11px] font-bold">
+              <div className="flex items-center justify-between gap-2 px-2 py-0.5 rounded-lg bg-[#0A162B] border border-[#00E5FF] text-[#00E5FF] font-telemetry text-[10px] font-bold">
                 <span className="truncate">{capacityWarningNotice}</span>
                 <button
                   type="button"
                   onClick={() => setCapacityWarningNotice(null)}
-                  className="text-amber-100 hover:text-white cursor-pointer shrink-0"
+                  className="text-cyan-100 hover:text-white cursor-pointer shrink-0"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
           </section>
 
-          {/* 3. BAGIAN CHANNEL BESAR & LAPANG + PANAH < > + KEEP:ON & BARCODE */}
-          <section className="tactical-panel rounded-2xl px-3 py-2.5 shrink-0">
+          {/* 3. BAGIAN CHANNEL BESAR & COMPACT + PANAH < > + KEEP:ON & BARCODE */}
+          <section className="tactical-panel rounded-xl px-2.5 py-1.5 shrink-0">
             <div className="flex items-center justify-between gap-2">
-              {/* Panah Kiri < Besar */}
               <button
                 type="button"
                 onClick={() => setChannel((c) => (c > 1 ? c - 1 : 99))}
                 aria-label="Channel Sebelumnya"
-                className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-gradient-to-b from-[#0e346e] to-[#031c36] border-2 border-[#60a5fa]/85 shadow-[0_0_14px_rgba(59,130,246,0.35)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#0c2244] border-2 border-[#00E5FF]/70 flex items-center justify-center shrink-0 cursor-pointer"
               >
-                <ChevronLeft className="w-7 h-7 text-[#93c5fd]" />
+                <ChevronLeft className="w-5 h-5 text-[#00E5FF]" />
               </button>
 
-              {/* Kotak Channel Sangat Besar & Tebal */}
               <button
                 type="button"
                 onClick={() => setActiveBottomModal('channels')}
                 title="Ketuk untuk memilih daftar channel"
-                className="flex-1 min-w-0 tactical-panel-inset rounded-2xl py-2 px-2.5 text-center hover:border-blue-300 transition-colors cursor-pointer"
+                className="flex-1 min-w-0 tactical-panel-inset rounded-xl py-1 px-2 text-center hover:border-[#00E5FF] cursor-pointer"
               >
-                <div className="font-tactical text-[24px] sm:text-[28px] leading-none font-extrabold tracking-[0.08em] text-white cyan-glow-text">
-                  CHANNEL
-                  <span className="block text-[32px] sm:text-[36px] leading-none mt-0.5 text-sky-100">
+                <div className="font-tactical text-[20px] sm:text-[24px] leading-none font-extrabold tracking-[0.06em] text-white cyan-glow-text">
+                  CHANNEL{' '}
+                  <span className="text-[#00E5FF]">
                     {String(channel).padStart(2, '0')}
                   </span>
                 </div>
-                <div className="font-telemetry text-[11px] font-bold text-cyan-200 tracking-wider mt-1">
+                <div className="font-telemetry text-[10px] font-bold text-cyan-200 tracking-wider mt-0.5">
                   {permanentRoleLabel} AKTIF • {activeChannelPeers.length} ONLINE
                 </div>
               </button>
 
-              {/* Panah Kanan > Besar */}
               <button
                 type="button"
                 onClick={() => setChannel((c) => (c < 99 ? c + 1 : 1))}
                 aria-label="Channel Berikutnya"
-                className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-gradient-to-b from-[#0e346e] to-[#031c36] border-2 border-[#60a5fa]/85 shadow-[0_0_14px_rgba(59,130,246,0.35)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#0c2244] border-2 border-[#00E5FF]/70 flex items-center justify-center shrink-0 cursor-pointer"
               >
-                <ChevronRight className="w-7 h-7 text-[#93c5fd]" />
+                <ChevronRight className="w-5 h-5 text-[#00E5FF]" />
               </button>
 
-              {/* Kolom Kanan: KEEP:ON & BARCODE Besar */}
-              <div className="flex flex-col items-stretch gap-1.5 shrink-0">
+              <div className="flex flex-col items-stretch gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={() => setKeepAliveEnabled((prev) => !prev)}
                   title="Keep-Alive Silent Audio Stream (Agar Koneksi & Audio Tetap Hidup Saat Layar Mati / Saku)"
-                  className={`px-3 min-h-[38px] rounded-xl border font-telemetry text-[11.5px] font-extrabold flex items-center justify-center active:scale-95 transition-all whitespace-nowrap cursor-pointer ${
+                  className={`px-2.5 min-h-[24px] rounded-lg border font-telemetry text-[10px] font-extrabold flex items-center justify-center whitespace-nowrap cursor-pointer ${
                     keepAliveEnabled
-                      ? 'bg-[#082657] border-[#60a5fa] text-[#93c5fd] shadow-[0_0_12px_rgba(59,130,246,0.32)]'
-                      : 'bg-[#031829] border-cyan-500/40 text-cyan-300/70'
+                      ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white'
+                      : 'bg-[#0A162B] border-[#2563EB]/60 text-cyan-200/80'
                   }`}
                 >
                   {keepAliveEnabled
@@ -7891,21 +7890,21 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveBottomModal('barcode')}
-                  className="px-3 min-h-[38px] rounded-xl bg-[#052542] hover:bg-[#0a2554] border border-[#60a5fa]/75 flex items-center justify-center gap-1.5 text-[11.5px] font-extrabold text-white transition-colors whitespace-nowrap cursor-pointer"
+                  className="px-2.5 min-h-[24px] rounded-lg bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/60 flex items-center justify-center gap-1 text-[10px] font-extrabold text-white whitespace-nowrap cursor-pointer"
                 >
-                  <QrCode className="w-4 h-4 text-[#60a5fa] shrink-0" />
+                  <QrCode className="w-3 h-3 text-[#00E5FF] shrink-0" />
                   <span>BARCODE</span>
                 </button>
               </div>
             </div>
           </section>
 
-          {/* 3B. SAKELAR MODE KOMUNIKASI BESAR (RAMAH SENIOR 50+: PTT BERGANTIAN VS BERSAMAAN / CONFERENCE) */}
-          <section className="tactical-panel rounded-2xl px-3 py-2.5 space-y-2 border border-[#60a5fa]/70 shrink-0">
+          {/* 3B. SAKELAR MODE KOMUNIKASI STATIS (BIRU ELEKTRIK #2563EB & CYAN #00E5FF - TANPA KUNING) */}
+          <section className="tactical-panel rounded-xl px-2.5 py-1.5 space-y-1 border border-[#00E5FF]/50 shrink-0">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Repeat className="w-4.5 h-4.5 text-[#60a5fa] shrink-0" />
-                <span className="font-tactical text-[14px] sm:text-[15px] font-extrabold tracking-wider text-white truncate">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Repeat className="w-3.5 h-3.5 text-[#00E5FF] shrink-0" />
+                <span className="font-tactical text-[12.5px] sm:text-[13.5px] font-extrabold tracking-wider text-white truncate">
                   MODE KOMUNIKASI
                 </span>
               </div>
@@ -7917,10 +7916,10 @@ export default function App() {
                     true
                   )
                 }
-                className={`px-2.5 py-1 rounded-lg border font-telemetry text-[11px] font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                className={`px-2 py-0.5 rounded-md border font-telemetry text-[10px] font-extrabold flex items-center gap-1 cursor-pointer shrink-0 ${
                   commMode === 'CONFERENCE'
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-200 shadow-[0_0_10px_rgba(251,191,36,0.35)]'
-                    : 'bg-[#052542] border-cyan-400/60 text-cyan-200'
+                    ? 'bg-[#2563EB] border-[#00E5FF] text-white'
+                    : 'bg-[#0A162B] border-[#2563EB] text-[#00E5FF]'
                 }`}
               >
                 <span>SWITCH:</span>
@@ -7930,29 +7929,26 @@ export default function App() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 onClick={() => handleApplyCommMode('PTT', true)}
-                className={`min-h-[62px] px-2.5 py-2 rounded-xl border-2 text-left flex items-center gap-2 transition-all cursor-pointer ${
+                className={`min-h-[40px] px-2 py-1 rounded-lg border-2 text-left flex items-center gap-1.5 cursor-pointer ${
                   commMode === 'PTT'
-                    ? 'bg-gradient-to-b from-[#0b3372] to-[#051e42] border-[#60a5fa] shadow-[0_0_16px_rgba(96,165,250,0.45)]'
-                    : 'bg-[#03192e]/90 border-cyan-500/35 hover:border-cyan-400/70'
+                    ? 'bg-[#2563EB]/35 border-[#00E5FF] shadow-[0_0_12px_rgba(0,229,255,0.3)]'
+                    : 'bg-[#0A162B] border-[#2563EB]/45 hover:border-[#00E5FF]/60'
                 }`}
               >
                 <Mic
-                  className={`w-5 h-5 shrink-0 ${
-                    commMode === 'PTT' ? 'text-[#93c5fd]' : 'text-cyan-300/70'
+                  className={`w-4 h-4 shrink-0 ${
+                    commMode === 'PTT' ? 'text-[#00E5FF]' : 'text-cyan-300/70'
                   }`}
                 />
                 <div className="min-w-0 leading-tight">
-                  <div className="font-tactical text-[14px] sm:text-[15px] font-extrabold text-white">
-                    PTT
+                  <div className="font-tactical text-[13px] font-extrabold text-white">
+                    PTT <span className="font-telemetry text-[9.5px] text-cyan-100">(BERGANTIAN)</span>
                   </div>
-                  <div className="font-telemetry text-[10.5px] font-bold text-cyan-100">
-                    (BERGANTIAN)
-                  </div>
-                  <div className="font-telemetry text-[9.5px] text-cyan-200/85 truncate mt-0.5">
+                  <div className="font-telemetry text-[9px] text-cyan-200/85 truncate">
                     Half-Duplex Lock
                   </div>
                 </div>
@@ -7961,41 +7957,38 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleApplyCommMode('CONFERENCE', true)}
-                className={`min-h-[62px] px-2.5 py-2 rounded-xl border-2 text-left flex items-center gap-2 transition-all cursor-pointer relative ${
+                className={`min-h-[40px] px-2 py-1 rounded-lg border-2 text-left flex items-center gap-1.5 cursor-pointer ${
                   commMode === 'CONFERENCE'
-                    ? 'bg-gradient-to-b from-[#0c3b6e] to-[#062244] border-[#60a5fa] ring-2 ring-amber-400/70 shadow-[0_0_20px_rgba(96,165,250,0.55)]'
-                    : 'bg-[#03192e]/90 border-cyan-500/35 hover:border-cyan-400/70'
+                    ? 'bg-[#2563EB]/40 border-[#00E5FF] shadow-[0_0_14px_rgba(0,229,255,0.4)]'
+                    : 'bg-[#0A162B] border-[#2563EB]/45 hover:border-[#00E5FF]/60'
                 }`}
               >
                 <Users
-                  className={`w-5 h-5 shrink-0 ${
-                    commMode === 'CONFERENCE' ? 'text-amber-300' : 'text-cyan-300/70'
+                  className={`w-4 h-4 shrink-0 ${
+                    commMode === 'CONFERENCE' ? 'text-[#00E5FF]' : 'text-cyan-300/70'
                   }`}
                 />
                 <div className="min-w-0 flex-1 leading-tight">
                   <div className="flex items-center justify-between gap-1">
-                    <span className="font-tactical text-[13.5px] sm:text-[14.5px] font-extrabold text-white truncate">
+                    <span className="font-tactical text-[12.5px] font-extrabold text-white truncate">
                       BERSAMAAN
                     </span>
                     {commMode === 'CONFERENCE' && (
-                      <span className="px-1.5 py-0.5 rounded bg-gradient-to-r from-amber-400 to-orange-400 text-[#02182b] font-telemetry text-[9px] font-extrabold shrink-0">
+                      <span className="px-1.5 py-0.5 rounded bg-[#00E5FF] text-[#0A162B] font-telemetry text-[8.5px] font-extrabold shrink-0">
                         AKTIF
                       </span>
                     )}
                   </div>
-                  <div className="font-telemetry text-[10.5px] font-bold text-cyan-100">
-                    (CONFERENCE)
-                  </div>
-                  <div className="font-telemetry text-[9.5px] text-cyan-200/85 truncate mt-0.5">
-                    Full-Duplex Serentak
+                  <div className="font-telemetry text-[9px] text-cyan-100 truncate">
+                    (CONFERENCE) Full-Duplex
                   </div>
                 </div>
               </button>
             </div>
           </section>
 
-          {/* 4. BARIS TOMBOL BESAR: [ TALK ALL ] & [ OVERRIDE ] */}
-          <div className="grid grid-cols-2 gap-2.5 shrink-0">
+          {/* 4. BARIS TOMBOL STATIS: [ TALK ALL ] & [ OVERRIDE ] (BIRU ELEKTRIK & CYAN) */}
+          <div className="grid grid-cols-2 gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -8005,13 +7998,13 @@ export default function App() {
                   setMembers((prev) => prev.map((m) => ({ ...m, isTargeted: true })));
                 }
               }}
-              className={`min-h-[46px] px-3 rounded-2xl font-tactical text-[16px] sm:text-[17px] font-extrabold tracking-wider flex items-center justify-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
+              className={`min-h-[34px] px-2.5 rounded-xl font-tactical text-[14px] sm:text-[15px] font-extrabold tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 talkAll
-                  ? 'cyan-btn-glow text-white border border-white/60 shadow-[0_0_18px_rgba(59,130,246,0.45)]'
-                  : 'bg-[#052542] text-cyan-200 border border-cyan-400/55'
+                  ? 'bg-[#2563EB] text-white border-2 border-[#00E5FF] shadow-[0_0_14px_rgba(0,229,255,0.4)]'
+                  : 'bg-[#0A162B] text-cyan-200 border border-[#2563EB]/70'
               }`}
             >
-              <Radio className="w-4.5 h-4.5 shrink-0" />
+              <Radio className="w-4 h-4 text-[#00E5FF] shrink-0" />
               <span>TALK ALL</span>
             </button>
 
@@ -8021,64 +8014,58 @@ export default function App() {
               aria-checked={isPriorityOverride}
               onClick={handleTogglePriorityOverride}
               title="TOMBOL OVERRIDE PRIORITAS: Hentikan transmisi klien lain seketika & ambil alih saluran suara"
-              className={`min-h-[46px] px-3 rounded-2xl border font-tactical text-[16px] sm:text-[17px] font-extrabold tracking-wider flex items-center justify-center gap-2 active:scale-95 transition-all whitespace-nowrap cursor-pointer ${
+              className={`min-h-[34px] px-2.5 rounded-xl border-2 font-tactical text-[14px] sm:text-[15px] font-extrabold tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 isPriorityOverride
-                  ? 'bg-gradient-to-r from-amber-400 to-[#60a5fa] text-[#02182b] border-white shadow-[0_0_18px_rgba(251,191,36,0.8)]'
-                  : 'bg-[#052946] hover:bg-[#0b285a] text-white border-[#60a5fa]/75 shadow-[0_0_12px_rgba(59,130,246,0.28)]'
+                  ? 'bg-[#2563EB] text-white border-[#00E5FF] shadow-[0_0_14px_rgba(0,229,255,0.5)]'
+                  : 'bg-[#0A162B] hover:bg-[#0c2244] text-white border-[#2563EB]/75'
               }`}
             >
               <Zap
-                className={`w-4.5 h-4.5 shrink-0 ${
-                  isPriorityOverride ? 'text-[#02182b] fill-[#02182b]' : 'text-amber-300'
+                className={`w-4 h-4 shrink-0 ${
+                  isPriorityOverride ? 'text-[#00E5FF] fill-[#00E5FF]' : 'text-[#00E5FF]'
                 }`}
               />
               <span>OVERRIDE</span>
               <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  isPriorityOverride
-                    ? 'bg-[#02182b] animate-ping'
-                    : 'bg-cyan-400/60'
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  isPriorityOverride ? 'bg-[#00E5FF]' : 'bg-[#2563EB]'
                 }`}
               />
             </button>
           </div>
 
-          {/* 5. PANEL PENGGUNA, PEER & KENDALI VOX BESAR DENGAN SPASI LEGA */}
-          <section className="tactical-panel rounded-2xl px-3 py-2.5 space-y-2.5 border border-[#60a5fa]/65 shrink-0">
-            {/* Baris Tag Anggota / Identitas Saya */}
+          {/* 5. PANEL GRID 20 USER (4 KOLOM x 5 BARIS COMPACT) & KENDALI VOX */}
+          <section className="tactical-panel rounded-xl px-2.5 py-1.5 space-y-1.5 border border-[#00E5FF]/45 shrink-0">
+            {/* Grid 4 Kolom x 5 Baris (Maks 20 User, Tinggi Chip 24px-26px, Tanpa Alamat IP) */}
             {activeChannelPeers.length === 0 ? (
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#03192e] border border-cyan-400/45">
-                <div className="flex items-center gap-2 min-w-0">
-                  <RefreshCw className="w-4 h-4 text-[#60a5fa] animate-spin shrink-0" />
-                  <div className="min-w-0">
-                    <div className="font-tactical text-[15px] font-extrabold tracking-wider text-white truncate">
-                      {myCallsign} • MENCARI ANGGOTA...
-                    </div>
-                    <div className="font-telemetry text-[10.5px] text-cyan-200/90 truncate">
-                      ID: {myPeerNodeId}
-                    </div>
-                  </div>
+              <div className="flex items-center justify-between gap-2 px-2 h-[26px] rounded-md bg-[#0A162B] border border-[#2563EB]/60">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Mic className="w-3 h-3 text-[#00E5FF] shrink-0" />
+                  <span className="font-tactical text-[12px] font-extrabold tracking-wide text-white truncate">
+                    {myCallsign} • MENUNGGU ANGGOTA...
+                  </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => openEditNameModal()}
-                  className="px-2.5 min-h-[34px] rounded-lg bg-[#062954] border border-cyan-400/60 text-cyan-100 font-telemetry text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                  className="px-2 h-[20px] rounded bg-[#0c2244] border border-[#00E5FF]/55 text-[#00E5FF] font-telemetry text-[9.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
                 >
-                  <Pencil className="w-3.5 h-3.5 text-[#60a5fa]" />
+                  <Pencil className="w-2.5 h-2.5" />
                   <span>EDIT</span>
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-20 overflow-y-auto">
-                {activeChannelPeers.map((member) => {
-                  const isSpeakingConference =
-                    commMode === 'CONFERENCE' &&
-                    conferenceActiveSpeakers.includes(member.callsign);
-                  const isHighlighted =
-                    isSpeakingConference ||
-                    selectedMemberId === member.id ||
-                    activeLockSpeaker === member.callsign ||
-                    member.isTargeted;
+              <div
+                style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
+                className="grid gap-1"
+              >
+                {activeChannelPeers.slice(0, 20).map((member) => {
+                  const isSpeakingNow =
+                    (commMode === 'CONFERENCE' &&
+                      conferenceActiveSpeakers.includes(member.callsign)) ||
+                    activeLockSpeaker === member.callsign;
+                  const isTargetedOrSelected =
+                    selectedMemberId === member.id || member.isTargeted;
                   return (
                     <div
                       key={member.id}
@@ -8099,67 +8086,62 @@ export default function App() {
                           setSelectedMemberId(member.id);
                         }
                       }}
-                      className={`rounded-xl px-2.5 py-2 flex items-center gap-2 border transition-all cursor-pointer ${
-                        isSpeakingConference
-                          ? 'bg-gradient-to-b from-amber-500/35 to-[#1e40af] border-amber-300 shadow-[0_0_14px_rgba(251,191,36,0.55)]'
-                          : isHighlighted
-                          ? 'bg-gradient-to-b from-[#2563eb] to-[#1e40af] border-[#93c5fd] shadow-[0_0_12px_rgba(59,130,246,0.35)]'
-                          : 'bg-gradient-to-b from-[#062b4c] to-[#041d35] border-[#60a5fa]/50'
+                      className={`h-[24px] px-1.5 rounded-md flex items-center gap-1 border cursor-pointer overflow-hidden ${
+                        isSpeakingNow
+                          ? 'bg-[#2563EB]/70 border-[#00E5FF] shadow-[0_0_8px_rgba(0,229,255,0.65)] text-white'
+                          : isTargetedOrSelected
+                          ? 'bg-[#0f2c5c] border-[#2563EB] text-white'
+                          : 'bg-[#0A162B] border-[#2563EB]/45 text-cyan-100'
                       }`}
                     >
-                      <div className="relative w-7 h-7 rounded-full bg-[#03192e] border border-cyan-400/60 flex items-center justify-center shrink-0">
-                        <Mic
-                          className={`w-3.5 h-3.5 ${
-                            isSpeakingConference
-                              ? 'text-amber-300 animate-pulse'
-                              : 'text-[#60a5fa]'
-                          }`}
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1 leading-tight">
-                        <div className="font-tactical text-[15px] font-extrabold text-white truncate">
-                          {member.callsign}
-                        </div>
-                        <div className="font-telemetry text-[10.5px] text-cyan-100/95 truncate">
-                          {isSpeakingConference ? 'BICARA AKTIF' : member.ip}
-                        </div>
-                      </div>
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          isSpeakingNow
+                            ? 'bg-[#00E5FF]'
+                            : isTargetedOrSelected
+                            ? 'bg-[#60a5fa]'
+                            : 'bg-[#2563EB]/75'
+                        }`}
+                      />
+                      <span className="font-telemetry text-[10px] font-extrabold truncate leading-none">
+                        {member.callsign}
+                      </span>
                     </div>
                   );
                 })}
               </div>
             )}
 
-            {/* Baris Sakelar VOX Besar + 3 Preset Lingkungan Besar (TENANG 20%, RAMAI 50%, ANGIN 80%) */}
-            <div className="flex items-center gap-2">
+            {/* Baris Sakelar VOX + 3 Preset Lingkungan (TENANG 20%, RAMAI 50%, ANGIN 80%) */}
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 role="switch"
                 aria-checked={voxEnabled}
                 onClick={handleToggleVoxSwitch}
-                className={`px-3 min-h-[46px] rounded-xl border-2 flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 min-h-[30px] rounded-lg border flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                   voxEnabled
-                    ? 'bg-[#0a2757] border-[#60a5fa] text-white shadow-[0_0_12px_rgba(59,130,246,0.35)]'
-                    : 'bg-[#031829] border-cyan-500/45 text-cyan-100'
+                    ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white'
+                    : 'bg-[#0A162B] border-[#2563EB]/60 text-cyan-100'
                 }`}
               >
                 <div
-                  className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition-colors ${
-                    voxEnabled ? 'bg-[#60a5fa] justify-end' : 'bg-[#02101c] border border-cyan-400/50 justify-start'
+                  className={`w-6 h-3.5 rounded-full p-0.5 flex items-center ${
+                    voxEnabled ? 'bg-[#00E5FF] justify-end' : 'bg-[#061022] border border-[#2563EB] justify-start'
                   }`}
                 >
                   <span
-                    className={`w-3.5 h-3.5 rounded-full transition-transform ${
-                      voxEnabled ? 'bg-[#02182b] shadow-xs' : 'bg-cyan-300/80'
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      voxEnabled ? 'bg-[#0A162B]' : 'bg-[#60a5fa]'
                     }`}
                   />
                 </div>
-                <span className="font-tactical text-[14px] font-extrabold tracking-wider">
+                <span className="font-tactical text-[12px] font-extrabold tracking-wider">
                   {voxEnabled ? 'VOX:ON' : 'VOX:OFF'}
                 </span>
               </button>
 
-              <div className="grid grid-cols-3 gap-1.5 flex-1 min-w-0">
+              <div className="grid grid-cols-3 gap-1 flex-1 min-w-0">
                 {[
                   { label: 'TENANG', val: 20 },
                   { label: 'RAMAI', val: 50 },
@@ -8172,24 +8154,24 @@ export default function App() {
                       type="button"
                       onClick={() => setVoxThreshold(preset.val)}
                       title={`Set Sensitivitas VOX ke Mode ${preset.label} (${preset.val}%)`}
-                      className={`min-h-[46px] px-1.5 py-1 rounded-xl font-telemetry leading-tight flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                      className={`min-h-[30px] px-1 py-0.5 rounded-lg font-telemetry leading-none flex items-center justify-center gap-1 cursor-pointer ${
                         isActivePreset
-                          ? 'bg-[#60a5fa] text-[#02182b] font-extrabold border-2 border-white shadow-[0_0_12px_rgba(96,165,250,0.45)]'
-                          : 'bg-[#042138] hover:bg-[#082148] text-cyan-100 font-bold border border-cyan-400/45'
+                          ? 'bg-[#2563EB] text-white font-extrabold border border-[#00E5FF]'
+                          : 'bg-[#0A162B] hover:bg-[#0c2244] text-cyan-100 font-bold border border-[#2563EB]/50'
                       }`}
                     >
-                      <span className="text-[11px] font-extrabold">{preset.label}</span>
-                      <span className="text-[11px] font-bold">{preset.val}%</span>
+                      <span className="text-[9.5px] font-extrabold">{preset.label}</span>
+                      <span className="text-[9.5px] font-bold text-[#00E5FF]">{preset.val}%</span>
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Baris GAIN & Hold Time + Threshold Slider Besar */}
-            <div className="space-y-1.5 pt-0.5">
+            {/* Baris ID SAYA, GAIN, Hold Time & Slider (Bersih Tanpa Overlap) */}
+            <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-telemetry text-[11px] font-bold text-cyan-200">
+                <span className="font-telemetry text-[10.5px] font-bold text-cyan-200 truncate">
                   ID SAYA: <strong className="text-white">{myCallsign}</strong>
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -8201,7 +8183,7 @@ export default function App() {
                       )
                     }
                     title="Penguat Volume Suara Masuk (Web Audio API GainNode Receiver Boost)"
-                    className="px-2.5 min-h-[34px] rounded-lg bg-[#08234f] hover:bg-[#0e3370] border border-[#60a5fa] font-telemetry text-[11.5px] font-extrabold text-[#93c5fd] whitespace-nowrap cursor-pointer"
+                    className="px-2 min-h-[24px] rounded bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/55 font-telemetry text-[10px] font-extrabold text-[#00E5FF] whitespace-nowrap cursor-pointer"
                   >
                     GAIN: {rxGainBoost.toFixed(1)}x
                   </button>
@@ -8211,7 +8193,7 @@ export default function App() {
                       type="button"
                       onClick={handleGrantOrRecoverAudioPermission}
                       title={micErrorNotice || 'Aktifkan Izin Mikrofon & Web Audio'}
-                      className="px-2.5 min-h-[34px] rounded-lg bg-amber-400 text-[#02182b] font-telemetry text-[11.5px] font-extrabold whitespace-nowrap cursor-pointer animate-pulse"
+                      className="px-2 min-h-[24px] rounded bg-[#2563EB] border border-[#00E5FF] text-white font-telemetry text-[10px] font-extrabold whitespace-nowrap cursor-pointer"
                     >
                       IZIN MIC
                     </button>
@@ -8222,7 +8204,7 @@ export default function App() {
                         setVoxHoldMs((prev) => (prev === 1100 ? 1600 : prev === 1600 ? 750 : 1100))
                       }
                       title="Jeda Hening Penutup Otomatis (Hold Time)"
-                      className="px-2.5 min-h-[34px] rounded-lg bg-[#052542] hover:bg-[#0a2554] border border-cyan-400/55 font-telemetry text-[11.5px] font-extrabold text-cyan-100 whitespace-nowrap cursor-pointer"
+                      className="px-2 min-h-[24px] rounded bg-[#0A162B] hover:bg-[#0c2244] border border-[#2563EB]/60 font-telemetry text-[10px] font-extrabold text-cyan-100 whitespace-nowrap cursor-pointer"
                     >
                       {(voxHoldMs / 1000).toFixed(1)}s
                     </button>
@@ -8240,27 +8222,20 @@ export default function App() {
             </div>
           </section>
 
-          {/* 6. TOMBOL UTAMA PTT / MUTE-UNMUTE CONFERENCE SANGAT BESAR & DOMINAN */}
-          <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-2 py-1">
+          {/* 6. TOMBOL UTAMA PTT / MIC AKTIF STATIS DI TENGAH BAWAH (TANPA ANIMASI & TANPA KUNING) */}
+          <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden">
             {commMode === 'CONFERENCE' && (
-              <div className="w-full px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/25 via-orange-500/20 to-[#0a2f62]/90 border-2 border-amber-400 shadow-[0_0_16px_rgba(251,191,36,0.35)] flex flex-col items-center text-center">
-                <div className="font-tactical text-[13.5px] sm:text-[15px] font-extrabold tracking-wider text-amber-200 flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-300 animate-pulse shrink-0" />
-                  <span>MODE BERSAMAAN AKTIF</span>
-                </div>
-                <div className="font-telemetry text-[10.5px] font-bold text-cyan-100 truncate max-w-full">
+              <div className="px-2.5 py-0.5 rounded-full bg-[#0A162B] border border-[#00E5FF] text-[#00E5FF] font-telemetry text-[10px] font-extrabold tracking-wide flex items-center gap-1.5 shrink-0 max-w-full truncate">
+                <span className="w-2 h-2 rounded-full bg-[#00E5FF] shrink-0" />
+                <span className="truncate">
                   {conferenceActiveSpeakers.length > 0
-                    ? `TERDENGAR: ${conferenceActiveSpeakers.join(', ')}`
-                    : isTransmitting
-                    ? conferenceGateActive
-                      ? 'MIC AKTIF • SUARA TERKIRIM (FULL-DUPLEX)'
-                      : 'MIC AKTIF (VOX GATE SIAGA • HENING HEMAT DATA)'
-                    : 'MIC MUTE • RX SUARA REKAN TETAP TERBUKA'}
-                </div>
+                    ? `MODE BERSAMAAN • TERDENGAR: ${conferenceActiveSpeakers.join(', ')}`
+                    : 'MODE BERSAMAAN AKTIF'}
+                </span>
               </div>
             )}
 
-            <section className="flex items-center justify-center gap-3 sm:gap-4">
+            <section className="flex items-center justify-center gap-3 shrink-0">
               <PttSoundWaveSideBars
                 side="left"
                 isTransmitting={isTransmitting}
@@ -8274,17 +8249,17 @@ export default function App() {
                 type="button"
                 disabled={isPttLocked}
                 onClick={isPttLocked ? undefined : handlePttToggle}
-                className={`relative w-44 h-44 sm:w-48 sm:h-48 rounded-full border-[5px] flex items-center justify-center transition-transform duration-150 select-none ${
+                className={`relative w-[124px] h-[124px] sm:w-[144px] sm:h-[144px] rounded-full border-[4px] flex items-center justify-center select-none ${
                   isPttLocked
                     ? 'bg-[#1a1318] border-red-500/85 opacity-85 cursor-not-allowed'
                     : commMode === 'CONFERENCE' && isTransmitting
-                    ? 'ptt-ring-active border-amber-300 shadow-[0_0_28px_rgba(251,191,36,0.65)] scale-[0.98] cursor-pointer'
+                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_22px_rgba(0,229,255,0.55)] cursor-pointer'
                     : isTransmitting
-                    ? 'ptt-ring-active border-white scale-[0.98] cursor-pointer'
-                    : 'ptt-ring-outer border-[#60a5fa] active:scale-95 cursor-pointer'
+                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_22px_rgba(0,229,255,0.55)] cursor-pointer'
+                    : 'ptt-ring-outer border-[#2563EB] cursor-pointer'
                 }`}
               >
-                {/* Teks Melingkar "KLIK PERTAMA • BUKA PTT" / "MODE BERSAMAAN" */}
+                {/* Teks Melingkar */}
                 <div className="absolute inset-0 pointer-events-none">
                   {curvedChars.map((char, index) => {
                     const total = curvedChars.length;
@@ -8297,7 +8272,7 @@ export default function App() {
                         style={{
                           transform: `rotate(${angle}deg)`,
                         }}
-                        className="absolute left-1/2 top-2 -ml-[4.5px] h-[80px] sm:h-[88px] origin-bottom font-tactical text-[10px] font-extrabold text-[#02192d] tracking-wider"
+                        className="absolute left-1/2 top-1 -ml-[3.5px] h-[56px] sm:h-[66px] origin-bottom font-tactical text-[8px] sm:text-[9px] font-extrabold text-[#0A162B] tracking-wider"
                       >
                         {char}
                       </span>
@@ -8307,62 +8282,62 @@ export default function App() {
 
                 {/* Lingkaran Dalam Tombol Utama */}
                 <div
-                  className={`w-32 h-32 sm:w-36 sm:h-36 rounded-full border-2 flex flex-col items-center justify-center px-3 text-center transition-all ${
+                  className={`w-[90px] h-[90px] sm:w-[106px] sm:h-[106px] rounded-full border-2 flex flex-col items-center justify-center px-2 text-center ${
                     isPttLocked
-                      ? 'bg-gradient-to-b from-[#3d121d] to-[#1c080d] border-red-400/80'
+                      ? 'bg-[#2a0c14] border-red-400/80'
                       : commMode === 'CONFERENCE' && isTransmitting
-                      ? 'bg-gradient-to-b from-amber-400 via-[#2563eb] to-[#1e40af] border-amber-200 shadow-inner'
+                      ? 'bg-gradient-to-b from-[#2563EB] to-[#0A162B] border-[#00E5FF]'
                       : isTransmitting
-                      ? 'bg-gradient-to-b from-[#60a5fa] to-[#1d4ed8] border-white shadow-inner'
-                      : 'bg-gradient-to-b from-[#1d4ed8] via-[#0f346b] to-[#052942] border-[#93c5fd]/75 shadow-[inset_0_3px_12px_rgba(255,255,255,0.28)]'
+                      ? 'bg-gradient-to-b from-[#2563EB] to-[#0A162B] border-[#00E5FF]'
+                      : 'bg-gradient-to-b from-[#1d4ed8] to-[#0A162B] border-[#00E5FF]/65'
                   }`}
                 >
                   {commMode === 'CONFERENCE' ? (
                     isTransmitting ? (
-                      <Mic className="w-9 h-9 mb-1 text-white animate-pulse" />
+                      <Mic className="w-6 h-6 sm:w-7 sm:h-7 mb-0.5 text-[#00E5FF]" />
                     ) : (
-                      <MicOff className="w-9 h-9 mb-1 text-cyan-200" />
+                      <MicOff className="w-6 h-6 sm:w-7 sm:h-7 mb-0.5 text-cyan-200" />
                     )
                   ) : (
                     <Radio
-                      className={`w-9 h-9 mb-1 ${
+                      className={`w-6 h-6 sm:w-7 sm:h-7 mb-0.5 ${
                         isPttLocked
-                          ? 'text-red-300 animate-pulse'
+                          ? 'text-red-300'
                           : isTransmitting
-                          ? 'text-[#021b30] animate-pulse'
-                          : 'text-[#03233b]'
+                          ? 'text-[#00E5FF]'
+                          : 'text-[#00E5FF]/85'
                       }`}
                     />
                   )}
-                  <span className="font-tactical text-[16px] sm:text-[18px] font-extrabold tracking-wider text-white drop-shadow leading-tight">
+                  <span className="font-tactical text-[13px] sm:text-[15px] font-extrabold tracking-wider text-white leading-none">
                     {commMode === 'CONFERENCE'
                       ? isTransmitting
                         ? 'MIC AKTIF'
                         : 'MIC MUTE'
                       : isTransmitting
                       ? voxEnabled
-                        ? 'VOX TRANSMIT'
-                        : 'KLIK TUTUP PTT'
+                        ? 'VOX TX'
+                        : 'TUTUP PTT'
                       : isPttLocked
                       ? `LOCK: ${activeLockSpeaker}`
                       : voxEnabled
-                      ? 'VOX STANDBY'
+                      ? 'VOX SIAGA'
                       : isMasterDevice
-                      ? 'MASTER READY'
-                      : 'CLIENT READY'}
+                      ? 'MASTER SIAP'
+                      : 'CLIENT SIAP'}
                   </span>
-                  <span className="font-telemetry text-[10px] font-bold text-cyan-100 leading-tight mt-1">
+                  <span className="font-telemetry text-[8.5px] sm:text-[9px] font-bold text-[#00E5FF] leading-tight mt-0.5">
                     {commMode === 'CONFERENCE'
                       ? isTransmitting
-                        ? 'TEKAN UNTUK MUTE'
-                        : 'TEKAN UNTUK BICARA'
+                        ? 'TEKAN MUTE'
+                        : 'TEKAN BICARA'
                       : isTransmitting
-                      ? 'SALURAN DIKUNCI • RX OFF'
+                      ? 'SALURAN DIKUNCI'
                       : isPttLocked
-                      ? 'VOX & TX LOCKED'
+                      ? 'VOX & TX LOCK'
                       : voxEnabled
                       ? 'LANGSUNG BICARA'
-                      : 'TEKAN UNTUK BUKA PTT'}
+                      : 'TEKAN BUKA PTT'}
                   </span>
                 </div>
               </button>
@@ -8377,41 +8352,25 @@ export default function App() {
               />
             </section>
 
-            {(collisionBlockedNotice || isPttLocked || isTransmitting) && (
-              <div
-                className={`px-3.5 py-1 rounded-full font-telemetry text-[11px] font-bold text-center truncate max-w-full ${
-                  isPttLocked || collisionBlockedNotice
-                    ? 'bg-red-950/90 border border-red-400/80 text-red-100'
-                    : commMode === 'CONFERENCE'
-                    ? 'bg-amber-500/20 border border-amber-400 text-amber-100'
-                    : 'bg-[#082c61]/95 border border-blue-400/75 text-blue-100'
-                }`}
-              >
+            {(collisionBlockedNotice || isPttLocked) && (
+              <div className="px-3 py-0.5 rounded-full font-telemetry text-[10px] font-bold text-center truncate max-w-full bg-red-950/90 border border-red-400/80 text-red-100 shrink-0">
                 {collisionBlockedNotice
                   ? collisionBlockedNotice
-                  : isPttLocked
-                  ? `CHANNEL LOCKED: ${activeLockSpeaker} BICARA`
-                  : commMode === 'CONFERENCE'
-                  ? conferenceGateActive
-                    ? 'CONFERENCE TX AKTIF • BICARA BERSAMAAN'
-                    : 'CONFERENCE MIC SIAGA • TEKAN LAGI UTK MUTE'
-                  : voxEnabled
-                  ? 'TX AKTIF • HENING UTK LEPAS KUNCI'
-                  : 'TX AKTIF • TEKAN LAGI UTK TUTUP PTT'}
+                  : `CHANNEL LOCKED: ${activeLockSpeaker} BICARA`}
               </div>
             )}
           </div>
         </div>
 
-        {/* 7. MENU NAVIGASI BAWAH (5 IKON BESAR & LABEL JELAS: [Channels], [Chat], [Edit Nama], [Barcode], [Settings]) */}
-        <nav className="w-full bg-[#021526]/95 border-t border-cyan-400/40 px-1.5 py-1.5 grid grid-cols-5 gap-1 shrink-0">
+        {/* 7. MENU NAVIGASI BAWAH (5 IKON STATIS DENGAN JARAK RAPI) */}
+        <nav className="w-full bg-[#0A162B]/98 border-t border-[#00E5FF]/35 px-2 py-1 grid grid-cols-5 gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setActiveBottomModal('channels')}
-            className="min-h-[54px] flex flex-col items-center justify-center rounded-xl text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
+            className="min-h-[46px] px-1 flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:bg-[#2563EB]/25 cursor-pointer"
           >
-            <Radio className="w-5 h-5 text-[#60a5fa] mb-1" />
-            <span className="font-telemetry text-[10.5px] font-bold whitespace-nowrap">
+            <Radio className="w-4.5 h-4.5 text-[#00E5FF] mb-0.5" />
+            <span className="font-telemetry text-[9.5px] sm:text-[10px] font-bold whitespace-nowrap">
               [Channels]
             </span>
           </button>
@@ -8422,20 +8381,20 @@ export default function App() {
               setUnreadChatCount(0);
               setActiveBottomModal('chat');
             }}
-            className="relative min-h-[54px] flex flex-col items-center justify-center rounded-xl text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
+            className="relative min-h-[46px] px-1 flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:bg-[#2563EB]/25 cursor-pointer"
           >
-            <div className="relative mb-1">
-              <MessageSquare className="w-5 h-5 text-[#60a5fa]" />
+            <div className="relative mb-0.5">
+              <MessageSquare className="w-4.5 h-4.5 text-[#00E5FF]" />
               {unreadChatCount > 0 && (
                 <span
                   aria-label={`${unreadChatCount} pesan baru`}
-                  className="absolute -top-1 -right-2 min-w-[12px] h-[12px] px-1 rounded-full bg-[#60a5fa] border border-white shadow-[0_0_10px_#60a5fa] flex items-center justify-center text-[8px] font-extrabold text-[#02182b] animate-pulse"
+                  className="absolute -top-1 -right-2 min-w-[12px] h-[12px] px-1 rounded-full bg-[#00E5FF] border border-[#0A162B] flex items-center justify-center text-[8px] font-extrabold text-[#0A162B]"
                 >
                   {unreadChatCount > 9 ? '9+' : unreadChatCount}
                 </span>
               )}
             </div>
-            <span className="font-telemetry text-[10.5px] font-bold whitespace-nowrap">
+            <span className="font-telemetry text-[9.5px] sm:text-[10px] font-bold whitespace-nowrap">
               [Chat]
             </span>
           </button>
@@ -8443,10 +8402,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => openEditNameModal()}
-            className="min-h-[54px] flex flex-col items-center justify-center rounded-xl text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
+            className="min-h-[46px] px-1 flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:bg-[#2563EB]/25 cursor-pointer"
           >
-            <Pencil className="w-5 h-5 text-[#60a5fa] mb-1" />
-            <span className="font-telemetry text-[10.5px] font-bold whitespace-nowrap">
+            <Pencil className="w-4.5 h-4.5 text-[#00E5FF] mb-0.5" />
+            <span className="font-telemetry text-[9.5px] sm:text-[10px] font-bold whitespace-nowrap">
               [Edit Nama]
             </span>
           </button>
@@ -8454,10 +8413,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveBottomModal('barcode')}
-            className="min-h-[54px] flex flex-col items-center justify-center rounded-xl text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
+            className="min-h-[46px] px-1 flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:bg-[#2563EB]/25 cursor-pointer"
           >
-            <QrCode className="w-5 h-5 text-[#60a5fa] mb-1" />
-            <span className="font-telemetry text-[10.5px] font-bold whitespace-nowrap">
+            <QrCode className="w-4.5 h-4.5 text-[#00E5FF] mb-0.5" />
+            <span className="font-telemetry text-[9.5px] sm:text-[10px] font-bold whitespace-nowrap">
               [Barcode]
             </span>
           </button>
@@ -8468,10 +8427,10 @@ export default function App() {
               setSettingsTab('audio');
               setActiveBottomModal('settings');
             }}
-            className="min-h-[54px] flex flex-col items-center justify-center rounded-xl text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
+            className="min-h-[46px] px-1 flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:bg-[#2563EB]/25 cursor-pointer"
           >
-            <Settings className="w-5 h-5 text-[#60a5fa] mb-1" />
-            <span className="font-telemetry text-[10.5px] font-bold whitespace-nowrap">
+            <Settings className="w-4.5 h-4.5 text-[#00E5FF] mb-0.5" />
+            <span className="font-telemetry text-[9.5px] sm:text-[10px] font-bold whitespace-nowrap">
               [Settings]
             </span>
           </button>
@@ -8481,13 +8440,13 @@ export default function App() {
             MODAL POP-UP CHAT LAYAR PENUH (TERPISAH DARI LAYAR UTAMA)
            =================================================================== */}
         {activeBottomModal === 'chat' && (
-          <div className="fixed inset-0 bg-[#010c17]/98 backdrop-blur-md z-50 flex flex-col">
+          <div className="fixed inset-0 bg-[#0A162B]/98 backdrop-blur-md z-50 flex flex-col">
             <div className="w-full max-w-[540px] mx-auto h-[100dvh] flex flex-col p-3 sm:p-4 gap-3">
               {/* Header Modal Chat + Tombol Tutup Besar */}
-              <div className="flex items-center justify-between gap-2 pb-2.5 border-b-2 border-[#60a5fa]/45 shrink-0">
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b-2 border-[#00E5FF]/40 shrink-0">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <MessageSquare className="w-5.5 h-5.5 text-[#60a5fa] shrink-0" />
+                    <MessageSquare className="w-5.5 h-5.5 text-[#00E5FF] shrink-0" />
                     <h3 className="font-tactical text-[18px] sm:text-[20px] font-extrabold tracking-wider text-white truncate">
                       CHAT CH {String(channel).padStart(2, '0')}
                     </h3>
@@ -8499,7 +8458,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveBottomModal(null)}
-                  className="px-3.5 min-h-[46px] rounded-xl cyan-btn-glow text-[#02182b] font-tactical text-[13px] sm:text-[14px] font-extrabold tracking-wide flex items-center gap-1.5 shrink-0 cursor-pointer active:scale-95 transition-transform"
+                  className="px-3.5 min-h-[46px] rounded-xl cyan-btn-glow text-[#0A162B] font-tactical text-[13px] sm:text-[14px] font-extrabold tracking-wide flex items-center gap-1.5 shrink-0 cursor-pointer"
                 >
                   <X className="w-4.5 h-4.5 shrink-0" />
                   <span>TUTUP / KEMBALI KE PTT</span>
@@ -8520,10 +8479,10 @@ export default function App() {
                           key={preset}
                           type="button"
                           onClick={() => handleSendChatMessage(preset)}
-                          className={`min-h-[48px] px-2 py-2 rounded-xl font-tactical text-[14px] font-extrabold tracking-wider border-2 active:scale-95 transition-all cursor-pointer ${
+                          className={`min-h-[48px] px-2 py-2 rounded-xl font-tactical text-[14px] font-extrabold tracking-wider border-2 cursor-pointer ${
                             isSos
-                              ? 'bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border-amber-300 text-white shadow-[0_0_14px_rgba(239,68,68,0.45)]'
-                              : 'bg-[#052542] hover:bg-[#0b3564] border-[#60a5fa]/80 text-white shadow-[0_0_10px_rgba(59,130,246,0.22)]'
+                              ? 'bg-red-700 hover:bg-red-600 border-red-300 text-white'
+                              : 'bg-[#0c2244] hover:bg-[#2563EB]/45 border-[#00E5FF]/70 text-white'
                           }`}
                         >
                           {preset}
@@ -8535,7 +8494,7 @@ export default function App() {
               </div>
 
               {/* Daftar Riwayat Pesan Kontras Tinggi & Font Besar */}
-              <div className="flex-1 min-h-0 overflow-y-auto tactical-panel-inset rounded-2xl p-3 space-y-2.5 border border-cyan-400/35">
+              <div className="flex-1 min-h-0 overflow-y-auto tactical-panel-inset rounded-2xl p-3 space-y-2.5 border border-[#00E5FF]/35">
                 {(() => {
                   const channelMsgs = chatMessages.filter(
                     (m) => m.channel === channel
@@ -8543,7 +8502,7 @@ export default function App() {
                   if (channelMsgs.length === 0) {
                     return (
                       <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 space-y-2">
-                        <MessageSquare className="w-10 h-10 text-[#60a5fa]/65" />
+                        <MessageSquare className="w-10 h-10 text-[#00E5FF]/65" />
                         <div className="font-tactical text-[16px] font-bold text-white">
                           BELUM ADA PESAN DI CH {String(channel).padStart(2, '0')}
                         </div>
@@ -8569,20 +8528,20 @@ export default function App() {
                         <div
                           className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 border ${
                             isSosText
-                              ? 'bg-red-950/90 border-amber-400 text-white'
+                              ? 'bg-red-950/90 border-red-400 text-white'
                               : msg.isSelf
-                              ? 'bg-gradient-to-b from-[#1d4ed8] to-[#0f346b] border-[#93c5fd] text-white'
-                              : 'bg-[#04213b] border-cyan-400/60 text-white'
+                              ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
+                              : 'bg-[#0c2244] border-[#2563EB]/80 text-white'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-3 mb-1 font-telemetry text-[11.5px] font-extrabold">
                             <span
                               className={
                                 isSosText
-                                  ? 'text-amber-300'
+                                  ? 'text-red-300'
                                   : msg.isSelf
-                                  ? 'text-sky-200'
-                                  : 'text-[#60a5fa]'
+                                  ? 'text-[#00E5FF]'
+                                  : 'text-sky-200'
                               }
                             >
                               {msg.isSelf ? `${msg.callsign} (SAYA)` : msg.callsign}
@@ -8621,7 +8580,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={!chatInput.trim()}
-                  className="min-h-[50px] px-5 rounded-xl cyan-btn-glow text-[#02182b] font-tactical text-[15px] font-extrabold tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-45 shrink-0 cursor-pointer active:scale-95 transition-transform"
+                  className="min-h-[50px] px-5 rounded-xl cyan-btn-glow text-[#0A162B] font-tactical text-[15px] font-extrabold tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-45 shrink-0 cursor-pointer"
                 >
                   <Send className="w-4.5 h-4.5 shrink-0" />
                   <span>KIRIM</span>
@@ -8853,7 +8812,7 @@ export default function App() {
                       )}
 
                       {offlineAnswerToken && (
-                        <div className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400 text-amber-200 font-telemetry text-[11px] font-bold">
+                        <div className="px-3 py-2 rounded-xl bg-[#2563EB]/25 border border-[#00E5FF] text-[#00E5FF] font-telemetry text-[11px] font-bold">
                           LANGKAH 2 WIFI TANPA INTERNET: SCAN BARCODE BALASAN DI BAWAH INI DARI HP MASTER!
                         </div>
                       )}
@@ -9012,7 +8971,7 @@ export default function App() {
                       </div>
 
                       {scannerError && (
-                        <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/50 text-amber-200 font-telemetry text-[11px]">
+                        <div className="p-2.5 rounded-xl bg-[#2563EB]/20 border border-[#00E5FF]/60 text-cyan-100 font-telemetry text-[11px]">
                           {scannerError}
                         </div>
                       )}
@@ -9312,8 +9271,8 @@ export default function App() {
                           <span
                             className={`font-bold uppercase ${
                               micPermissionState === 'granted'
-                                ? 'text-[#60a5fa]'
-                                : 'text-amber-300'
+                                ? 'text-[#00E5FF]'
+                                : 'text-red-300'
                             }`}
                           >
                             {micPermissionState === 'granted'
@@ -9322,7 +9281,7 @@ export default function App() {
                           </span>
                         </div>
                         {micErrorNotice && (
-                          <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-400/50 text-amber-200 text-[10.5px]">
+                          <div className="p-2 rounded-lg bg-[#2563EB]/20 border border-[#00E5FF]/60 text-cyan-100 text-[10.5px]">
                             {micErrorNotice}
                           </div>
                         )}

@@ -38,114 +38,65 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Pure Tactical Royal Navy & Electric Blue background with subtle radar grid pattern (zero green tint) */
+/* Pure Tactical Dark Navy (#0A162B), Electric Blue (#2563EB) & Tactical Cyan (#00E5FF) */
 .tactical-grid-bg {
-  background-color: #031229;
+  background-color: #0A162B;
   background-image:
-    radial-gradient(circle at 50% 10%, rgba(59, 130, 246, 0.28), transparent 52%),
-    radial-gradient(circle at 85% 48%, rgba(37, 99, 235, 0.2), transparent 52%),
-    radial-gradient(circle at 15% 84%, rgba(29, 78, 216, 0.22), transparent 50%),
-    linear-gradient(to right, rgba(96, 165, 250, 0.07) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(96, 165, 250, 0.07) 1px, transparent 1px),
-    linear-gradient(165deg, #07244d 0%, #041938 52%, #020e22 100%);
-  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px, 24px 24px, 100% 100%;
+    radial-gradient(circle at 50% 10%, rgba(37, 99, 235, 0.24), transparent 52%),
+    radial-gradient(circle at 85% 48%, rgba(0, 229, 255, 0.12), transparent 50%),
+    linear-gradient(to right, rgba(0, 229, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 229, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(165deg, #0c1c38 0%, #0A162B 55%, #060f1f 100%);
+  background-size: 100% 100%, 100% 100%, 24px 24px, 24px 24px, 100% 100%;
 }
 
 .tactical-panel {
-  background: linear-gradient(155deg, rgba(10, 39, 82, 0.92) 0%, rgba(6, 27, 60, 0.92) 54%, rgba(3, 18, 42, 0.96) 100%);
-  border: 1.5px solid rgba(96, 165, 250, 0.55);
+  background: linear-gradient(155deg, rgba(13, 30, 62, 0.96) 0%, rgba(10, 22, 43, 0.97) 100%);
+  border: 1.5px solid rgba(0, 229, 255, 0.4);
   box-shadow:
-    0 0 18px rgba(37, 99, 235, 0.22),
-    0 0 12px rgba(59, 130, 246, 0.14),
-    inset 0 1px 0 rgba(147, 197, 253, 0.25);
+    0 0 14px rgba(37, 99, 235, 0.2),
+    inset 0 1px 0 rgba(0, 229, 255, 0.16);
 }
 
 .tactical-panel-inset {
-  background: linear-gradient(180deg, #020f24 0%, #051c3f 100%);
-  border: 1px solid rgba(96, 165, 250, 0.45);
-  box-shadow: inset 0 3px 10px rgba(0, 0, 0, 0.65);
+  background: linear-gradient(180deg, #061022 0%, #0A162B 100%);
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.65);
 }
 
 .cyan-glow-text {
   text-shadow:
-    0 0 12px rgba(96, 165, 250, 0.65),
-    0 0 22px rgba(37, 99, 235, 0.45);
+    0 0 10px rgba(0, 229, 255, 0.5),
+    0 0 18px rgba(37, 99, 235, 0.45);
 }
 
 .cyan-btn-glow {
-  background: linear-gradient(135deg, #60a5fa 0%, #3b82f6 52%, #1d4ed8 100%);
+  background: linear-gradient(135deg, #00E5FF 0%, #2563EB 100%);
   box-shadow:
-    0 0 18px rgba(59, 130, 246, 0.5),
-    0 0 14px rgba(37, 99, 235, 0.4),
-    inset 0 1px 1px rgba(255, 255, 255, 0.55);
+    0 0 14px rgba(0, 229, 255, 0.4),
+    inset 0 1px 1px rgba(255, 255, 255, 0.45);
 }
 
 .ptt-ring-outer {
-  background: radial-gradient(circle at 50% 35%, #60a5fa 0%, #3b82f6 44%, #1d4ed8 74%, #061b3d 100%);
+  background: radial-gradient(circle at 50% 35%, #2563EB 0%, #1d4ed8 58%, #0A162B 100%);
   box-shadow:
-    0 0 28px rgba(59, 130, 246, 0.52),
-    0 0 36px rgba(37, 99, 235, 0.36),
-    inset 0 2px 6px rgba(191, 219, 254, 0.55),
-    inset 0 -6px 14px rgba(0, 8, 24, 0.84);
+    0 0 20px rgba(37, 99, 235, 0.55),
+    inset 0 2px 6px rgba(0, 229, 255, 0.35),
+    inset 0 -6px 12px rgba(4, 10, 22, 0.85);
 }
 
 .ptt-ring-active {
-  background: radial-gradient(circle at 50% 35%, #dbeafe 0%, #60a5fa 45%, #2563eb 78%, #0c2654 100%);
+  background: radial-gradient(circle at 50% 35%, #00E5FF 0%, #2563EB 58%, #0A162B 100%);
   box-shadow:
-    0 0 42px rgba(96, 165, 250, 0.95),
-    0 0 65px rgba(37, 99, 235, 0.65),
-    inset 0 2px 10px rgba(255, 255, 255, 0.85),
-    inset 0 -6px 14px rgba(2, 16, 40, 0.85);
-  animation: pttTransmitHeartbeat 1.15s ease-in-out infinite;
+    0 0 28px rgba(0, 229, 255, 0.72),
+    0 0 42px rgba(37, 99, 235, 0.55),
+    inset 0 2px 8px rgba(255, 255, 255, 0.65),
+    inset 0 -6px 12px rgba(6, 15, 31, 0.85);
 }
 
-.ptt-inner-active-pulse {
-  animation: pttInnerCorePulse 1.15s ease-in-out infinite;
-}
-
-.ptt-tx-sonar-ring {
-  animation: pttTxSonarWave 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
-}
-
+.ptt-inner-active-pulse,
+.ptt-tx-sonar-ring,
 .ptt-tx-sonar-ring-delay {
-  animation: pttTxSonarWave 1.5s cubic-bezier(0, 0, 0.2, 1) 0.75s infinite;
+  animation: none;
 }
 
-@keyframes pttTransmitHeartbeat {
-  0%, 100% {
-    transform: scale(0.98);
-    box-shadow:
-      0 0 32px rgba(96, 165, 250, 0.88),
-      0 0 48px rgba(37, 99, 235, 0.68),
-      inset 0 2px 10px rgba(255, 255, 255, 0.8),
-      inset 0 -6px 14px rgba(2, 16, 40, 0.85);
-  }
-  50% {
-    transform: scale(1.035);
-    box-shadow:
-      0 0 58px rgba(147, 197, 253, 1),
-      0 0 85px rgba(59, 130, 246, 0.82),
-      inset 0 2px 14px rgba(255, 255, 255, 0.95),
-      inset 0 -6px 14px rgba(2, 16, 40, 0.85);
-  }
-}
-
-@keyframes pttInnerCorePulse {
-  0%, 100% {
-    transform: scale(1);
-  }
-  50% {
-    transform: scale(1.04);
-  }
-}
-
-@keyframes pttTxSonarWave {
-  0% {
-    transform: scale(0.96);
-    opacity: 0.85;
-  }
-  100% {
-    transform: scale(1.24);
-    opacity: 0;
-  }
-}
