@@ -2,18 +2,22 @@ package id.tniau.subdisrudal.tacticalptt
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.webkit.PermissionRequest
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.getcapacitor.BridgeActivity
 import com.getcapacitor.BridgeWebChromeClient
 
 /**
  * MainActivity Capacitor untuk TACTICAL NET-COMM SUBDISRUDAL.
- * Mendaftarkan `window.AndroidBridge` dan memberi izin Audio/Kamera ke WebView.
+ * Mendaftarkan `window.AndroidBridge`, mengatur safe-area agar UI tidak bertabrakan dengan
+ * status bar / navigation bar Android, serta memberi izin Audio/Kamera ke WebView.
  */
 class MainActivity : BridgeActivity() {
 
@@ -21,6 +25,17 @@ class MainActivity : BridgeActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Pastikan WebView tidak tumpang-tindih dengan Status Bar & 3-Button Navigation Bar
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.parseColor("#021024")
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.parseColor("#021024")
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         // Minta izin mikrofon, kamera (QR P2P), & notifikasi Foreground Service
         requestTacticalPermissions()

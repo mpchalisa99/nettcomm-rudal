@@ -619,8 +619,14 @@ export default function App() {
   const [offlineSignalingState, setOfflineSignalingState] =
     useState<OfflineSignalingState>('IDLE');
   const [offlineSignalingMessage, setOfflineSignalingMessage] = useState<string>('');
-  const [offlineWsEndpoint, setOfflineWsEndpoint] = useState<string>(
-    `ws://127.0.0.1:${LOCAL_WS_SIGNALING_PORT}`
+  const [offlineWsEndpoint, setOfflineWsEndpoint] = useState<string>(() =>
+    role === 'MASTER'
+      ? `ws://127.0.0.1:${LOCAL_WS_SIGNALING_PORT}`
+      : `ws://${
+          sanitizeLanIpAddress(manualMasterIp) ||
+          sanitizeLanIpAddress(urlInviteParams.masterIp) ||
+          DEFAULT_HOTSPOT_GATEWAY_IP
+        }:${LOCAL_WS_SIGNALING_PORT}`
   );
   const [offlineReconnectNonce, setOfflineReconnectNonce] = useState<number>(0);
   const [isNativeBgServiceActive, setIsNativeBgServiceActive] = useState<boolean>(false);
@@ -3051,67 +3057,91 @@ export default function App() {
         }
       };
 
+      // Set endpoint & status sinkron sejak awal agar CLIENT tidak pernah menampilkan ws://127.0.0.1:8080
+      const initialWsUrl =
+        buildLocalSignalingWsUrl(role, resolvedMasterIp, LOCAL_WS_SIGNALING_PORT) ||
+        (isMasterRole
+          ? `ws://127.0.0.1:${LOCAL_WS_SIGNALING_PORT}`
+          : `ws://${DEFAULT_HOTSPOT_GATEWAY_IP}:${LOCAL_WS_SIGNALING_PORT}`);
+      setOfflineWsEndpoint(initialWsUrl);
+      if (isMasterRole) {
+        setOfflineSignalingState('STARTING_SERVER');
+        setOfflineSignalingMessage(
+          `Menyalakan server lokal WS:${LOCAL_WS_SIGNALING_PORT} & UDP:${LOCAL_UDP_DISCOVERY_PORT}...`
+        );
+      } else {
+        setOfflineSignalingState('DISCOVERING');
+        setOfflineSignalingMessage(
+          `Mencari IP Master via UDP :${LOCAL_UDP_DISCOVERY_PORT} / Wi-Fi DHCP...`
+        );
+      }
+
       // Boot sequence khusus OFFLINE HOTSPOT
+      let isBootDiscovering = true;
       (async () => {
-        // Deteksi IPv4 LAN lokal (tanpa STUN/TURN, iceServers: [])
-        const rtcLocalIp = await detectLocalHotspotIpWebRTC();
-        if (isCancelled) return;
-        if (rtcLocalIp) {
-          detectedLanIpRef.current = rtcLocalIp;
-        }
-
-        if (isMasterRole) {
-          setOfflineSignalingState('STARTING_SERVER');
-          setOfflineSignalingMessage(
-            `Menyalakan server lokal WS:${LOCAL_WS_SIGNALING_PORT} & UDP:${LOCAL_UDP_DISCOVERY_PORT}...`
-          );
-          const serverRes = await invokeStartLocalMasterServer(
-            LOCAL_WS_SIGNALING_PORT,
-            LOCAL_UDP_DISCOVERY_PORT
-          );
+        try {
+          // Utamakan IP LAN native Android (instan <5ms, bebas IP seluler), fallback ke WebRTC ICE probe
+          const nativeLanIp = await invokeGetLocalHotspotIp();
+          const rtcLocalIp = nativeLanIp || (await detectLocalHotspotIpWebRTC());
           if (isCancelled) return;
-
-          const masterDisplayIp =
-            serverRes.reportedIp ||
-            (await invokeGetLocalHotspotIp()) ||
-            rtcLocalIp ||
-            DEFAULT_HOTSPOT_GATEWAY_IP;
-          if (isCancelled) return;
-
-          detectedLanIpRef.current = masterDisplayIp;
-          setDetectedMasterHostIp(masterDisplayIp);
-          setLocalIp((prev) => (prev === masterDisplayIp ? prev : masterDisplayIp));
-
-          if (!serverRes.nativeBridgeAvailable) {
-            setOfflineSignalingState('BROWSER_FALLBACK');
-            setOfflineSignalingMessage(serverRes.message);
-          } else {
-            setOfflineSignalingMessage(serverRes.message);
-          }
-
-          prepareNextOfflineMasterOfferRef.current();
-          connectLocalSignalingWebSocket();
-        } else {
-          // CLIENT: jalankan auto-discovery IP Master via AndroidBridge.discoverMasterIp() kecuali IP manual diisi
-          const explicitManual = sanitizeLanIpAddress(manualMasterIpRef.current);
-          if (explicitManual) {
-            resolvedMasterIp = explicitManual;
-            setDiscoveredMasterIp(explicitManual);
-            setDiscoveryStatusText(`IP Manual aktif: ${explicitManual}`);
-          } else {
-            setOfflineSignalingState('DISCOVERING');
-            setOfflineSignalingMessage(
-              'Mencari IP Master otomatis via Wi-Fi Gateway / UDP :8888...'
-            );
-            const disc = await invokeDiscoverMasterIp(rtcLocalIp || null);
-            if (isCancelled) return;
-            if (disc.ip) {
-              resolvedMasterIp = disc.ip;
-              setDiscoveredMasterIp(disc.ip);
+          if (rtcLocalIp) {
+            detectedLanIpRef.current = rtcLocalIp;
+            if (!isMasterRole) {
+              setLocalIp((prev) => (prev === rtcLocalIp ? prev : rtcLocalIp));
             }
-            setDiscoveryStatusText(disc.message);
           }
-          connectLocalSignalingWebSocket();
+
+          if (isMasterRole) {
+            const serverRes = await invokeStartLocalMasterServer(
+              LOCAL_WS_SIGNALING_PORT,
+              LOCAL_UDP_DISCOVERY_PORT
+            );
+            if (isCancelled) return;
+
+            const masterDisplayIp =
+              serverRes.reportedIp ||
+              nativeLanIp ||
+              rtcLocalIp ||
+              DEFAULT_HOTSPOT_GATEWAY_IP;
+            if (isCancelled) return;
+
+            detectedLanIpRef.current = masterDisplayIp;
+            setDetectedMasterHostIp(masterDisplayIp);
+            setLocalIp((prev) => (prev === masterDisplayIp ? prev : masterDisplayIp));
+
+            if (!serverRes.nativeBridgeAvailable) {
+              setOfflineSignalingState('BROWSER_FALLBACK');
+              setOfflineSignalingMessage(serverRes.message);
+            } else {
+              setOfflineSignalingMessage(serverRes.message);
+            }
+
+            prepareNextOfflineMasterOfferRef.current();
+            connectLocalSignalingWebSocket();
+          } else {
+            // CLIENT: jalankan auto-discovery IP Master via AndroidBridge.discoverMasterIp() kecuali IP manual diisi
+            const explicitManual = sanitizeLanIpAddress(manualMasterIpRef.current);
+            if (explicitManual) {
+              resolvedMasterIp = explicitManual;
+              setDiscoveredMasterIp(explicitManual);
+              setDiscoveryStatusText(`IP Manual aktif: ${explicitManual}`);
+            } else {
+              const disc = await invokeDiscoverMasterIp(rtcLocalIp || null);
+              if (isCancelled) return;
+              if (disc.ip) {
+                resolvedMasterIp = disc.ip;
+                setDiscoveredMasterIp(disc.ip);
+              }
+              setDiscoveryStatusText(disc.message);
+            }
+            connectLocalSignalingWebSocket();
+          }
+        } catch {
+          if (!isCancelled) {
+            connectLocalSignalingWebSocket();
+          }
+        } finally {
+          isBootDiscovering = false;
         }
       })();
 
@@ -3122,9 +3152,37 @@ export default function App() {
       };
       window.addEventListener('online', handleLanRestored);
 
+      let offlineWatchdogTick = 0;
       const offlineWatchdog = window.setInterval(() => {
         if (isCancelled) return;
-        connectLocalSignalingWebSocket();
+        offlineWatchdogTick += 1;
+
+        if (!isBootDiscovering) {
+          const wsClosedOrMissing =
+            !localHotspotWsRef.current ||
+            localHotspotWsRef.current.readyState === WebSocket.CLOSED;
+          if (
+            !isMasterRole &&
+            wsClosedOrMissing &&
+            !sanitizeLanIpAddress(manualMasterIpRef.current) &&
+            offlineWatchdogTick % 2 === 0
+          ) {
+            // Re-probe IP Master otomatis jika Master terlambat membuka aplikasi/server
+            void (async () => {
+              const disc = await invokeDiscoverMasterIp(detectedLanIpRef.current || null);
+              if (isCancelled) return;
+              if (disc.ip && disc.ip !== resolvedMasterIp) {
+                resolvedMasterIp = disc.ip;
+                setDiscoveredMasterIp(disc.ip);
+              }
+              setDiscoveryStatusText(disc.message);
+              connectLocalSignalingWebSocket();
+            })();
+          } else {
+            connectLocalSignalingWebSocket();
+          }
+        }
+
         if (isMasterRole) {
           broadcastPeerListSyncRef.current();
         }
@@ -6610,7 +6668,7 @@ export default function App() {
       )}
 
       <main
-        className={`w-full h-[100dvh] max-h-[100dvh] tactical-grid-bg flex flex-col justify-between relative overflow-hidden transition-all ${
+        className={`w-full h-[100dvh] max-h-[100dvh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] tactical-grid-bg flex flex-col justify-between relative overflow-hidden transition-all ${
           isMinimizedMode ? 'opacity-25 pointer-events-none scale-[0.98]' : 'opacity-100'
         } ${
           fullScreenStretch
@@ -6701,10 +6759,10 @@ export default function App() {
           </div>
 
           {/* 2. CARD STATUS JARINGAN (MAXIMIZED TOP PANEL) */}
-          <section className="tactical-panel rounded-2xl px-3 py-2 space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between gap-1.5">
+          <section className="tactical-panel rounded-2xl px-2.5 sm:px-3 py-2 space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-1">
               {/* Indikator Sinyal 4 Bar */}
-              <div className="px-2.5 py-1 rounded-lg bg-[#03192e] border border-cyan-400/40 flex items-end gap-0.5 shrink-0">
+              <div className="px-2 py-1 rounded-lg bg-[#03192e] border border-cyan-400/40 flex items-end gap-0.5 shrink-0">
                 <span className="w-1 h-2 rounded-xs bg-[#60a5fa]" />
                 <span className="w-1 h-3 rounded-xs bg-[#60a5fa]" />
                 <span className="w-1 h-4 rounded-xs bg-[#60a5fa]" />
@@ -6717,17 +6775,17 @@ export default function App() {
 
               {/* PING: [X] ms */}
               <div className="font-telemetry leading-none shrink-0">
-                <span className="text-[11px] font-bold text-cyan-200 mr-1">PING:</span>
-                <span className="text-[14px] font-extrabold text-white">
+                <span className="text-[10px] font-bold text-cyan-200 mr-0.5">PING:</span>
+                <span className="text-[13px] font-extrabold text-white">
                   {pingMs}ms
                 </span>
-                <span className="text-[10.5px] text-cyan-200/80 ml-0.5">
+                <span className="text-[9.5px] text-cyan-200/80 ml-0.5">
                   (+{pingDelta})
                 </span>
               </div>
 
               {/* Status LATENCY TINGGI / RENDAH */}
-              <div className="px-2 py-1 rounded-md border border-cyan-400/45 bg-[#031b32]/80 font-telemetry text-[10px] font-bold leading-tight text-white">
+              <div className="px-1.5 py-1 rounded-md border border-cyan-400/45 bg-[#031b32]/80 font-telemetry text-[9px] font-bold leading-tight text-white text-center shrink-0">
                 <span className={isHighLatency ? 'text-cyan-200' : 'text-[#60a5fa]'}>
                   {isHighLatency ? 'LAT TINGGI' : 'LAT RENDAH'}
                 </span>
@@ -6736,10 +6794,10 @@ export default function App() {
               {/* Tombol Refresh Ping */}
               <button
                 onClick={handleRefreshPing}
-                className="px-2.5 py-1 rounded-lg bg-[#05233e] hover:bg-[#09224d] border border-cyan-400/55 flex items-center gap-1 text-[11px] font-bold text-white transition-colors shrink-0 cursor-pointer"
+                className="px-2 py-1 rounded-lg bg-[#05233e] hover:bg-[#09224d] border border-cyan-400/55 flex items-center gap-1 text-[10.5px] font-bold text-white transition-colors shrink-0 cursor-pointer"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 text-[#60a5fa] ${
+                  className={`w-3 h-3 text-[#60a5fa] ${
                     isRefreshingPing ? 'animate-spin' : ''
                   }`}
                 />
@@ -6751,9 +6809,9 @@ export default function App() {
                 type="button"
                 onClick={handleEmergencyClear}
                 title="CLEAR: Putuskan WebSocket, Matikan Mikrofon, Hapus Cache & Reset ke Login"
-                className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border border-red-300/80 shadow-[0_0_10px_rgba(239,68,68,0.45)] text-white font-tactical text-[10.5px] font-extrabold tracking-wider flex items-center justify-center gap-1 active:scale-95 transition-all shrink-0 cursor-pointer"
+                className="px-2 py-1 rounded-lg bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border border-red-300/80 shadow-[0_0_10px_rgba(239,68,68,0.45)] text-white font-tactical text-[10px] font-extrabold tracking-wider flex items-center justify-center gap-1 active:scale-95 transition-all shrink-0 cursor-pointer"
               >
-                <ShieldAlert className="w-3.5 h-3.5 text-white shrink-0" />
+                <ShieldAlert className="w-3 h-3 text-white shrink-0" />
                 <span>CLEAR</span>
               </button>
             </div>

@@ -369,7 +369,18 @@ export async function detectLocalHotspotIpWebRTC(): Promise<string | null> {
     const ipRegex = /((?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3})/g;
     const matches = sdp.match(ipRegex);
     if (matches && matches.length > 0) {
-      return matches[0];
+      const uniqueIps = Array.from(new Set(matches));
+      uniqueIps.sort((a, b) => {
+        const score = (ip: string) => {
+          let s = 0;
+          if (ip.startsWith('192.168.')) s += 100;
+          else if (ip.startsWith('172.')) s += 40;
+          if (ip.endsWith('.1')) s += 20;
+          return s;
+        };
+        return score(b) - score(a);
+      });
+      return uniqueIps[0];
     }
     return null;
   } catch {

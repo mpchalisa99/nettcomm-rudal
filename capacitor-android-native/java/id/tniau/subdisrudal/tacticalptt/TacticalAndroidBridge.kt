@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -36,8 +37,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Fitur Offline Hotspot (0% Internet):
  * - MASTER: menyalakan Local WebSocket Signaling Server (TCP port 8080) &
  *   UDP Discovery Responder (UDP port 8888) langsung di HP Android.
- * - CLIENT: mengirim UDP Broadcast probe ke port 8888 + fallback pembacaan DHCP Gateway
- *   agar otomatis menemukan IP HP MASTER tanpa mengetik IP manual.
+ * - CLIENT: memprioritaskan jaringan Wi-Fi Hotspot (bindSocket/bindProcessToNetwork),
+ *   mengirim UDP Broadcast + Unicast probe ke port 8888, serta membaca DHCP Server/Gateway
+ *   Android agar otomatis menemukan IP HP MASTER meski Mobile Data aktif.
  * - Background Anti-Putus: menjalankan ForegroundPTTService (Mic + MediaPlayback + WakeLock).
  */
 class TacticalAndroidBridge(private val context: Context) {
@@ -61,6 +63,9 @@ class TacticalAndroidBridge(private val context: Context) {
     fun startLocalMasterServer(wsPort: Int, udpPort: Int): String {
         val safeWsPort = if (wsPort in 1024..65535) wsPort else 8080
         val safeUdpPort = if (udpPort in 1024..65535) udpPort else 8888
+
+        // Pastikan MASTER tidak terikat ke Wi-Fi client tertentu saat menjadi Hotspot AP
+        unbindProcessNetwork()
 
         synchronized(serverLock) {
             stopLocalMasterServerInternal()
@@ -98,7 +103,7 @@ class TacticalAndroidBridge(private val context: Context) {
                 pool.execute { udpDiscoveryLoop(udp) }
 
                 getLocalHotspotIp().ifEmpty { "192.168.43.1" }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 stopLocalMasterServerInternal()
                 "ERROR"
             }
@@ -107,6 +112,7 @@ class TacticalAndroidBridge(private val context: Context) {
 
     @JavascriptInterface
     fun stopLocalMasterServer() {
+        unbindProcessNetwork()
         synchronized(serverLock) {
             stopLocalMasterServerInternal()
         }
@@ -154,24 +160,45 @@ class TacticalAndroidBridge(private val context: Context) {
     @JavascriptInterface
     fun discoverMasterIp(): String {
         val udpPort = 8888
-        val targets = linkedSetOf("255.255.255.255")
+        val wifiNetwork = findActiveWifiNetwork()
 
-        // Tambahkan directed broadcast dari subnet Wi-Fi saat ini (mis. 192.168.43.255)
-        val ownIp = findBestLanIpv4(preferHotspotAp = false)
-        if (!ownIp.isNullOrEmpty()) {
-            val parts = ownIp.split('.')
+        // Ikat WebView/proses ke jaringan Wi-Fi Hotspot agar paket ws:// tidak nyasar ke data seluler (4G/5G)
+        if (wifiNetwork != null) {
+            bindProcessToWifiNetwork(wifiNetwork)
+        }
+
+        val wifiOwnIp = findWifiClientIpv4() ?: findBestLanIpv4(preferHotspotAp = false)
+        val dhcpGatewayIp = findWifiGatewayIpv4()
+
+        val targets = linkedSetOf<String>()
+        if (!dhcpGatewayIp.isNullOrEmpty()) {
+            targets.add(dhcpGatewayIp) // Unicast langsung ke DHCP Server / Gateway Hotspot Master
+        }
+        if (!wifiOwnIp.isNullOrEmpty()) {
+            val parts = wifiOwnIp.split('.')
             if (parts.size == 4) {
+                targets.add("${parts[0]}.${parts[1]}.${parts[2]}.1")
                 targets.add("${parts[0]}.${parts[1]}.${parts[2]}.255")
             }
         }
+        targets.add("255.255.255.255")
+        targets.add("192.168.43.1")
+        targets.add("192.168.43.255")
 
-        // 1. Coba UDP Broadcast Discovery (paling akurat meski Android 12+ mengacak IP Hotspot)
+        // 1. Coba UDP Broadcast & Unicast Discovery ke port 8888
         var probeSocket: DatagramSocket? = null
         try {
             probeSocket = DatagramSocket().apply {
                 broadcast = true
-                soTimeout = 750
+                soTimeout = 550
             }
+            if (wifiNetwork != null) {
+                try {
+                    wifiNetwork.bindSocket(probeSocket)
+                } catch (_: Exception) {
+                }
+            }
+
             val payload = DISCOVERY_REQUEST.toByteArray(StandardCharsets.UTF_8)
 
             repeat(2) {
@@ -189,12 +216,12 @@ class TacticalAndroidBridge(private val context: Context) {
                 try {
                     probeSocket.receive(reply)
                     val msg = String(reply.data, 0, reply.length, StandardCharsets.UTF_8).trim()
+                    val senderIp = reply.address?.hostAddress?.trim().orEmpty()
                     if (msg.startsWith(DISCOVERY_RESPONSE_PREFIX)) {
                         val declaredIp = msg.removePrefix(DISCOVERY_RESPONSE_PREFIX).trim()
-                        val senderIp = reply.address?.hostAddress?.trim().orEmpty()
                         val resolved = when {
-                            isValidPrivateIpv4(declaredIp) -> declaredIp
                             isValidPrivateIpv4(senderIp) -> senderIp
+                            isValidPrivateIpv4(declaredIp) -> declaredIp
                             else -> ""
                         }
                         if (resolved.isNotEmpty()) {
@@ -213,15 +240,14 @@ class TacticalAndroidBridge(private val context: Context) {
             }
         }
 
-        // 2. Fallback: baca DHCP Gateway aktif dari ConnectivityManager / WifiManager
-        val gatewayIp = findWifiGatewayIpv4()
-        if (!gatewayIp.isNullOrEmpty()) {
-            return gatewayIp
+        // 2. Fallback: DHCP Server / Gateway IP aktif dari Android ConnectivityManager / WifiManager
+        if (!dhcpGatewayIp.isNullOrEmpty()) {
+            return dhcpGatewayIp
         }
 
         // 3. Fallback subnet .1 dari IP lokal Wi-Fi client
-        if (!ownIp.isNullOrEmpty()) {
-            val parts = ownIp.split('.')
+        if (!wifiOwnIp.isNullOrEmpty()) {
+            val parts = wifiOwnIp.split('.')
             if (parts.size == 4) {
                 return "${parts[0]}.${parts[1]}.${parts[2]}.1"
             }
@@ -236,6 +262,9 @@ class TacticalAndroidBridge(private val context: Context) {
         connectionMode: String?,
         role: String?
     ): Boolean {
+        if (connectionMode != "OFFLINE_HOTSPOT") {
+            unbindProcessNetwork()
+        }
         return try {
             val intent = Intent(context, ForegroundPTTService::class.java).apply {
                 action = ForegroundPTTService.ACTION_START
@@ -256,6 +285,7 @@ class TacticalAndroidBridge(private val context: Context) {
 
     @JavascriptInterface
     fun stopForegroundPTTService() {
+        unbindProcessNetwork()
         try {
             val intent = Intent(context, ForegroundPTTService::class.java).apply {
                 action = ForegroundPTTService.ACTION_STOP
@@ -546,9 +576,88 @@ class TacticalAndroidBridge(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // Deteksi Interface IPv4 Hotspot & Gateway DHCP Android
+    // Wi-Fi Network Binding & Deteksi Interface Hotspot LAN (Non-Cellular)
     // -------------------------------------------------------------------------
+    private fun findActiveWifiNetwork(): Network? {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            @Suppress("DEPRECATION")
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return network
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun bindProcessToWifiNetwork(network: Network) {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                cm.bindProcessToNetwork(network)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unbindProcessNetwork() {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                cm.bindProcessToNetwork(null)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isCellularOrVirtualInterface(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.contains("rmnet") ||
+            lower.contains("ccmni") ||
+            lower.contains("pdp") ||
+            lower.contains("wwan") ||
+            lower.contains("clat") ||
+            lower.startsWith("v4-") ||
+            lower.startsWith("tun") ||
+            lower.startsWith("tap") ||
+            lower.startsWith("ppp") ||
+            lower.startsWith("dummy") ||
+            lower.contains("ipsec") ||
+            lower == "lo"
+    }
+
+    private fun findWifiClientIpv4(): String? {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                @Suppress("DEPRECATION")
+                for (network in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                    val lp = cm.getLinkProperties(network) ?: continue
+                    for (linkAddr in lp.linkAddresses) {
+                        val addr = linkAddr.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress
+                            if (isValidPrivateIpv4(ip)) return ip
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
     private fun findBestLanIpv4(preferHotspotAp: Boolean): String? {
+        // Untuk CLIENT, utamakan IP Wi-Fi langsung dari LinkProperties terlebih dahulu
+        if (!preferHotspotAp) {
+            findWifiClientIpv4()?.let { return it }
+        }
+
         val candidates = ArrayList<Pair<Int, String>>()
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
@@ -556,6 +665,9 @@ class TacticalAndroidBridge(private val context: Context) {
                 val iface = interfaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
                 val name = iface.name.lowercase()
+                // ABAIKAN interface data seluler (rmnet/ccmni) & VPN agar IP seperti 10.237.x.x tidak terpilih
+                if (isCellularOrVirtualInterface(name)) continue
+
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
@@ -564,20 +676,30 @@ class TacticalAndroidBridge(private val context: Context) {
                         if (!isValidPrivateIpv4(ip)) continue
                         var score = 10
                         if (preferHotspotAp) {
-                            if (name.startsWith("ap") || name.contains("softap") || name.startsWith("swlan")) {
+                            if (name.startsWith("ap") || name.contains("softap") || name.startsWith("swlan") || name.contains("tether")) {
+                                score += 70
+                            } else if (name.startsWith("wlan1") || name.startsWith("wlan2") || name.contains("bridge")) {
                                 score += 60
                             } else if (name.startsWith("wlan")) {
-                                score += 40
+                                score += 45
                             } else if (name.startsWith("rndis") || name.startsWith("eth")) {
                                 score += 25
                             }
                             if (ip.endsWith(".1")) {
-                                score += 30
+                                score += 35
                             }
                         } else {
-                            if (name.startsWith("wlan")) score += 50
+                            if (name.startsWith("wlan")) score += 60
                             else if (name.startsWith("eth")) score += 30
                         }
+
+                        // Prioritaskan subnet LAN/Hotspot standar 192.168.x.x di atas 172.16.x.x / 10.x.x.x
+                        if (ip.startsWith("192.168.")) {
+                            score += 40
+                        } else if (ip.startsWith("172.")) {
+                            score += 15
+                        }
+
                         candidates.add(score to ip)
                     }
                 }
@@ -588,17 +710,36 @@ class TacticalAndroidBridge(private val context: Context) {
     }
 
     private fun findWifiGatewayIpv4(): String? {
-        // 1. Android ConnectivityManager LinkProperties (akurat di Android 10–15)
+        // 1. Android ConnectivityManager LinkProperties (akurat di Android 10–15, termasuk saat Wi-Fi tanpa internet)
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
+                @Suppress("DEPRECATION")
                 for (network in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(network) ?: continue
                     if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
                     val lp: LinkProperties = cm.getLinkProperties(network) ?: continue
+
+                    // Android 11+ (API 30) memberikan alamat DHCP Server (IP HP Master) secara langsung
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val dhcpServer = lp.dhcpServerAddress
+                        if (dhcpServer is Inet4Address) {
+                            val ip = dhcpServer.hostAddress
+                            if (isValidPrivateIpv4(ip)) return ip
+                        }
+                    }
+
+                    // Cek default route terlebih dahulu, lalu route IPv4 mana pun yang memiliki gateway
                     for (route in lp.routes) {
                         val gw = route.gateway
                         if (route.isDefaultRoute && gw is Inet4Address) {
+                            val ip = gw.hostAddress
+                            if (isValidPrivateIpv4(ip)) return ip
+                        }
+                    }
+                    for (route in lp.routes) {
+                        val gw = route.gateway
+                        if (gw is Inet4Address) {
                             val ip = gw.hostAddress
                             if (isValidPrivateIpv4(ip)) return ip
                         }
@@ -608,21 +749,24 @@ class TacticalAndroidBridge(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        // 2. Fallback WifiManager DHCP Gateway
+        // 2. Fallback WifiManager DHCP Gateway / ServerAddress
         try {
             @Suppress("DEPRECATION")
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             @Suppress("DEPRECATION")
-            val gwInt = wm?.dhcpInfo?.gateway ?: 0
-            if (gwInt != 0) {
-                val ip = String.format(
-                    "%d.%d.%d.%d",
-                    gwInt and 0xFF,
-                    (gwInt shr 8) and 0xFF,
-                    (gwInt shr 16) and 0xFF,
-                    (gwInt shr 24) and 0xFF
-                )
-                if (isValidPrivateIpv4(ip)) return ip
+            val dhcp = wm?.dhcpInfo
+            val candidates = intArrayOf(dhcp?.serverAddress ?: 0, dhcp?.gateway ?: 0)
+            for (gwInt in candidates) {
+                if (gwInt != 0) {
+                    val ip = String.format(
+                        "%d.%d.%d.%d",
+                        gwInt and 0xFF,
+                        (gwInt shr 8) and 0xFF,
+                        (gwInt shr 16) and 0xFF,
+                        (gwInt shr 24) and 0xFF
+                    )
+                    if (isValidPrivateIpv4(ip)) return ip
+                }
             }
         } catch (_: Exception) {
         }
