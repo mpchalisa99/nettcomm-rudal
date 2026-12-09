@@ -27,12 +27,12 @@ jobs:
 
       - name: Install Dependensi & Build Web
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Siapkan Capacitor Android & Pasang Native Hotspot Bridge
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android
           node scripts/setup-android-native.mjs
           npx cap sync android
