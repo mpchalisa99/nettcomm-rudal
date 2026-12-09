@@ -11,7 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'prompt',
-        includeAssets: ['icon.svg', 'logo-swabuana.png', 'logo-petir.png'],
+        includeAssets: ['app-icon.png', 'icon-192.png', 'icon-512.png', 'logo-swabuana.png', 'logo-petir.png', 'logo-petir-red-bolt.png'],
         manifest: {
           id: '/',
           name: 'TACTICAL NET-COMM SUBDISRUDAL',
@@ -26,10 +26,16 @@ export default defineConfig(() => {
           scope: '/',
           icons: [
             {
-              src: '/icon.svg',
-              sizes: '192x192 512x512',
-              type: 'image/svg+xml',
-              purpose: 'any',
+              src: '/icon-192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any maskable',
+            },
+            {
+              src: '/icon-512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any maskable',
             },
           ],
         },

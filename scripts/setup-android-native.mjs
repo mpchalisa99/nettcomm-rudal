@@ -93,4 +93,37 @@ if (fs.existsSync(appGradlePath)) {
   console.log(`Patched android/app/build.gradle (kotlin-android, jvmTarget=${jvmTarget})`);
 }
 
-console.log('Native Android Hotspot Bridge setup complete!');
+// 5. Salin custom APK launcher icon PNGs ke res/mipmap-* dan hapus adaptive XML bawaan agar icon persis tampil di HP
+const resSourceDir = path.join(nativeSrcDir, 'res');
+const androidResDir = path.join(androidDir, 'app', 'src', 'main', 'res');
+if (fs.existsSync(resSourceDir)) {
+  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const density of densities) {
+    const srcDensityDir = path.join(resSourceDir, density);
+    const dstDensityDir = path.join(androidResDir, density);
+    if (!fs.existsSync(srcDensityDir)) continue;
+    fs.mkdirSync(dstDensityDir, { recursive: true });
+    for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png']) {
+      const srcFile = path.join(srcDensityDir, fileName);
+      if (fs.existsSync(srcFile)) {
+        fs.copyFileSync(srcFile, path.join(dstDensityDir, fileName));
+        console.log(`Copied Icon -> ${path.relative(rootDir, path.join(dstDensityDir, fileName))}`);
+      }
+    }
+    const oldForeground = path.join(dstDensityDir, 'ic_launcher_foreground.png');
+    if (fs.existsSync(oldForeground)) {
+      fs.unlinkSync(oldForeground);
+    }
+  }
+
+  const anydpiDir = path.join(androidResDir, 'mipmap-anydpi-v26');
+  for (const xmlName of ['ic_launcher.xml', 'ic_launcher_round.xml']) {
+    const xmlPath = path.join(anydpiDir, xmlName);
+    if (fs.existsSync(xmlPath)) {
+      fs.unlinkSync(xmlPath);
+      console.log(`Removed default adaptive XML -> ${path.relative(rootDir, xmlPath)}`);
+    }
+  }
+}
+
+console.log('Native Android Hotspot Bridge & Custom APK Icon setup complete!');

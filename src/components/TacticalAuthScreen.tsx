@@ -23,6 +23,7 @@ import {
 } from '../utils/androidBridge';
 import { MAX_STAR_CLIENTS } from '../utils/hybridSignaling';
 import { PASSCODE_HARIAN, deriveLocalPasscodeFingerprint } from '../utils/tacticalCrypto';
+import { LogoPetirBadge } from './LogoPetirBadge';
 
 interface TacticalAuthScreenProps {
   connectionMode: ConnectionMode;
@@ -88,6 +89,19 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   const nativeBridgeReady = hasAndroidBridge();
   const [showManualIpInput, setShowManualIpInput] = useState<boolean>(!nativeBridgeReady);
   const [localKeyFingerprint, setLocalKeyFingerprint] = useState<string>('MENUNGGU');
+  const [isDeviceOnline, setIsDeviceOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : false
+  );
+
+  useEffect(() => {
+    const syncOnline = () => setIsDeviceOnline(navigator.onLine);
+    window.addEventListener('online', syncOnline);
+    window.addEventListener('offline', syncOnline);
+    return () => {
+      window.removeEventListener('online', syncOnline);
+      window.removeEventListener('offline', syncOnline);
+    };
+  }, []);
 
   const isOffline = connectionMode === 'OFFLINE_HOTSPOT';
   const effectivePasscode = isPasscodeAuthenticated ? PASSCODE_HARIAN : passcodeInput;
@@ -110,28 +124,27 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   const effectiveTargetIp = (manualMasterIp || discoveredMasterIp || '192.168.43.1').trim();
 
   return (
-    <div className="min-h-[100dvh] w-full tactical-grid-bg text-[#e6f2ff] flex items-center justify-center p-3 sm:p-4 select-none overflow-y-auto">
-      <div className="w-full max-w-[440px] tactical-panel rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_0_50px_rgba(59,130,246,0.28)] my-auto">
+    <div className="min-h-[100dvh] w-full tactical-grid-bg text-[#e6f2ff] flex items-center justify-center px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] select-none overflow-y-auto">
+      <div className="w-full max-w-[440px] tactical-panel rounded-3xl p-3.5 sm:p-5 space-y-2.5 shadow-[0_0_50px_rgba(59,130,246,0.28)] my-auto">
         {/* HEADER IDENTITAS SISTEM DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR (KANAN ATAS) TRANSPARAN */}
-        <div className="space-y-2">
+        <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-12 h-12 sm:w-14 sm:h-14 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(96,165,250,0.65)]"
+              className="w-10 h-10 sm:w-13 sm:h-13 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(96,165,250,0.65)]"
             />
             <div className="flex-1 text-center min-w-0">
-              <h1 className="font-tactical text-[20px] sm:text-[22px] font-extrabold tracking-wider text-white cyan-glow-text leading-tight">
-                TACTICAL NET-COMM SUBDISRUDAL
+              <h1 className="font-tactical text-[18px] sm:text-[21px] font-extrabold tracking-wider text-white cyan-glow-text leading-tight">
+                TACTICAL NET-COMM
+                <span className="block text-[14px] sm:text-[16px] text-sky-200 tracking-[0.14em]">
+                  SUBDISRUDAL
+                </span>
               </h1>
-              <div className="font-telemetry text-[8.5px] font-bold text-blue-200/90 tracking-widest mt-0.5">
-                SISTEM KOMUNIKASI TAKTIS
-              </div>
             </div>
-            <img
-              src="/logo-petir.png"
-              alt="Logo Petir Komlek"
-              className="w-11 h-11 sm:w-13 sm:h-13 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(96,165,250,0.65)]"
+            <LogoPetirBadge
+              isOnlineActive={!isOffline && isDeviceOnline}
+              className="w-10 h-10 sm:w-12 sm:h-12"
             />
           </div>
 

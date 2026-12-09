@@ -108,6 +108,7 @@ import {
 import { TacticalAuthScreen } from './components/TacticalAuthScreen';
 import { CAPACITOR_NATIVE_FILES } from './data/capacitorNativeFiles';
 import { OfflineManualIpModal } from './components/OfflineManualIpModal';
+import { LogoPetirBadge } from './components/LogoPetirBadge';
 
 interface TacticalMember {
   id: string;
@@ -982,6 +983,7 @@ export default function App() {
   const [offlineAnswerQrUrl, setOfflineAnswerQrUrl] = useState<string>('');
   const [qrDisplayMode, setQrDisplayMode] = useState<'offlineFast' | 'inviteUrl'>('inviteUrl');
   const [isHotspotLanHubConnected, setIsHotspotLanHubConnected] = useState<boolean>(false);
+  const [isCloudMeshConnected, setIsCloudMeshConnected] = useState<boolean>(false);
   const seenPacketIdsRef = useRef<Set<string>>(new Set());
   const lastAnnounceReplyRef = useRef<Map<string, number>>(new Map());
   const memberLastSeenMapRef = useRef<Map<string, number>>(new Map());
@@ -3244,6 +3246,7 @@ export default function App() {
     setOfflineSignalingState('IDLE');
     setOfflineSignalingMessage('');
     setIsHotspotLanHubConnected(false);
+    setIsCloudMeshConnected(false);
 
     detectLocalHotspotIpWebRTC().then((detectedIp) => {
       if (isCancelled) return;
@@ -3270,6 +3273,7 @@ export default function App() {
 
         client.on('connect', () => {
           if (isCancelled) return;
+          setIsCloudMeshConnected(true);
           client.subscribe(CLOUD_MESH_TOPIC, { qos: 0 }, () => {
             const pkt = announcePacketBuilderRef.current();
             if (pkt) {
@@ -3281,6 +3285,13 @@ export default function App() {
             }
             flushPendingOutboxPackets();
           });
+        });
+
+        client.on('close', () => {
+          if (isCancelled) return;
+          const anyMqttConnected = activeMqttClients.some((c) => c.connected);
+          const peerOpen = Boolean(currentPeer && !currentPeer.disconnected && !currentPeer.destroyed);
+          setIsCloudMeshConnected(anyMqttConnected || peerOpen);
         });
 
         client.on('message', (_topic, payloadBuffer) => {
@@ -3344,6 +3355,7 @@ export default function App() {
           peer.destroy();
           return;
         }
+        setIsCloudMeshConnected(true);
         activeBoundPeerIdRef.current = openedId;
         setActiveBoundPeerId((prev) => (prev === openedId ? prev : openedId));
         connectToMasterAndPeers(peer, openedId);
@@ -3366,6 +3378,10 @@ export default function App() {
       });
 
       peer.on('disconnected', () => {
+        if (!isCancelled) {
+          const anyMqttConnected = activeMqttClients.some((c) => c.connected);
+          setIsCloudMeshConnected(anyMqttConnected);
+        }
         if (!isCancelled && !peer.destroyed) {
           try {
             peer.reconnect();
@@ -3523,6 +3539,7 @@ export default function App() {
         }
       });
       mqttClientsRef.current = [];
+      setIsCloudMeshConnected(false);
     };
   }, [
     isPasscodeAuthenticated,
@@ -5774,6 +5791,10 @@ export default function App() {
   const targetedClientsCount = activeChannelPeers.filter(
     (m) => talkAll || m.isTargeted
   ).length;
+  const isLogoPetirOnline =
+    connectionMode === 'OFFLINE_HOTSPOT'
+      ? isHotspotLanHubConnected || activeChannelPeers.length > 0
+      : isCloudMeshConnected || activeChannelPeers.length > 0;
 
   // Keep URL search/hash invite parameters in sync on mount and navigation
   useEffect(() => {
@@ -6678,9 +6699,9 @@ export default function App() {
             : 'max-w-[460px] sm:border-x-2 sm:border-[#60a5fa]/45 sm:shadow-[0_0_60px_rgba(37,99,235,0.25)]'
         }`}
       >
-        {/* TOP TELEMETRY STATUS STRIP + BADGE MODE AKTIF (OFFLINE LAN / ONLINE NET) + OPUS 20kbps + TX/RX kbps + MINI/FULL */}
-        <header className="px-2 py-1 flex items-center justify-between gap-1 text-[9px] font-telemetry text-cyan-100/95 border-b border-cyan-400/20 bg-[#03192e]/85 backdrop-blur-xs shrink-0">
-          <div className="flex items-center gap-1.5 min-w-0 truncate">
+        {/* TOP TELEMETRY STATUS STRIP + BADGE MODE AKTIF (OFFLINE LAN / ONLINE NET) + OPUS + TX/RX + MINI/FULL */}
+        <header className="px-2 py-1 flex items-center justify-between gap-1.5 text-[9px] font-telemetry text-cyan-100/95 border-b border-cyan-400/20 bg-[#03192e]/90 backdrop-blur-xs shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             {/* Badge Mode Aktif: OFFLINE LAN atau ONLINE NET */}
             <span
               title={
@@ -6688,7 +6709,7 @@ export default function App() {
                   ? 'Mode Offline Hotspot LAN (iceServers: [] • 0% Internet)'
                   : 'Mode Online Internet (WebRTC STUN/TURN + Cloud Signaling)'
               }
-              className={`px-1.5 py-0.5 rounded border font-extrabold text-[8.5px] tracking-wide flex items-center gap-1 shrink-0 ${
+              className={`px-1.5 py-0.5 rounded border font-extrabold text-[8.5px] tracking-wide flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 connectionMode === 'OFFLINE_HOTSPOT'
                   ? 'bg-[#0b2a5e] border-blue-400 text-blue-200 shadow-[0_0_8px_rgba(59,130,246,0.35)]'
                   : 'bg-[#063169] border-sky-400 text-sky-200 shadow-[0_0_8px_rgba(56,189,248,0.32)]'
@@ -6702,39 +6723,40 @@ export default function App() {
               <span>{connectionMode === 'OFFLINE_HOTSPOT' ? 'OFFLINE LAN' : 'ONLINE NET'}</span>
             </span>
 
-            <span className="tracking-tight font-bold text-[#60a5fa] truncate flex items-center gap-0.5">
+            <span className="tracking-tight font-bold text-[#60a5fa] whitespace-nowrap shrink-0 flex items-center gap-0.5">
               <Lock className="w-2.5 h-2.5 text-[#60a5fa] shrink-0 hidden sm:inline" />
-              OPUS {opusBitrateKbps}kbps
+              OPUS {opusBitrateKbps}k
             </span>
 
-            <span className="text-cyan-400/45 hidden sm:inline">•</span>
-            <span className="text-cyan-100/90 truncate" title={`Paket E2EE TX:${e2eEncryptedTxCount} RX:${e2eDecryptedRxCount}`}>
+            <span
+              className="text-cyan-100/90 truncate min-w-0"
+              title={`Paket E2EE TX:${e2eEncryptedTxCount} RX:${e2eDecryptedRxCount}`}
+            >
               TX:{isTransmitting ? opusBitrateKbps : liveTxKbps}/RX:{liveRxKbps}k
             </span>
           </div>
+
           <div className="flex items-center gap-1 shrink-0">
-            <span className="text-[#60a5fa] font-bold">{Math.min(48, pingMs)}ms</span>
-            <span className="text-cyan-400/50">|</span>
-            {/* Tombol Ikon Kecil Minimalkan (Minimize / Floating Mini Button) di Sudut Antarmuka */}
+            <span className="text-[#60a5fa] font-bold whitespace-nowrap">{Math.min(48, pingMs)}ms</span>
             <button
               type="button"
               onClick={handleEnterMinimizedMode}
-              title="Minimalkan ke Floating Mini Widget / Mode Latar Belakang (WebSocket & VOX Tetap Hidup)"
-              className="px-1.5 py-0.5 rounded border border-[#60a5fa] text-[9px] font-extrabold text-[#60a5fa] bg-[#042440] hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-0.5 cursor-pointer"
+              title="Minimalkan ke Floating Mini Widget / Mode Latar Belakang"
+              className="px-1.5 py-0.5 rounded border border-[#60a5fa] text-[8.5px] font-extrabold text-[#60a5fa] bg-[#042440] hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-0.5 whitespace-nowrap cursor-pointer"
             >
-              <Minimize2 className="w-2.5 h-2.5" />
+              <Minimize2 className="w-2.5 h-2.5 shrink-0" />
               <span>MINI</span>
             </button>
             <button
               type="button"
               onClick={handleToggleFullScreen}
               title="Layar Penuh HP (Fullscreen)"
-              className="px-1.5 py-0.5 rounded border border-cyan-400/60 text-[9px] font-bold text-cyan-100 bg-cyan-950/80 hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-0.5 cursor-pointer"
+              className="px-1.5 py-0.5 rounded border border-cyan-400/60 text-[8.5px] font-bold text-cyan-100 bg-cyan-950/80 hover:bg-[#60a5fa] hover:text-[#02182b] transition-colors flex items-center gap-0.5 whitespace-nowrap cursor-pointer"
             >
               {isFullScreen ? (
-                <Minimize2 className="w-2.5 h-2.5" />
+                <Minimize2 className="w-2.5 h-2.5 shrink-0" />
               ) : (
-                <Maximize2 className="w-2.5 h-2.5" />
+                <Maximize2 className="w-2.5 h-2.5 shrink-0" />
               )}
               <span>FULL</span>
             </button>
@@ -6742,85 +6764,89 @@ export default function App() {
         </header>
 
         {/* MAIN VERTICAL TACTICAL STACK - FITS 100% WITHIN ONE PHONE SCREEN */}
-        <div className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-3 py-1.5 flex flex-col justify-between gap-1.5 overflow-hidden">
-          {/* 1. HEADER DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR (KANAN ATAS) TRANSPARAN */}
-          <div className="flex items-center justify-between gap-2 shrink-0 pt-0.5 px-0.5">
+        <div className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-2.5 sm:px-3 py-1 flex flex-col justify-between gap-1.5 overflow-hidden">
+          {/* 1. HEADER DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR FLASHING MERAH (KANAN ATAS) */}
+          <div className="flex items-center justify-between gap-2 shrink-0 px-0.5">
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-10 h-10 sm:w-12 sm:h-12 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(96,165,250,0.65)]"
-            />
-            <h1 className="flex-1 text-center font-tactical text-[19px] sm:text-[25px] leading-tight font-extrabold tracking-[0.05em] text-[#eff6ff] cyan-glow-text truncate">
-              TACTICAL NET-COMM SUBDISRUDAL
-            </h1>
-            <img
-              src="/logo-petir.png"
-              alt="Logo Petir Komlek"
               className="w-9 h-9 sm:w-11 sm:h-11 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(96,165,250,0.65)]"
+            />
+            <h1 className="flex-1 text-center font-tactical text-[16.5px] sm:text-[22px] leading-none font-extrabold tracking-[0.06em] text-[#eff6ff] cyan-glow-text min-w-0">
+              <span className="block truncate">TACTICAL NET-COMM</span>
+              <span className="block text-[12px] sm:text-[15px] text-sky-200 tracking-[0.16em] mt-0.5">
+                SUBDISRUDAL
+              </span>
+            </h1>
+            <LogoPetirBadge
+              isOnlineActive={isLogoPetirOnline}
+              className="w-9 h-9 sm:w-11 sm:h-11"
             />
           </div>
 
-          {/* 2. CARD STATUS JARINGAN (MAXIMIZED TOP PANEL) */}
-          <section className="tactical-panel rounded-2xl px-2.5 sm:px-3 py-2 space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between gap-1">
-              {/* Indikator Sinyal 4 Bar */}
-              <div className="px-2 py-1 rounded-lg bg-[#03192e] border border-cyan-400/40 flex items-end gap-0.5 shrink-0">
-                <span className="w-1 h-2 rounded-xs bg-[#60a5fa]" />
-                <span className="w-1 h-3 rounded-xs bg-[#60a5fa]" />
-                <span className="w-1 h-4 rounded-xs bg-[#60a5fa]" />
+          {/* 2. CARD STATUS JARINGAN */}
+          <section className="tactical-panel rounded-2xl px-2.5 py-1.5 space-y-1 shrink-0">
+            <div className="flex items-center justify-between gap-1.5">
+              {/* Kiri: Sinyal + PING + LAT */}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="px-1.5 py-1 rounded-lg bg-[#03192e] border border-cyan-400/40 flex items-end gap-0.5 shrink-0">
+                  <span className="w-1 h-1.5 rounded-xs bg-[#60a5fa]" />
+                  <span className="w-1 h-2.5 rounded-xs bg-[#60a5fa]" />
+                  <span className="w-1 h-3.5 rounded-xs bg-[#60a5fa]" />
+                  <span
+                    className={`w-1 h-4 rounded-xs ${
+                      !isHighLatency ? 'bg-[#60a5fa]' : 'bg-cyan-900/70'
+                    }`}
+                  />
+                </div>
+
+                <div className="font-telemetry leading-none whitespace-nowrap">
+                  <span className="text-[9.5px] font-bold text-cyan-200 mr-0.5">PING:</span>
+                  <span className="text-[12.5px] font-extrabold text-white">{pingMs}ms</span>
+                  <span className="text-[9px] text-cyan-200/80 ml-0.5 hidden sm:inline">
+                    (+{pingDelta})
+                  </span>
+                </div>
+
                 <span
-                  className={`w-1 h-5 rounded-xs ${
-                    !isHighLatency ? 'bg-[#60a5fa]' : 'bg-cyan-900/70'
+                  className={`px-1.5 py-0.5 rounded border border-cyan-400/40 bg-[#031b32]/85 font-telemetry text-[8.5px] font-bold whitespace-nowrap shrink-0 ${
+                    isHighLatency ? 'text-cyan-200' : 'text-[#60a5fa]'
                   }`}
-                />
-              </div>
-
-              {/* PING: [X] ms */}
-              <div className="font-telemetry leading-none shrink-0">
-                <span className="text-[10px] font-bold text-cyan-200 mr-0.5">PING:</span>
-                <span className="text-[13px] font-extrabold text-white">
-                  {pingMs}ms
-                </span>
-                <span className="text-[9.5px] text-cyan-200/80 ml-0.5">
-                  (+{pingDelta})
-                </span>
-              </div>
-
-              {/* Status LATENCY TINGGI / RENDAH */}
-              <div className="px-1.5 py-1 rounded-md border border-cyan-400/45 bg-[#031b32]/80 font-telemetry text-[9px] font-bold leading-tight text-white text-center shrink-0">
-                <span className={isHighLatency ? 'text-cyan-200' : 'text-[#60a5fa]'}>
+                >
                   {isHighLatency ? 'LAT TINGGI' : 'LAT RENDAH'}
                 </span>
               </div>
 
-              {/* Tombol Refresh Ping */}
-              <button
-                onClick={handleRefreshPing}
-                className="px-2 py-1 rounded-lg bg-[#05233e] hover:bg-[#09224d] border border-cyan-400/55 flex items-center gap-1 text-[10.5px] font-bold text-white transition-colors shrink-0 cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 text-[#60a5fa] ${
-                    isRefreshingPing ? 'animate-spin' : ''
-                  }`}
-                />
-                <span>Ping</span>
-              </button>
+              {/* Kanan: Refresh Ping & Emergency CLEAR */}
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRefreshPing}
+                  className="px-2 py-1 rounded-lg bg-[#05233e] hover:bg-[#09224d] border border-cyan-400/55 flex items-center gap-1 text-[10px] font-bold text-white transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 text-[#60a5fa] ${
+                      isRefreshingPing ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>Ping</span>
+                </button>
 
-              {/* Tombol CLEAR (Dipindahkan ke posisi tombol CLIENT, tombol CLIENT dihilangkan) */}
-              <button
-                type="button"
-                onClick={handleEmergencyClear}
-                title="CLEAR: Putuskan WebSocket, Matikan Mikrofon, Hapus Cache & Reset ke Login"
-                className="px-2 py-1 rounded-lg bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border border-red-300/80 shadow-[0_0_10px_rgba(239,68,68,0.45)] text-white font-tactical text-[10px] font-extrabold tracking-wider flex items-center justify-center gap-1 active:scale-95 transition-all shrink-0 cursor-pointer"
-              >
-                <ShieldAlert className="w-3 h-3 text-white shrink-0" />
-                <span>CLEAR</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={handleEmergencyClear}
+                  title="CLEAR: Putuskan Koneksi, Matikan Mikrofon, Hapus Cache & Reset ke Login"
+                  className="px-2 py-1 rounded-lg bg-gradient-to-r from-red-700 to-red-600 hover:from-red-600 hover:to-red-500 border border-red-300/80 shadow-[0_0_10px_rgba(239,68,68,0.45)] text-white font-tactical text-[10px] font-extrabold tracking-wider flex items-center justify-center gap-1 active:scale-95 transition-all whitespace-nowrap cursor-pointer"
+                >
+                  <ShieldAlert className="w-3 h-3 text-white shrink-0" />
+                  <span>CLEAR</span>
+                </button>
+              </div>
             </div>
 
-            {/* Teks Informasi Peran, IP Lokal, Status AES-GCM & Kapasitas Star Topology */}
-            <div className="flex items-center justify-between font-telemetry text-[10px] text-white/95 border-t border-cyan-400/25 pt-1 gap-1.5">
-              <div className="truncate">
+            {/* Teks Informasi Peran, IP Lokal & Kapasitas Star Topology */}
+            <div className="flex items-center justify-between font-telemetry text-[9.5px] text-white/95 border-t border-cyan-400/20 pt-1 gap-1.5">
+              <div className="truncate min-w-0">
                 <span className="font-semibold">PERAN: {permanentRoleLabel}</span>{' '}
                 <span
                   className={
@@ -6836,7 +6862,7 @@ export default function App() {
                   )
                 </span>
                 {isNativeBgServiceActive && (
-                  <span className="ml-1 text-sky-300 font-bold text-[8.5px]">• FG-SVC</span>
+                  <span className="ml-1 text-sky-300 font-bold text-[8px]">• FG-SVC</span>
                 )}
                 {lastAesIvPreview && (
                   <span className="ml-1.5 text-blue-300 font-bold hidden sm:inline">
@@ -6844,7 +6870,7 @@ export default function App() {
                   </span>
                 )}
               </div>
-              <div className="shrink-0">
+              <div className="shrink-0 whitespace-nowrap">
                 Peer:{' '}
                 <strong className="text-white">
                   {isMasterDevice
@@ -6858,7 +6884,7 @@ export default function App() {
             {/* Indikator Signaling Lokal OFFLINE HOTSPOT (IP Master / Fallback Browser / Input IP Manual) */}
             {connectionMode === 'OFFLINE_HOTSPOT' && (
               <div
-                className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg border font-telemetry text-[8.5px] ${
+                className={`flex items-center justify-between gap-1.5 px-2 py-0.5 rounded-lg border font-telemetry text-[8.5px] ${
                   isHotspotLanHubConnected
                     ? 'bg-blue-950/75 border-blue-400/75 text-blue-100'
                     : offlineSignalingState === 'BROWSER_FALLBACK'
@@ -6907,7 +6933,7 @@ export default function App() {
                         }
                       }}
                       title="Auto-Discover IP Master via AndroidBridge / DHCP Gateway"
-                      className="px-1.5 py-0.5 rounded bg-blue-900/80 hover:bg-blue-800 border border-blue-400/70 text-blue-100 font-bold cursor-pointer"
+                      className="px-1.5 py-0.5 rounded bg-blue-900/80 hover:bg-blue-800 border border-blue-400/70 text-blue-100 font-bold whitespace-nowrap cursor-pointer"
                     >
                       {isDiscoveringMasterIp ? '...' : 'Scan'}
                     </button>
@@ -6915,7 +6941,7 @@ export default function App() {
                       type="button"
                       onClick={() => setIsManualIpModalOpen(true)}
                       title="Input IP Manual WebSocket Master (ws://<IP>:8080)"
-                      className="px-1.5 py-0.5 rounded bg-[#082c61] hover:bg-[#0d408c] border border-sky-400/75 text-sky-200 font-bold cursor-pointer"
+                      className="px-1.5 py-0.5 rounded bg-[#082c61] hover:bg-[#0d408c] border border-sky-400/75 text-sky-200 font-bold whitespace-nowrap cursor-pointer"
                     >
                       IP Manual
                     </button>
@@ -6925,7 +6951,7 @@ export default function App() {
             )}
 
             {capacityWarningNotice && (
-              <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-amber-950/80 border border-amber-400 text-amber-200 font-telemetry text-[8.5px] font-bold">
+              <div className="flex items-center justify-between gap-2 px-2 py-0.5 rounded-lg bg-amber-950/80 border border-amber-400 text-amber-200 font-telemetry text-[8.5px] font-bold">
                 <span className="truncate">{capacityWarningNotice}</span>
                 <button
                   type="button"
@@ -6938,77 +6964,74 @@ export default function App() {
             )}
           </section>
 
-          {/* 3. CARD CHANNEL SELECTOR (MAXIMIZED) */}
-          <section className="tactical-panel rounded-2xl px-3 py-2 shrink-0">
-            <div className="flex items-center justify-between gap-2.5">
+          {/* 3. CARD CHANNEL SELECTOR (RINGKAS 1 BARIS + KEEP-ALIVE) */}
+          <section className="tactical-panel rounded-2xl px-2.5 py-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-2">
               {/* Knob Kiri (Channel - 1) */}
               <button
+                type="button"
                 onClick={() => setChannel((c) => (c > 1 ? c - 1 : 99))}
                 aria-label="Channel Sebelumnya"
-                className="w-11 h-11 rounded-full bg-gradient-to-b from-[#0e3166] to-[#031c32] border-2 border-[#60a5fa]/70 shadow-[0_0_12px_rgba(59,130,246,0.28)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
+                className="w-10 h-10 rounded-full bg-gradient-to-b from-[#0e3166] to-[#031c32] border-2 border-[#60a5fa]/70 shadow-[0_0_12px_rgba(59,130,246,0.28)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
               >
-                <div className="w-6.5 h-6.5 rounded-full border border-cyan-300/40 bg-[#052946] relative">
-                  <span className="w-0.5 h-2.5 bg-white rounded-full absolute bottom-1 right-1.5 rotate-[-35deg]" />
+                <div className="w-5.5 h-5.5 rounded-full border border-cyan-300/40 bg-[#052946] relative">
+                  <span className="w-0.5 h-2 bg-white rounded-full absolute bottom-1 right-1.5 rotate-[-35deg]" />
                 </div>
               </button>
 
-              {/* Layar Tengah CHANNEL */}
-              <div className="flex-1 tactical-panel-inset rounded-xl py-1.5 px-2.5 text-center">
-                <div className="font-tactical text-[25px] leading-none font-extrabold tracking-[0.1em] text-white cyan-glow-text">
+              {/* Layar Tengah CHANNEL (Klik untuk Buka Daftar Channel) */}
+              <button
+                type="button"
+                onClick={() => setActiveBottomModal('channels')}
+                title="Ketuk untuk memilih daftar channel cepat"
+                className="flex-1 min-w-0 tactical-panel-inset rounded-xl py-1.5 px-2 text-center hover:border-blue-300/80 transition-colors cursor-pointer"
+              >
+                <div className="font-tactical text-[21px] sm:text-[24px] leading-none font-extrabold tracking-[0.08em] text-white cyan-glow-text whitespace-nowrap">
                   CHANNEL {String(channel).padStart(2, '0')}
                 </div>
-                <div className="font-telemetry text-[10px] text-cyan-200 tracking-wider mt-0.5">
+                <div className="font-telemetry text-[9px] text-cyan-200 tracking-wider mt-0.5 truncate">
                   {permanentRoleLabel} AKTIF • {activeChannelPeers.length} ONLINE
                 </div>
-              </div>
+              </button>
 
               {/* Knob Kanan (Channel + 1) */}
               <button
+                type="button"
                 onClick={() => setChannel((c) => (c < 99 ? c + 1 : 1))}
                 aria-label="Channel Berikutnya"
-                className="w-11 h-11 rounded-full bg-gradient-to-b from-[#0e3166] to-[#031c32] border-2 border-[#60a5fa]/70 shadow-[0_0_12px_rgba(59,130,246,0.28)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
+                className="w-10 h-10 rounded-full bg-gradient-to-b from-[#0e3166] to-[#031c32] border-2 border-[#60a5fa]/70 shadow-[0_0_12px_rgba(59,130,246,0.28)] flex items-center justify-center active:scale-95 transition-transform shrink-0 cursor-pointer"
               >
-                <div className="w-6.5 h-6.5 rounded-full border border-cyan-300/40 bg-[#052946] relative">
-                  <span className="w-0.5 h-2.5 bg-white rounded-full absolute bottom-1 left-1.5 rotate-[35deg]" />
+                <div className="w-5.5 h-5.5 rounded-full border border-cyan-300/40 bg-[#052946] relative">
+                  <span className="w-0.5 h-2 bg-white rounded-full absolute bottom-1 left-1.5 rotate-[35deg]" />
                 </div>
               </button>
 
-              {/* Kolom Kanan: TOMBOL KEEP:ON DI ATAS PERSIS TOMBOL BARCODE (Menggantikan posisi lama EMERGENCY CLEAR) */}
-              <div className="flex flex-col items-stretch gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setKeepAliveEnabled((prev) => !prev)}
-                  title="Keep-Alive Silent Audio Stream (Agar WebSocket & Audio Tetap Hidup Saat Layar HP Mati / Masuk Saku)"
-                  className={`px-2.5 py-1 rounded-lg border font-telemetry text-[9.5px] font-extrabold flex items-center justify-center gap-1 active:scale-95 transition-all cursor-pointer ${
-                    keepAliveEnabled
-                      ? 'bg-[#08234f] border-[#60a5fa] text-[#60a5fa] shadow-[0_0_10px_rgba(59,130,246,0.28)]'
-                      : 'bg-[#031829] border-cyan-500/35 text-cyan-300/60'
-                  }`}
-                >
-                  {keepAliveEnabled
-                    ? isBackgroundMode
-                      ? 'SAKU:AKTIF'
-                      : 'KEEP:ON'
-                    : 'KEEP:OFF'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveBottomModal('barcode')}
-                  className="py-1 px-2.5 rounded-lg bg-[#052542] hover:bg-[#0a2554] border border-[#60a5fa]/65 flex items-center justify-center gap-1 text-[9.5px] font-bold text-white transition-colors cursor-pointer"
-                >
-                  <QrCode className="w-3.5 h-3.5 text-[#60a5fa] shrink-0" />
-                  <span>BARCODE</span>
-                </button>
-              </div>
+              {/* Tombol KEEP:ON / SAKU:AKTIF */}
+              <button
+                type="button"
+                onClick={() => setKeepAliveEnabled((prev) => !prev)}
+                title="Keep-Alive Silent Audio Stream (Agar Koneksi & Audio Tetap Hidup Saat Layar Mati / Saku)"
+                className={`px-2.5 min-h-[40px] rounded-xl border font-telemetry text-[9.5px] font-extrabold flex items-center justify-center active:scale-95 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  keepAliveEnabled
+                    ? 'bg-[#08234f] border-[#60a5fa] text-[#60a5fa] shadow-[0_0_10px_rgba(59,130,246,0.28)]'
+                    : 'bg-[#031829] border-cyan-500/35 text-cyan-300/60'
+                }`}
+              >
+                {keepAliveEnabled
+                  ? isBackgroundMode
+                    ? 'SAKU:ON'
+                    : 'KEEP:ON'
+                  : 'KEEP:OFF'}
+              </button>
             </div>
           </section>
 
-          {/* 4. GRID USER / ANGGOTA (REAL PEERS ONLY - MAXIMIZED) */}
+          {/* 4. GRID USER, KENDALI VOX & ANGGOTA */}
           <section className="space-y-1.5 shrink-0">
-            {/* Baris Atas: Tombol TALK ALL, ID SAYA: [CALLSIGN], Edit Nama & TOMBOL OVERRIDE */}
+            {/* Baris Atas: TALK ALL, ID & Edit Callsign, OVERRIDE */}
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
                 onClick={() => {
                   const next = !talkAll;
                   setTalkAll(next);
@@ -7016,38 +7039,39 @@ export default function App() {
                     setMembers((prev) => prev.map((m) => ({ ...m, isTargeted: true })));
                   }
                 }}
-                className={`px-3 py-1.5 rounded-full font-tactical text-[13px] font-bold tracking-wider flex items-center gap-1 transition-all shrink-0 cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-full font-tactical text-[12px] font-bold tracking-wider flex items-center gap-1 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                   talkAll
                     ? 'cyan-btn-glow text-white border border-white/50'
                     : 'bg-[#052542] text-cyan-200 border border-cyan-400/50'
                 }`}
               >
-                <Radio className="w-3.5 h-3.5" />
+                <Radio className="w-3.5 h-3.5 shrink-0" />
                 <span>TALK ALL</span>
               </button>
 
-              <div className="flex-1 min-w-0 tactical-panel rounded-full px-3 py-1.5 flex items-center justify-between gap-1.5">
-                <div className="font-telemetry text-[10.5px] truncate">
-                  <span className="text-cyan-200/90">ID: </span>
+              <button
+                type="button"
+                onClick={() => openEditNameModal()}
+                title="Ketuk untuk mengubah Callsign / Peran"
+                className="flex-1 min-w-0 tactical-panel rounded-full px-2.5 py-1.5 flex items-center justify-between gap-1.5 hover:border-blue-300 transition-colors cursor-pointer"
+              >
+                <div className="font-telemetry text-[10px] truncate">
+                  <span className="text-cyan-200/85">ID: </span>
                   <strong className="text-white font-bold">{myCallsign}</strong>
                 </div>
-                <button
-                  onClick={() => openEditNameModal()}
-                  className="px-2 py-0.5 rounded-full bg-[#041d34] hover:bg-[#082047] border border-cyan-400/50 flex items-center gap-1 text-[10px] font-medium text-cyan-100 shrink-0 cursor-pointer"
-                >
+                <span className="px-1.5 py-0.5 rounded-full bg-[#041d34] border border-cyan-400/50 flex items-center gap-1 text-[9.5px] font-medium text-cyan-100 whitespace-nowrap shrink-0">
                   <Pencil className="w-2.5 h-2.5 text-[#60a5fa]" />
                   <span>Edit</span>
-                </button>
-              </div>
+                </span>
+              </button>
 
-              {/* Tombol Kontrol (OVERRIDE) — Toggle Prioritas Pengambilalihan Saluran */}
               <button
                 type="button"
                 role="switch"
                 aria-checked={isPriorityOverride}
                 onClick={handleTogglePriorityOverride}
                 title="TOMBOL OVERRIDE PRIORITAS: Hentikan transmisi klien lain seketika & ambil alih saluran suara"
-                className={`px-2.5 py-1.5 rounded-full border font-tactical text-[10.5px] font-extrabold tracking-wider flex items-center gap-1 shrink-0 active:scale-95 transition-all cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-full border font-tactical text-[10.5px] font-extrabold tracking-wider flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-95 transition-all cursor-pointer ${
                   isPriorityOverride
                     ? 'bg-gradient-to-r from-amber-400 to-[#60a5fa] text-[#02182b] border-white shadow-[0_0_16px_rgba(251,191,36,0.75)]'
                     : 'bg-[#052946] hover:bg-[#0b285a] text-[#60a5fa] border-[#60a5fa]/75 shadow-[0_0_10px_rgba(59,130,246,0.25)]'
@@ -7060,7 +7084,7 @@ export default function App() {
                 />
                 <span>OVERRIDE</span>
                 <span
-                  className={`w-2 h-2 rounded-full ${
+                  className={`w-1.5 h-1.5 rounded-full ${
                     isPriorityOverride
                       ? 'bg-[#02182b] animate-ping'
                       : 'bg-cyan-400/50'
@@ -7069,25 +7093,22 @@ export default function App() {
               </button>
             </div>
 
-            {/* Baris Tengah: Panel Sakelar VOX (VOX On/Off Switch), Keep-Alive Saku/Layar Mati & Pengatur Sensitivitas (Threshold Slider Anti-Bising/Angin) */}
-            <div className="tactical-panel rounded-xl px-2.5 py-1.5 flex flex-col gap-1 border border-[#60a5fa]/60">
-              {/* Baris 1: Tombol Sakelar VOX (On/Off Switch) + Mode Preset Anti-Bising/Angin + Keep-Alive Saku + Hold Time */}
-              <div className="flex items-center justify-between gap-1">
-                {/* Tombol Sakelar VOX (VOX On/Off Switch) */}
+            {/* Baris Tengah: Panel Sakelar VOX, Preset Lingkungan & Slider THR */}
+            <div className="tactical-panel rounded-xl px-2 py-1.5 flex flex-col gap-1 border border-[#60a5fa]/60">
+              <div className="flex items-center justify-between gap-1 overflow-x-auto no-scrollbar">
                 <button
                   type="button"
                   role="switch"
                   aria-checked={voxEnabled}
                   onClick={handleToggleVoxSwitch}
-                  className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 transition-all shrink-0 cursor-pointer ${
+                  className={`px-2 py-1 rounded-lg border flex items-center gap-1 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                     voxEnabled
                       ? 'bg-[#0a2757] border-[#60a5fa] text-white shadow-[0_0_10px_rgba(59,130,246,0.3)]'
                       : 'bg-[#031829] border-cyan-500/35 text-cyan-200/75'
                   }`}
                 >
-                  {/* Visual Sliding Switch Track & Knob */}
                   <div
-                    className={`w-6.5 h-3.5 rounded-full p-0.5 flex items-center transition-colors ${
+                    className={`w-6 h-3.5 rounded-full p-0.5 flex items-center transition-colors ${
                       voxEnabled ? 'bg-[#60a5fa] justify-end' : 'bg-[#02101c] border border-cyan-500/40 justify-start'
                     }`}
                   >
@@ -7097,13 +7118,13 @@ export default function App() {
                       }`}
                     />
                   </div>
-                  <span className="font-tactical text-[11px] font-extrabold tracking-wider">
+                  <span className="font-tactical text-[10.5px] font-extrabold tracking-wider">
                     {voxEnabled ? 'VOX:ON' : 'VOX:OFF'}
                   </span>
                 </button>
 
-                {/* Tombol Preset Cepat VOX: TENANG (20% optimal), RAMAI (50%), ANGIN (80%) */}
-                <div className="flex items-center gap-1 min-w-0">
+                {/* Preset Lingkungan VOX */}
+                <div className="flex items-center gap-1 shrink-0">
                   {[
                     { label: 'TENANG', val: 20 },
                     { label: 'RAMAI', val: 50 },
@@ -7114,11 +7135,9 @@ export default function App() {
                       <button
                         key={preset.label}
                         type="button"
-                        onClick={() => {
-                          setVoxThreshold(preset.val);
-                        }}
+                        onClick={() => setVoxThreshold(preset.val)}
                         title={`Set Sensitivitas VOX ke Mode ${preset.label} (THR ${preset.val}%)`}
-                        className={`px-1.5 py-0.5 rounded font-telemetry text-[8px] font-bold transition-colors cursor-pointer ${
+                        className={`px-1.5 py-1 rounded font-telemetry text-[8px] font-bold transition-colors whitespace-nowrap cursor-pointer ${
                           isActivePreset
                             ? 'bg-[#60a5fa] text-[#02182b] font-extrabold'
                             : 'bg-[#042138] hover:bg-[#082148] text-cyan-100 border border-cyan-400/35'
@@ -7130,7 +7149,6 @@ export default function App() {
                   })}
                 </div>
 
-                {/* Tombol Penguat Volume Penerima (Web Audio API GainNode Boost: 2.0x / 2.2x / 3.0x) */}
                 <button
                   type="button"
                   onClick={() =>
@@ -7139,18 +7157,17 @@ export default function App() {
                     )
                   }
                   title="Penguat Volume Suara Masuk (Web Audio API GainNode Receiver Boost)"
-                  className="px-1.5 py-0.5 rounded bg-[#08234f] hover:bg-[#0e3370] border border-[#60a5fa] font-telemetry text-[8px] font-extrabold text-[#60a5fa] shrink-0 cursor-pointer"
+                  className="px-1.5 py-1 rounded bg-[#08234f] hover:bg-[#0e3370] border border-[#60a5fa] font-telemetry text-[8px] font-extrabold text-[#60a5fa] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   GAIN:{rxGainBoost.toFixed(1)}x
                 </button>
 
-                {/* Tombol Jeda Hening (Hold Time) atau Tombol Pulihkan Izin Mic jika Ditolak */}
                 {micPermissionState === 'denied' || micErrorNotice ? (
                   <button
                     type="button"
                     onClick={handleGrantOrRecoverAudioPermission}
                     title={micErrorNotice || 'Aktifkan Izin Mikrofon & Web Audio'}
-                    className="px-1.5 py-0.5 rounded bg-amber-400 text-[#02182b] font-telemetry text-[8px] font-extrabold shrink-0 cursor-pointer animate-pulse"
+                    className="px-1.5 py-1 rounded bg-amber-400 text-[#02182b] font-telemetry text-[8px] font-extrabold whitespace-nowrap shrink-0 cursor-pointer animate-pulse"
                   >
                     IZIN MIC
                   </button>
@@ -7161,14 +7178,13 @@ export default function App() {
                       setVoxHoldMs((prev) => (prev === 1100 ? 1600 : prev === 1600 ? 750 : 1100))
                     }
                     title="Jeda Hening Penutup Otomatis (Hold Time)"
-                    className="px-1.5 py-0.5 rounded bg-[#052542] hover:bg-[#0a2554] border border-cyan-400/45 font-telemetry text-[8px] font-bold text-cyan-100 shrink-0 cursor-pointer"
+                    className="px-1.5 py-1 rounded bg-[#052542] hover:bg-[#0a2554] border border-cyan-400/45 font-telemetry text-[8px] font-bold text-cyan-100 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {(voxHoldMs / 1000).toFixed(1)}s
                   </button>
                 )}
               </div>
 
-              {/* Baris 2: Pengatur Sensitivitas VOX Terisolasi (React.memo — Hanya merender ulang bar indikator ini, bukan seluruh halaman) */}
               <VoxThresholdSliderRow
                 voxThreshold={voxThreshold}
                 onChangeThreshold={setVoxThreshold}
@@ -7180,45 +7196,19 @@ export default function App() {
 
             {/* Baris Bawah: Real Peers atau Status Pencarian */}
             {activeChannelPeers.length === 0 ? (
-              <div className="tactical-panel rounded-xl py-1.5 px-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <RefreshCw className="w-3.5 h-3.5 text-[#60a5fa] animate-spin shrink-0" />
-                  <div className="truncate">
-                    <span className="font-tactical text-[13.5px] font-extrabold tracking-wider text-white mr-1.5">
-                      Mencari Anggota...
-                    </span>
-                    <span className="font-telemetry text-[9.5px] text-cyan-200/80">
-                      ({myPeerNodeId})
-                    </span>
-                  </div>
+              <div className="tactical-panel rounded-xl py-1 px-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <RefreshCw className="w-3 h-3 text-[#60a5fa] animate-spin shrink-0" />
+                  <span className="font-tactical text-[12px] font-extrabold tracking-wider text-white truncate">
+                    Mencari Anggota...
+                  </span>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBarcodeTab('show');
-                      setActiveBottomModal('barcode');
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-[#052542] hover:bg-[#0a2554] border border-[#60a5fa]/70 font-telemetry text-[10px] font-bold text-white flex items-center gap-1 cursor-pointer"
-                  >
-                    <QrCode className="w-3.5 h-3.5 text-[#60a5fa]" />
-                    <span>{offlineAnswerToken ? 'Balasan' : 'QR'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBarcodeTab('scan');
-                      setActiveBottomModal('barcode');
-                    }}
-                    className="px-2.5 py-1 rounded-lg cyan-btn-glow text-[#02182b] font-telemetry text-[10px] font-extrabold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Camera className="w-3.5 h-3.5" />
-                    <span>Scan</span>
-                  </button>
-                </div>
+                <span className="font-telemetry text-[8.5px] text-cyan-200/80 truncate shrink-0">
+                  {myPeerNodeId}
+                </span>
               </div>
             ) : (
-              <div className="grid grid-cols-3 gap-1.5 max-h-16 overflow-y-auto">
+              <div className="grid grid-cols-3 gap-1.5 max-h-14 overflow-y-auto">
                 {activeChannelPeers.map((member) => {
                   const isHighlighted =
                     selectedMemberId === member.id ||
@@ -7244,20 +7234,20 @@ export default function App() {
                           setSelectedMemberId(member.id);
                         }
                       }}
-                      className={`rounded-xl px-2.5 py-1 flex items-center justify-between gap-1.5 border transition-all cursor-pointer ${
+                      className={`rounded-xl px-2 py-1 flex items-center justify-between gap-1.5 border transition-all cursor-pointer ${
                         isHighlighted
                           ? 'bg-gradient-to-b from-[#2563eb] to-[#1e40af] border-[#93c5fd]'
                           : 'bg-gradient-to-b from-[#062b4c] to-[#041d35] border-[#60a5fa]/45'
                       }`}
                     >
-                      <div className="relative w-5 h-5 rounded-full bg-[#03192e] border border-cyan-400/55 flex items-center justify-center shrink-0">
-                        <Mic className="w-3 h-3 text-[#60a5fa]" />
+                      <div className="relative w-4.5 h-4.5 rounded-full bg-[#03192e] border border-cyan-400/55 flex items-center justify-center shrink-0">
+                        <Mic className="w-2.5 h-2.5 text-[#60a5fa]" />
                       </div>
                       <div className="min-w-0 flex-1 leading-tight">
-                        <div className="font-tactical text-[12.5px] font-bold text-white truncate">
+                        <div className="font-tactical text-[11.5px] font-bold text-white truncate">
                           {member.callsign}
                         </div>
-                        <div className="font-telemetry text-[8.5px] text-cyan-100/90 truncate">
+                        <div className="font-telemetry text-[8px] text-cyan-100/90 truncate">
                           {member.ip}
                         </div>
                       </div>
@@ -7268,10 +7258,9 @@ export default function App() {
             )}
           </section>
 
-          {/* 5. AREA UTAMA PTT + GELOMBANG SUARA + BANNER STATUS (FLEX-1 MAXIMIZED) */}
-          <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1.5 py-0.5">
-            <section className="flex items-center justify-center gap-3.5">
-              {/* Indikator Gelombang Suara Kiri Terisolasi (React.memo) */}
+          {/* 5. AREA UTAMA PTT + GELOMBANG SUARA (FOKUS UTAMA TANPA DUPLIKASI TOMBOL BANNER) */}
+          <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 py-0.5">
+            <section className="flex items-center justify-center gap-3">
               <PttSoundWaveSideBars
                 side="left"
                 isTransmitting={isTransmitting}
@@ -7279,7 +7268,6 @@ export default function App() {
                 hasActiveLockSpeaker={Boolean(activeLockSpeaker)}
               />
 
-              {/* Tombol Lingkaran PTT (VOX Hands-Free Otomatis + Klik Manual + Channel Lockout) */}
               <button
                 type="button"
                 disabled={isPttLocked}
@@ -7292,7 +7280,6 @@ export default function App() {
                     : 'ptt-ring-outer border-[#60a5fa] active:scale-95 cursor-pointer'
                 }`}
               >
-                {/* Teks Melingkar */}
                 <div className="absolute inset-0 pointer-events-none">
                   {curvedChars.map((char, index) => {
                     const total = curvedChars.length;
@@ -7313,7 +7300,6 @@ export default function App() {
                   })}
                 </div>
 
-                {/* Lingkaran Dalam Tombol PTT */}
                 <div
                   className={`w-25 h-25 sm:w-28 sm:h-28 rounded-full border-2 flex flex-col items-center justify-center px-2 text-center transition-all ${
                     isPttLocked
@@ -7357,7 +7343,6 @@ export default function App() {
                 </div>
               </button>
 
-              {/* Indikator Gelombang Suara Kanan Terisolasi (React.memo) */}
               <PttSoundWaveSideBars
                 side="right"
                 isTransmitting={isTransmitting}
@@ -7366,39 +7351,40 @@ export default function App() {
               />
             </section>
 
-            {/* BANNER STATUS BAWAH (CHANNEL LOCKOUT / ANTI-COLLISION & VOX OTOMATIS) */}
-            <button
-              type="button"
-              disabled={isPttLocked}
-              onClick={isPttLocked ? undefined : handlePttToggle}
-              className={`w-full py-1.5 rounded-xl font-tactical text-[14px] sm:text-[15.5px] font-extrabold tracking-[0.06em] text-white text-center shrink-0 transition-all ${
-                isPttLocked
-                  ? 'bg-red-950/90 border border-red-400/80 text-red-100 cursor-not-allowed'
-                  : 'cyan-btn-glow shadow-[0_0_15px_rgba(59,130,246,0.35)] cursor-pointer'
-              }`}
-            >
-              {collisionBlockedNotice
-                ? collisionBlockedNotice
-                : isTransmitting
-                ? voxEnabled
-                  ? 'SALURAN DIKUNCI (TX AKTIF • RX OFF) • HENING UTK LEPAS KUNCI'
-                  : 'SALURAN DIKUNCI (TX AKTIF • RX OFF) • KLIK KEDUA TUTUP PTT'
-                : isPttLocked
-                ? `CHANNEL LOCKED: ${activeLockSpeaker} BICARA (VOX & TX DIKUNCI)`
-                : voxEnabled
-                ? 'VOX & ANTI-COLLISION AKTIF • LANGSUNG BICARA'
-                : isMasterDevice
-                ? 'MASTER READY • KLIK UNTUK BUKA PTT'
-                : 'CLIENT READY • KLIK UNTUK BUKA PTT'}
-            </button>
+            {/* Caption 1 baris non-duplikat hanya saat collision / lock / aktif TX */}
+            {(collisionBlockedNotice || isPttLocked || isTransmitting) && (
+              <div
+                className={`px-3 py-0.5 rounded-full font-telemetry text-[9px] font-bold text-center truncate max-w-full ${
+                  isPttLocked || collisionBlockedNotice
+                    ? 'bg-red-950/85 border border-red-400/75 text-red-100'
+                    : 'bg-[#082c61]/90 border border-blue-400/70 text-blue-100'
+                }`}
+              >
+                {collisionBlockedNotice
+                  ? collisionBlockedNotice
+                  : isPttLocked
+                  ? `CHANNEL LOCKED: ${activeLockSpeaker} BICARA (VOX & TX DIKUNCI)`
+                  : voxEnabled
+                  ? 'TX AKTIF • HENING UTK LEPAS KUNCI'
+                  : 'TX AKTIF • KLIK LINGKARAN UTK TUTUP PTT'}
+              </div>
+            )}
           </div>
 
-          {/* 5B. FITUR CHAT TAKTIKAL RINGKAS DI BAGIAN BAWAH (COMPACT DOCK) */}
-          <section className="shrink-0 tactical-panel rounded-xl px-2.5 py-1.5 flex flex-col gap-1 border border-[#60a5fa]/50">
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1 min-w-0">
+          {/* 5B. CHAT TAKTIKAL RINGKAS DI BAGIAN BAWAH */}
+          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1.5 flex flex-col gap-1 border border-[#60a5fa]/50">
+            <div className="flex items-center justify-between gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setUnreadChatCount(0);
+                  setActiveBottomModal('chat');
+                }}
+                title="Buka Ruang Chat Layar Penuh"
+                className="flex items-center gap-1 min-w-0 cursor-pointer"
+              >
                 <MessageSquare className="w-3 h-3 text-[#60a5fa] shrink-0" />
-                <span className="font-tactical text-[11.5px] font-extrabold tracking-wider text-white truncate">
+                <span className="font-tactical text-[11px] font-extrabold tracking-wider text-white whitespace-nowrap">
                   CHAT CH {String(channel).padStart(2, '0')}
                 </span>
                 {unreadChatCount > 0 && (
@@ -7406,7 +7392,7 @@ export default function App() {
                     {unreadChatCount}
                   </span>
                 )}
-              </div>
+              </button>
 
               <div className="flex items-center gap-1 shrink-0">
                 {['SIAP 86!', 'MONITOR', 'AMAN', 'SOS'].map((preset) => (
@@ -7414,29 +7400,33 @@ export default function App() {
                     key={preset}
                     type="button"
                     onClick={() => handleSendChatMessage(undefined, preset)}
-                    className="px-1.5 py-0.5 rounded bg-[#04223b] hover:bg-[#092452] border border-cyan-400/40 font-telemetry text-[8.5px] font-bold text-cyan-100 cursor-pointer"
+                    className="px-1.5 py-0.5 rounded bg-[#04223b] hover:bg-[#092452] border border-cyan-400/40 font-telemetry text-[8.5px] font-bold text-cyan-100 whitespace-nowrap cursor-pointer"
                   >
                     {preset}
                   </button>
                 ))}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUnreadChatCount(0);
-                    setActiveBottomModal('chat');
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-[#052542] hover:bg-[#0a2554] border border-cyan-400/50 font-telemetry text-[8.5px] font-bold text-[#60a5fa] cursor-pointer"
-                >
-                  Penuh
-                </button>
               </div>
             </div>
 
-            {/* Area Riwayat Pesan Chat Ringkas (1-2 Baris Terakhir) */}
-            <div className="h-[26px] overflow-y-auto rounded bg-[#021220]/90 border border-cyan-400/25 px-2 py-0.5 space-y-0.5 font-telemetry text-[9.5px]">
+            {/* Area Riwayat Pesan Chat Ringkas (Klik untuk Chat Layar Penuh) */}
+            <div
+              onClick={() => {
+                setUnreadChatCount(0);
+                setActiveBottomModal('chat');
+              }}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  setUnreadChatCount(0);
+                  setActiveBottomModal('chat');
+                }
+              }}
+              className="h-[24px] overflow-y-auto rounded bg-[#021220]/90 border border-cyan-400/25 px-2 py-0.5 space-y-0.5 font-telemetry text-[9.5px] cursor-pointer"
+            >
               {chatMessages.filter((m) => m.channel === channel).length === 0 ? (
                 <div className="h-full flex items-center text-cyan-300/60 text-[9px] truncate">
-                  <span>Belum ada pesan di CH {String(channel).padStart(2, '0')}. Ketik atau pilih preset.</span>
+                  <span>Belum ada pesan di CH {String(channel).padStart(2, '0')}.</span>
                 </div>
               ) : (
                 chatMessages
@@ -7466,7 +7456,6 @@ export default function App() {
               <div ref={onScreenChatEndRef} />
             </div>
 
-            {/* Input Kirim Pesan Ringkas */}
             <form onSubmit={(e) => handleSendChatMessage(e)} className="flex items-center gap-1.5">
               <input
                 type="text"
@@ -7474,79 +7463,73 @@ export default function App() {
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 placeholder={`Kirim chat ke CH ${String(channel).padStart(2, '0')}...`}
-                className="flex-1 px-2 py-0.5 rounded bg-[#021424] border border-[#60a5fa]/60 focus:border-[#60a5fa] text-white font-telemetry text-[10px] focus:outline-none"
+                className="flex-1 px-2.5 py-1 rounded-lg bg-[#021424] border border-[#60a5fa]/60 focus:border-[#60a5fa] text-white font-telemetry text-[10px] focus:outline-none"
               />
               <button
                 type="submit"
-                className="px-2.5 py-0.5 rounded cyan-btn-glow text-[#02182b] font-telemetry text-[10px] font-extrabold flex items-center gap-1 shrink-0 cursor-pointer"
+                className="px-2.5 py-1 rounded-lg cyan-btn-glow text-[#02182b] font-telemetry text-[10px] font-extrabold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Send className="w-2.5 h-2.5" />
+                <Send className="w-3 h-3" />
                 <span>KIRIM</span>
               </button>
             </form>
           </section>
         </div>
 
-        {/* 6. BOTTOM NAVIGATION BAR: [Channels], [Chat], [Edit Nama], [Barcode], [Settings] */}
-        <nav className="w-full bg-[#021526]/95 border-t border-cyan-400/35 px-1.5 py-1.5 grid grid-cols-5 gap-1 shrink-0">
+        {/* 6. BOTTOM NAVIGATION BAR RINGKAS & PAS DI LAYAR HP: Channel, Chat, Barcode, Pengaturan */}
+        <nav className="w-full bg-[#021526]/95 border-t border-cyan-400/35 px-2 py-1 grid grid-cols-4 gap-1 shrink-0">
           <button
+            type="button"
             onClick={() => setActiveBottomModal('channels')}
-            className="flex flex-col items-center justify-center py-0.5 text-cyan-100 hover:text-[#60a5fa] transition-colors cursor-pointer"
+            className="min-h-[42px] flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
           >
-            <Radio className="w-4 h-4 text-[#60a5fa] mb-0.5" />
-            <span className="font-telemetry text-[10px] font-semibold">
-              [Channels]
+            <Radio className="w-4.5 h-4.5 text-[#60a5fa] mb-0.5" />
+            <span className="font-telemetry text-[10px] font-semibold whitespace-nowrap">
+              Channel
             </span>
           </button>
 
           <button
+            type="button"
             onClick={() => {
               setUnreadChatCount(0);
               setActiveBottomModal('chat');
             }}
-            className="relative flex flex-col items-center justify-center py-0.5 text-cyan-100 hover:text-[#60a5fa] transition-colors cursor-pointer"
+            className="relative min-h-[42px] flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
           >
-            <MessageSquare className="w-4 h-4 text-[#60a5fa] mb-0.5" />
+            <MessageSquare className="w-4.5 h-4.5 text-[#60a5fa] mb-0.5" />
             {unreadChatCount > 0 && (
-              <span className="absolute top-0 right-3 w-3.5 h-3.5 rounded-full bg-[#60a5fa] text-[#02182b] font-telemetry text-[8.5px] font-extrabold flex items-center justify-center">
+              <span className="absolute top-0.5 right-4 w-3.5 h-3.5 rounded-full bg-[#60a5fa] text-[#02182b] font-telemetry text-[8.5px] font-extrabold flex items-center justify-center">
                 {unreadChatCount}
               </span>
             )}
-            <span className="font-telemetry text-[10px] font-semibold">
-              [Chat]
+            <span className="font-telemetry text-[10px] font-semibold whitespace-nowrap">
+              Chat
             </span>
           </button>
 
           <button
-            onClick={() => openEditNameModal()}
-            className="flex flex-col items-center justify-center py-0.5 text-cyan-100 hover:text-[#60a5fa] transition-colors cursor-pointer"
-          >
-            <Pencil className="w-4 h-4 text-[#60a5fa] mb-0.5" />
-            <span className="font-telemetry text-[10px] font-semibold">
-              [Edit Nama]
-            </span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveBottomModal('barcode')}
-            className="flex flex-col items-center justify-center py-0.5 text-cyan-100 hover:text-[#60a5fa] transition-colors cursor-pointer"
+            className="min-h-[42px] flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
           >
-            <QrCode className="w-4 h-4 text-[#60a5fa] mb-0.5" />
-            <span className="font-telemetry text-[10px] font-semibold">
-              [Barcode]
+            <QrCode className="w-4.5 h-4.5 text-[#60a5fa] mb-0.5" />
+            <span className="font-telemetry text-[10px] font-semibold whitespace-nowrap">
+              Barcode
             </span>
           </button>
 
           <button
+            type="button"
             onClick={() => {
               setSettingsTab('audio');
               setActiveBottomModal('settings');
             }}
-            className="flex flex-col items-center justify-center py-0.5 text-cyan-100 hover:text-[#60a5fa] transition-colors cursor-pointer"
+            className="min-h-[42px] flex flex-col items-center justify-center rounded-lg text-cyan-100 hover:text-[#60a5fa] active:bg-blue-950/60 transition-colors cursor-pointer"
           >
-            <Settings className="w-4 h-4 text-[#60a5fa] mb-0.5" />
-            <span className="font-telemetry text-[10px] font-semibold">
-              [Settings]
+            <Settings className="w-4.5 h-4.5 text-[#60a5fa] mb-0.5" />
+            <span className="font-telemetry text-[10px] font-semibold whitespace-nowrap">
+              Pengaturan
             </span>
           </button>
         </nav>
