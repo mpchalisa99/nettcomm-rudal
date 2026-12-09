@@ -240,12 +240,41 @@ class TacticalAndroidBridge(private val context: Context) {
             }
         }
 
-        // 2. Fallback: DHCP Server / Gateway IP aktif dari Android ConnectivityManager / WifiManager
+        // 2. TCP Port 8080 fast socket sweep pada kandidat subnet (handal saat UDP broadcast diblokir)
+        val ipCandidates = linkedSetOf<String>()
+        if (!dhcpGatewayIp.isNullOrEmpty()) ipCandidates.add(dhcpGatewayIp)
+        if (!wifiOwnIp.isNullOrEmpty()) {
+            val parts = wifiOwnIp.split('.')
+            if (parts.size == 4) {
+                val base = "${parts[0]}.${parts[1]}.${parts[2]}"
+                ipCandidates.add("$base.151")
+                ipCandidates.add("$base.1")
+                ipCandidates.add("$base.2")
+                ipCandidates.add("$base.100")
+                ipCandidates.add("$base.254")
+            }
+        }
+        ipCandidates.add("192.168.43.1")
+
+        for (candIp in ipCandidates) {
+            if (!isValidPrivateIpv4(candIp)) continue
+            try {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress(candIp, 8080), 350)
+                    if (sock.isConnected) {
+                        return candIp
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 3. Fallback: DHCP Server / Gateway IP aktif dari Android ConnectivityManager / WifiManager
         if (!dhcpGatewayIp.isNullOrEmpty()) {
             return dhcpGatewayIp
         }
 
-        // 3. Fallback subnet .1 dari IP lokal Wi-Fi client
+        // 4. Fallback subnet .1 dari IP lokal Wi-Fi client
         if (!wifiOwnIp.isNullOrEmpty()) {
             val parts = wifiOwnIp.split('.')
             if (parts.size == 4) {

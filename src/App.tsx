@@ -3534,6 +3534,8 @@ export default function App() {
     uniqueClientPeerId,
     invitedHostPeer,
     offlineReconnectNonce,
+    discoveredMasterIp,
+    manualMasterIp,
     isCollidingTransmissionPacket,
     flushPendingOutboxPackets,
   ]);
