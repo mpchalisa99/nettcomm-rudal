@@ -177,11 +177,12 @@ export function extractBinaryBytesSync(data: unknown): Uint8Array<ArrayBuffer> |
 
 /**
  * Creates or resumes a low-latency AudioContext configured with latencyHint: 'interactive'
- * and preferred 16,000 Hz sampleRate (with automatic fallback if browser hardware locks rate).
+ * using the device's native hardware sample rate (typically 48kHz) so Android/iOS Hardware AEC
+ * and AudioFlinger fast-path operate without OS resampling jitter.
  */
 export function getOrCreateInteractiveAudioContext(
   existing: AudioContext | null,
-  preferredSampleRate: 16000 | 24000 = 16000
+  _preferredSampleRate: 16000 | 24000 = 16000
 ): AudioContext | null {
   try {
     let ctx = existing;
@@ -194,14 +195,9 @@ export function getOrCreateInteractiveAudioContext(
       try {
         ctx = new AudioCtxClass({
           latencyHint: 'interactive',
-          sampleRate: preferredSampleRate,
         });
       } catch {
-        try {
-          ctx = new AudioCtxClass({ latencyHint: 'interactive' });
-        } catch {
-          ctx = new AudioCtxClass();
-        }
+        ctx = new AudioCtxClass();
       }
 
       ctx.onstatechange = () => {
@@ -233,8 +229,13 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
     super();
     this.frameBuffer = new Float32Array(320);
     this.frameWriteIndex = 0;
+    this.accSum = 0;
+    this.accPos = 0;
     this.resamplePhase = 0;
     this.prevSample = 0;
+    this.dcX1 = 0;
+    this.dcY1 = 0;
+    this.lpState = 0;
     this.active = false;
     this.targetRate = 16000;
     this.port.onmessage = (event) => {
@@ -242,13 +243,23 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
       if (!data) return;
       if (data.type === 'SET_ACTIVE') {
         this.active = Boolean(data.active);
-        if (!this.active) { this.frameWriteIndex = 0; this.resamplePhase = 0; }
+        if (!this.active) {
+          this.frameWriteIndex = 0;
+          this.accSum = 0;
+          this.accPos = 0;
+          this.resamplePhase = 0;
+          this.dcX1 = 0;
+          this.dcY1 = 0;
+          this.lpState = 0;
+        }
       } else if (data.type === 'SET_TARGET_RATE' && data.sampleRate) {
         const nextRate = data.sampleRate === 24000 ? 24000 : 16000;
         if (nextRate !== this.targetRate) {
           this.targetRate = nextRate;
           this.frameBuffer = new Float32Array(Math.round((nextRate * 20) / 1000));
           this.frameWriteIndex = 0;
+          this.accSum = 0;
+          this.accPos = 0;
           this.resamplePhase = 0;
         }
       }
@@ -279,8 +290,34 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
     const outRate = this.targetRate;
     if (inRate === outRate) {
       for (let i = 0; i < channelData.length; i++) {
-        this.frameBuffer[this.frameWriteIndex++] = channelData[i];
+        const x = channelData[i];
+        const dcFree = x - this.dcX1 + 0.995 * this.dcY1;
+        this.dcX1 = x;
+        this.dcY1 = dcFree;
+        this.frameBuffer[this.frameWriteIndex++] = dcFree;
         if (this.frameWriteIndex >= this.frameBuffer.length) this.emitFrame();
+      }
+    } else if (inRate > outRate) {
+      const step = inRate / outRate;
+      const lpAlpha = Math.min(0.85, Math.max(0.32, (outRate * 0.95) / inRate));
+      for (let i = 0; i < channelData.length; i++) {
+        const x = channelData[i];
+        const dcFree = x - this.dcX1 + 0.995 * this.dcY1;
+        this.dcX1 = x;
+        this.dcY1 = dcFree;
+        this.lpState += lpAlpha * (dcFree - this.lpState);
+        const filtered = this.lpState;
+        const remaining = step - this.accPos;
+        if (remaining > 1.0) {
+          this.accSum += filtered;
+          this.accPos += 1.0;
+        } else {
+          this.frameBuffer[this.frameWriteIndex++] = (this.accSum + filtered * remaining) / step;
+          if (this.frameWriteIndex >= this.frameBuffer.length) this.emitFrame();
+          const leftover = 1.0 - remaining;
+          this.accSum = filtered * leftover;
+          this.accPos = leftover;
+        }
       }
     } else {
       const step = inRate / outRate;
@@ -305,7 +342,8 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    this.maxBufferMs = 40;
+    this.prebufferMs = 60;
+    this.maxBufferMs = 180;
     this.port.onmessage = (event) => {
       const data = event.data;
       if (!data) return;
@@ -313,56 +351,79 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
       if (data.type === 'CLEAR_ALL') { this.peerRings.clear(); return; }
       if (data.type === 'CLEAR_PEER' && data.senderId) { this.peerRings.delete(data.senderId); return; }
       if (data.type === 'PUSH_PCM_FRAME' && data.pcmBuffer && data.senderId && !this.muted) {
-        this.enqueuePeerFrame(String(data.senderId), new Int16Array(data.pcmBuffer), data.sampleRate || 16000);
+        const seq = typeof data.seq === 'number' ? data.seq : undefined;
+        this.enqueuePeerFrame(String(data.senderId), new Int16Array(data.pcmBuffer), data.sampleRate || 16000, seq);
       }
     };
   }
   getOrCreateSlot(senderId) {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
-      const outRate = sampleRate || 16000;
-      const cap = Math.max(2048, Math.ceil(outRate * 0.12));
-      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: currentTime * 1000, fadeInRemaining: 64 };
+      const outRate = sampleRate || 48000;
+      const cap = Math.max(8192, Math.ceil(outRate * 0.5));
+      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: currentTime * 1000, firstPendingMs: currentTime * 1000, isPrimed: false, fadeInRemaining: 192, prevInSample: 0, lastOutSample: 0, plcTailRemaining: 0, agcGain: 1.0, hasSeq: false, lastSeq: 0 };
       this.peerRings.set(senderId, slot);
     }
     return slot;
   }
-  enqueuePeerFrame(senderId, pcm16, inRate) {
-    const outRate = sampleRate || 16000;
+  enqueuePeerFrame(senderId, pcm16, inRate, seq) {
+    if (!pcm16 || pcm16.length === 0) return;
+    const outRate = sampleRate || 48000;
     const slot = this.getOrCreateSlot(senderId);
-    const maxOcc = Math.max(320, Math.round((outRate * this.maxBufferMs) / 1000));
-    const trimTo = Math.max(160, Math.round((outRate * 20) / 1000));
+    const nowMs = currentTime * 1000;
+    if (seq !== undefined) {
+      if (slot.hasSeq) {
+        if (seq === slot.lastSeq) return;
+        const diff = slot.lastSeq - seq;
+        if (diff > 0 && diff < 2500 && nowMs - slot.lastActiveMs < 2500) return;
+      }
+      slot.hasSeq = true;
+      slot.lastSeq = seq;
+    }
+    const maxOcc = Math.max(1280, Math.round((outRate * this.maxBufferMs) / 1000));
+    const trimTo = Math.max(640, Math.round((outRate * 75) / 1000));
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
     if (slot.count + outCount > maxOcc) {
       const drop = Math.max(0, slot.count - trimTo);
-      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; }
-      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; }
+      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 128); }
+      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; slot.isPrimed = false; slot.fadeInRemaining = 192; }
     }
+    if (slot.count === 0) slot.firstPendingMs = nowMs;
     let maxAbs = 0;
     for (let i = 0; i < pcm16.length; i++) { const a = Math.abs(pcm16[i]); if (a > maxAbs) maxAbs = a; }
     const pk = maxAbs / 32768;
-    const makeup = pk > 0.015 && pk < 0.45 ? Math.min(2.0, 0.65 / pk) : 1.0;
+    const targetAgc = pk > 0.015 && pk < 0.42 ? Math.min(1.42, 0.52 / pk) : 1.0;
+    const prevAgc = slot.agcGain;
+    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.14;
+    slot.agcGain = nextAgc;
     if (ratio === 1) {
       for (let i = 0; i < pcm16.length; i++) {
-        slot.ring[slot.writeIdx] = (pcm16[i] / 32768) * makeup;
+        const g = prevAgc + ((nextAgc - prevAgc) * i) / pcm16.length;
+        slot.ring[slot.writeIdx] = (pcm16[i] / 32768) * g;
         slot.writeIdx = (slot.writeIdx + 1) % slot.cap;
         slot.count++;
       }
     } else {
+      const N = pcm16.length;
+      const prevIn = slot.prevInSample;
       for (let i = 0; i < outCount; i++) {
-        const sp = i / ratio;
-        const i0 = Math.min(pcm16.length - 1, Math.floor(sp));
-        const i1 = Math.min(pcm16.length - 1, i0 + 1);
-        const f = sp - i0;
-        const s0 = pcm16[i0] / 32768;
-        const s1 = pcm16[i1] / 32768;
-        slot.ring[slot.writeIdx] = (s0 + (s1 - s0) * f) * makeup;
+        const p = i / ratio - 1.0;
+        const i0 = Math.floor(p);
+        const f = p - i0;
+        const s0 = i0 < 0 ? prevIn : pcm16[i0] / 32768;
+        const i1 = Math.min(N - 1, i0 + 1);
+        const s1 = i1 < 0 ? prevIn : pcm16[i1] / 32768;
+        const g = prevAgc + ((nextAgc - prevAgc) * i) / outCount;
+        slot.ring[slot.writeIdx] = (s0 + (s1 - s0) * f) * g;
         slot.writeIdx = (slot.writeIdx + 1) % slot.cap;
         slot.count++;
       }
     }
-    slot.lastActiveMs = currentTime * 1000;
+    slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
+    slot.lastActiveMs = nowMs;
+    const prebufferSamples = Math.max(480, Math.round((outRate * this.prebufferMs) / 1000));
+    if (!slot.isPrimed && slot.count >= prebufferSamples) { slot.isPrimed = true; slot.plcTailRemaining = 0; }
   }
   process(_inputs, outputs) {
     const output = outputs[0];
@@ -374,31 +435,46 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
       return true;
     }
     out.fill(0);
+    const outRate = sampleRate || 48000;
     const nowMs = currentTime * 1000;
     let activePeers = 0;
     for (const [peerId, slot] of this.peerRings.entries()) {
-      if (slot.count > 0) {
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 75) slot.isPrimed = true;
+      if (slot.isPrimed && slot.count > 0) {
         activePeers++;
         const n = Math.min(len, slot.count);
         for (let i = 0; i < n; i++) {
           let s = slot.ring[slot.readIdx];
           slot.readIdx = (slot.readIdx + 1) % slot.cap;
           slot.count--;
-          if (slot.fadeInRemaining > 0) { s *= (65 - slot.fadeInRemaining) / 64; slot.fadeInRemaining--; }
+          if (slot.fadeInRemaining > 0) { s *= (193 - slot.fadeInRemaining) / 192; slot.fadeInRemaining--; }
+          slot.lastOutSample = s;
           out[i] += s;
         }
-      } else if (nowMs - slot.lastActiveMs > 4000) {
+        if (n < len) {
+          for (let i = n; i < len; i++) { slot.lastOutSample *= 0.94; out[i] += slot.lastOutSample; }
+          slot.isPrimed = false; slot.firstPendingMs = nowMs; slot.fadeInRemaining = 192; slot.plcTailRemaining = Math.round(outRate * 0.006);
+        }
+      } else if (slot.plcTailRemaining > 0) {
+        activePeers++;
+        const tailN = Math.min(len, slot.plcTailRemaining);
+        for (let i = 0; i < tailN; i++) { slot.lastOutSample *= 0.94; out[i] += slot.lastOutSample; }
+        slot.plcTailRemaining -= tailN;
+      } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
         this.peerRings.delete(peerId);
       }
     }
     if (activePeers > 1) {
-      const sc = 1 / Math.sqrt(activePeers);
-      for (let i = 0; i < len; i++) out[i] = Math.tanh(out[i] * sc * 1.25);
+      const sc = 1 / Math.sqrt(activePeerCountSafe(activePeers));
+      for (let i = 0; i < len; i++) out[i] = Math.tanh(out[i] * sc * 1.15);
+    } else if (activePeers === 1) {
+      for (let i = 0; i < len; i++) { if (out[i] > 0.98 || out[i] < -0.98) out[i] = Math.tanh(out[i]); }
     }
     for (let c = 1; c < output.length; c++) output[c].set(out);
     return true;
   }
 }
+function activePeerCountSafe(n) { return n > 1 ? n : 1; }
 registerProcessor('tactical-tx-capture-processor', TacticalTxCaptureProcessor);
 registerProcessor('tactical-rx-ring-mixer-processor', TacticalRxRingMixerProcessor);
 `;

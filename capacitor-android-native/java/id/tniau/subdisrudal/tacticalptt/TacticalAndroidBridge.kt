@@ -26,6 +26,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -364,6 +365,11 @@ class TacticalAndroidBridge(private val context: Context) {
             try {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
+                try {
+                    socket.trafficClass = 0x10 // IPTOS_LOWDELAY untuk paket suara real-time
+                    socket.sendBufferSize = 32768
+                } catch (_: Exception) {
+                }
                 if (wsClients.size >= MAX_WS_CLIENTS) {
                     try {
                         socket.close()
@@ -371,14 +377,14 @@ class TacticalAndroidBridge(private val context: Context) {
                     }
                     continue
                 }
-                pool.execute { handleWebSocketClient(socket) }
+                pool.execute { handleWebSocketClient(socket, pool) }
             } catch (_: Exception) {
                 if (!isRunning.get()) break
             }
         }
     }
 
-    private fun handleWebSocketClient(socket: Socket) {
+    private fun handleWebSocketClient(socket: Socket, pool: ExecutorService) {
         var session: WsClientSession? = null
         try {
             val input = BufferedInputStream(socket.getInputStream())
@@ -403,7 +409,7 @@ class TacticalAndroidBridge(private val context: Context) {
             output.write(handshake)
             output.flush()
 
-            session = WsClientSession(socket, output)
+            session = WsClientSession(socket, output).also { it.startWriter(pool) }
             wsClients.add(session)
 
             val fragmentedBuffer = ByteArrayOutputStream()
@@ -455,10 +461,10 @@ class TacticalAndroidBridge(private val context: Context) {
     }
 
     private fun broadcastToOtherClients(sender: WsClientSession, message: String) {
-        val bytes = message.toByteArray(StandardCharsets.UTF_8)
+        val wireFrame = buildWebSocketWireFrame(0x1, message.toByteArray(StandardCharsets.UTF_8))
         for (client in wsClients) {
             if (client !== sender) {
-                if (!client.sendTextFrame(bytes)) {
+                if (!client.enqueueWireFrame(wireFrame, isDroppableAudio = false)) {
                     wsClients.remove(client)
                     client.close()
                 }
@@ -467,9 +473,11 @@ class TacticalAndroidBridge(private val context: Context) {
     }
 
     private fun broadcastBinaryToOtherClients(sender: WsClientSession, payload: ByteArray) {
+        val wireFrame = buildWebSocketWireFrame(0x2, payload)
+        val isAudioFrame = payload.isNotEmpty() && payload[0] == 0x01.toByte()
         for (client in wsClients) {
             if (client !== sender) {
-                if (!client.sendBinaryFrame(payload)) {
+                if (!client.enqueueWireFrame(wireFrame, isDroppableAudio = isAudioFrame)) {
                     wsClients.remove(client)
                     client.close()
                 }
@@ -571,51 +579,93 @@ class TacticalAndroidBridge(private val context: Context) {
         return true
     }
 
-    private class WsClientSession(
+    private fun buildWebSocketWireFrame(opcode: Int, payload: ByteArray): ByteArray {
+        val len = payload.size
+        val headerSize = when {
+            len <= 125 -> 2
+            len <= 65535 -> 4
+            else -> 10
+        }
+        val frame = ByteArray(headerSize + len)
+        frame[0] = (0x80 or (opcode and 0x0F)).toByte()
+        when {
+            len <= 125 -> frame[1] = len.toByte()
+            len <= 65535 -> {
+                frame[1] = 126.toByte()
+                frame[2] = ((len ushr 8) and 0xFF).toByte()
+                frame[3] = (len and 0xFF).toByte()
+            }
+            else -> {
+                frame[1] = 127.toByte()
+                val longLen = len.toLong()
+                for (i in 0 until 8) {
+                    val shift = 56 - i * 8
+                    frame[2 + i] = ((longLen ushr shift) and 0xFFL).toByte()
+                }
+            }
+        }
+        if (len > 0) {
+            System.arraycopy(payload, 0, frame, headerSize, len)
+        }
+        return frame
+    }
+
+    private inner class WsClientSession(
         private val socket: Socket,
         private val output: OutputStream
     ) {
-        private val writeLock = Any()
+        private val sendQueue = ArrayBlockingQueue<ByteArray>(32)
+        private val active = AtomicBoolean(true)
 
-        fun sendTextFrame(payload: ByteArray): Boolean = sendFrame(0x1, payload)
-
-        fun sendBinaryFrame(payload: ByteArray): Boolean = sendFrame(0x2, payload)
-
-        fun sendControlFrame(opcode: Int, payload: ByteArray): Boolean = sendFrame(opcode, payload)
-
-        private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {
-            synchronized(writeLock) {
-                return try {
-                    if (socket.isClosed) return false
-                    output.write(0x80 or (opcode and 0x0F))
-                    val len = payload.size
-                    when {
-                        len <= 125 -> output.write(len)
-                        len <= 65535 -> {
-                            output.write(126)
-                            output.write((len ushr 8) and 0xFF)
-                            output.write(len and 0xFF)
-                        }
-                        else -> {
-                            output.write(127)
-                            val longLen = len.toLong()
-                            for (shift in 56 downTo 0 step 8) {
-                                output.write(((longLen ushr shift) and 0xFFL).toInt())
+        fun startWriter(pool: ExecutorService) {
+            pool.execute {
+                try {
+                    while (active.get() && !socket.isClosed) {
+                        val first = sendQueue.take()
+                        if (first.isEmpty() || !active.get() || socket.isClosed) break
+                        output.write(first)
+                        // Drain immediately available frames before flushing to minimize syscall overhead
+                        var drained = 0
+                        while (drained < 8) {
+                            val next = sendQueue.poll() ?: break
+                            if (next.isEmpty()) {
+                                active.set(false)
+                                break
                             }
+                            output.write(next)
+                            drained++
                         }
+                        output.flush()
                     }
-                    if (len > 0) {
-                        output.write(payload)
-                    }
-                    output.flush()
-                    true
                 } catch (_: Exception) {
-                    false
+                    close()
                 }
             }
         }
 
+        fun sendControlFrame(opcode: Int, payload: ByteArray): Boolean {
+            return enqueueWireFrame(buildWebSocketWireFrame(opcode, payload), isDroppableAudio = false)
+        }
+
+        fun enqueueWireFrame(wireFrame: ByteArray, isDroppableAudio: Boolean): Boolean {
+            if (!active.get() || socket.isClosed) return false
+            if (isDroppableAudio && sendQueue.size >= 20) {
+                // Buang frame suara lama jika Wi-Fi client ini melambat agar tidak menumpuk delay & tidak memblokir client lain
+                sendQueue.poll()
+            }
+            if (sendQueue.offer(wireFrame)) {
+                return true
+            }
+            // Jika antrean penuh penuh sekali, drop oldest dan coba masukkan frame terbaru untuk audio; biarkan kontrol tetap aman
+            sendQueue.poll()
+            return sendQueue.offer(wireFrame) || isDroppableAudio
+        }
+
         fun close() {
+            if (active.compareAndSet(true, false)) {
+                sendQueue.clear()
+                sendQueue.offer(ByteArray(0))
+            }
             try {
                 socket.close()
             } catch (_: Exception) {

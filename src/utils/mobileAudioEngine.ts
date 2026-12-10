@@ -100,14 +100,10 @@ export function getOrCreateCompatibleAudioContext(
       if (!AudioCtxClass) return null;
 
       try {
-        ctx = new AudioCtxClass({ latencyHint: 'interactive', sampleRate: 16000 });
+        ctx = new AudioCtxClass({ latencyHint: 'interactive' });
       } catch {
-        try {
-          ctx = new AudioCtxClass({ latencyHint: 'interactive' });
-        } catch {
-          // Fallback for older iOS Safari / HarmonyOS WebViews that reject AudioContextOptions
-          ctx = new AudioCtxClass();
-        }
+        // Fallback for older iOS Safari / HarmonyOS WebViews that reject AudioContextOptions
+        ctx = new AudioCtxClass();
       }
 
       // Auto-recover when iOS Safari or Android Chrome puts AudioContext into 'suspended' or 'interrupted' state
@@ -217,21 +213,18 @@ export async function enforceHardwareEchoCancellationOnStream(
  * and Auto Gain Control for Safari (iOS), Chrome (Android), and HarmonyOS
  */
 export async function requestMicrophoneWithFallbacks(): Promise<MicAcquisitionResult> {
-  // Tier 1: Explicit WebRTC Hardware AEC/NS/AGC + Ultra-Low Latency + 16kHz Wideband Vocal Mono for Opus 16-24 kbps
+  // Tier 1: Explicit WebRTC Hardware AEC/NS/AGC + Native Hardware Rate for clean echo cancellation
   const tier1Constraints: MediaStreamConstraints = {
     audio: {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
       channelCount: { ideal: 1 },
-      sampleRate: { ideal: 16000 },
-      sampleSize: { ideal: 16 },
-      // @ts-expect-error WebRTC/Chromium explicit hardware echo cancellation & latency parameters
+      // @ts-expect-error WebRTC/Chromium explicit hardware echo cancellation parameters
       googEchoCancellation: true,
       googAutoGainControl: true,
       googNoiseSuppression: true,
       googHighpassFilter: true,
-      latency: { ideal: 0.01, max: 0.04 },
     },
     video: false,
   };
@@ -698,9 +691,10 @@ export function ensureHtmlAudioElementGainBooster(
   rxGainValue = 2.2
 ): void {
   try {
+    const calibratedGain = Math.max(0.4, Math.min(2.6, rxGainValue * 0.65));
     const existing = htmlAudioGainMap.get(audioEl);
     if (existing && existing.ctx === ctx) {
-      existing.gainNode.gain.value = Math.max(0.5, Math.min(4.0, rxGainValue));
+      existing.gainNode.gain.value = calibratedGain;
       return;
     }
 
@@ -708,29 +702,29 @@ export function ensureHtmlAudioElementGainBooster(
 
     const rumbleCutFilter = ctx.createBiquadFilter();
     rumbleCutFilter.type = 'highpass';
-    rumbleCutFilter.frequency.value = 180;
+    rumbleCutFilter.frequency.value = 120;
     rumbleCutFilter.Q.value = 0.707;
 
     const hissCutFilter = ctx.createBiquadFilter();
     hissCutFilter.type = 'lowpass';
-    hissCutFilter.frequency.value = 4200;
+    hissCutFilter.frequency.value = 6200;
     hissCutFilter.Q.value = 0.707;
 
     const vocalClarityFilter = ctx.createBiquadFilter();
     vocalClarityFilter.type = 'peaking';
     vocalClarityFilter.frequency.value = 2200;
-    vocalClarityFilter.Q.value = 0.9;
-    vocalClarityFilter.gain.value = 4.0;
+    vocalClarityFilter.Q.value = 0.8;
+    vocalClarityFilter.gain.value = 2.2;
 
     const gainNode = ctx.createGain();
-    gainNode.gain.value = Math.max(0.5, Math.min(4.0, rxGainValue));
+    gainNode.gain.value = calibratedGain;
 
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -2.0;
-    limiter.knee.value = 8.0;
-    limiter.ratio.value = 10.0;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.14;
+    limiter.threshold.value = -6.0;
+    limiter.knee.value = 12.0;
+    limiter.ratio.value = 4.0;
+    limiter.attack.value = 0.005;
+    limiter.release.value = 0.16;
 
     mediaSource.connect(rumbleCutFilter);
     rumbleCutFilter.connect(hissCutFilter);

@@ -137,6 +137,8 @@ export interface StarWebRtcMeshCallbacks {
   sendSignal: (env: OfflineRtcSignalEnvelope) => void;
   onDataChannelOpen: (remoteId: string, dc: RTCDataChannel) => void;
   onDataChannelClose: (remoteId: string) => void;
+  onAudioChannelOpen?: (remoteId: string, dc: RTCDataChannel) => void;
+  onAudioChannelClose?: (remoteId: string) => void;
   onDataChannelMessage: (remoteId: string, rawData: string | ArrayBuffer) => void;
   onCapacityFull?: (maxClients: number) => void;
 }
@@ -145,10 +147,14 @@ export interface StarWebRtcMeshCallbacks {
  * Pengelola Star-Topology WebRTC DataChannel Offline (`iceServers: []`)
  * melalui Local WebSocket Signaling (`ws://127.0.0.1:8080` / `ws://<IP_MASTER>:8080`).
  * 1 HP MASTER melayani maksimal 20 CLIENT secara paralel.
+ * Menggunakan 2 DataChannel terpisah per peer:
+ * - `tactical_ptt_star_lan` (ordered: true) untuk kontrol & chat
+ * - `tactical_ptt_audio_lan` (ordered: false, maxRetransmits: 0) untuk suara 20ms bebas macet/HoL blocking
  */
 export class OfflineStarWebRtcManager {
   private peers = new Map<string, RTCPeerConnection>();
   private channels = new Map<string, RTCDataChannel>();
+  private audioChannels = new Map<string, RTCDataChannel>();
   private callbacks: StarWebRtcMeshCallbacks;
 
   constructor(callbacks: StarWebRtcMeshCallbacks) {
@@ -158,6 +164,14 @@ export class OfflineStarWebRtcManager {
   public getOpenChannelCount(): number {
     let count = 0;
     this.channels.forEach((dc) => {
+      if (dc.readyState === 'open') count += 1;
+    });
+    return count;
+  }
+
+  public getOpenAudioChannelCount(): number {
+    let count = 0;
+    this.audioChannels.forEach((dc) => {
       if (dc.readyState === 'open') count += 1;
     });
     return count;
@@ -208,8 +222,13 @@ export class OfflineStarWebRtcManager {
 
       this.closePeer(env.fromId);
       const pc = this.createOfflinePeerConnection(env.fromId);
-      const dc = pc.createDataChannel('tactical_ptt_star_lan', { ordered: true });
-      this.attachDataChannel(env.fromId, dc);
+      const controlDc = pc.createDataChannel('tactical_ptt_star_lan', { ordered: true });
+      this.attachControlDataChannel(env.fromId, controlDc);
+      const audioDc = pc.createDataChannel('tactical_ptt_audio_lan', {
+        ordered: false,
+        maxRetransmits: 0,
+      });
+      this.attachAudioDataChannel(env.fromId, audioDc);
 
       try {
         const offer = await pc.createOffer();
@@ -242,7 +261,11 @@ export class OfflineStarWebRtcManager {
       this.closePeer(env.fromId);
       const pc = this.createOfflinePeerConnection(env.fromId);
       pc.ondatachannel = (ev) => {
-        this.attachDataChannel(env.fromId, ev.channel);
+        if (ev.channel.label === 'tactical_ptt_audio_lan') {
+          this.attachAudioDataChannel(env.fromId, ev.channel);
+        } else {
+          this.attachControlDataChannel(env.fromId, ev.channel);
+        }
       };
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(env.sdp));
@@ -327,12 +350,8 @@ export class OfflineStarWebRtcManager {
     return pc;
   }
 
-  private attachDataChannel(remoteId: string, dc: RTCDataChannel): void {
+  private wireChannelMessageHandler(remoteId: string, dc: RTCDataChannel): void {
     dc.binaryType = 'arraybuffer';
-    this.channels.set(remoteId, dc);
-    dc.onopen = () => {
-      this.callbacks.onDataChannelOpen(remoteId, dc);
-    };
     dc.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         this.callbacks.onDataChannelMessage(remoteId, ev.data);
@@ -342,12 +361,23 @@ export class OfflineStarWebRtcManager {
         copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
         this.callbacks.onDataChannelMessage(remoteId, copy.buffer);
       } else if (ev.data instanceof Blob) {
-        ev.data.arrayBuffer().then((buf) => {
-          this.callbacks.onDataChannelMessage(remoteId, buf);
-        }).catch(() => {});
+        ev.data
+          .arrayBuffer()
+          .then((buf) => {
+            this.callbacks.onDataChannelMessage(remoteId, buf);
+          })
+          .catch(() => {});
       } else {
         this.callbacks.onDataChannelMessage(remoteId, String(ev.data));
       }
+    };
+  }
+
+  private attachControlDataChannel(remoteId: string, dc: RTCDataChannel): void {
+    this.wireChannelMessageHandler(remoteId, dc);
+    this.channels.set(remoteId, dc);
+    dc.onopen = () => {
+      this.callbacks.onDataChannelOpen(remoteId, dc);
     };
     dc.onclose = () => {
       if (this.channels.get(remoteId) === dc) {
@@ -363,7 +393,37 @@ export class OfflineStarWebRtcManager {
     };
   }
 
+  private attachAudioDataChannel(remoteId: string, dc: RTCDataChannel): void {
+    this.wireChannelMessageHandler(remoteId, dc);
+    this.audioChannels.set(remoteId, dc);
+    dc.onopen = () => {
+      this.callbacks.onAudioChannelOpen?.(remoteId, dc);
+    };
+    dc.onclose = () => {
+      if (this.audioChannels.get(remoteId) === dc) {
+        this.audioChannels.delete(remoteId);
+      }
+      this.callbacks.onAudioChannelClose?.(remoteId);
+    };
+    dc.onerror = () => {
+      if (this.audioChannels.get(remoteId) === dc) {
+        this.audioChannels.delete(remoteId);
+      }
+      this.callbacks.onAudioChannelClose?.(remoteId);
+    };
+  }
+
   public closePeer(remoteId: string): void {
+    const audioDc = this.audioChannels.get(remoteId);
+    if (audioDc) {
+      try {
+        audioDc.close();
+      } catch {
+        // Ignore
+      }
+      this.audioChannels.delete(remoteId);
+      this.callbacks.onAudioChannelClose?.(remoteId);
+    }
     const dc = this.channels.get(remoteId);
     if (dc) {
       try {
@@ -389,6 +449,7 @@ export class OfflineStarWebRtcManager {
 
   public destroyAll(): void {
     Array.from(this.peers.keys()).forEach((id) => this.closePeer(id));
+    this.audioChannels.clear();
     this.channels.clear();
     this.peers.clear();
   }

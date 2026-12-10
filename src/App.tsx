@@ -968,6 +968,11 @@ export default function App() {
   const txBinarySeqRef = useRef<number>(0);
   const conferenceVoiceHangUntilRef = useRef<number>(0);
   const directFallbackNextTimeMapRef = useRef<Map<string, number>>(new Map());
+  const seenBinaryAudioSeqRef = useRef<
+    Map<string, { maxSeq: number; recentSet: Set<number>; updatedAt: number }>
+  >(new Map());
+  const liveTxKbpsRef = useRef<number>(0);
+  const liveRxKbpsRef = useRef<number>(0);
 
   // Audio, WebRTC, Offline Hotspot LAN & WSS Cloud Mesh refs
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1041,6 +1046,7 @@ export default function App() {
   const pendingConnectTimestampRef = useRef<Map<string, number>>(new Map());
   const mqttClientsRef = useRef<MqttClient[]>([]);
   const offlineRtcChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
+  const offlineRtcAudioChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const offlineMasterPcSlotsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const offlineClientPcRef = useRef<RTCPeerConnection | null>(null);
   const detectedLanIpRef = useRef<string>('');
@@ -1309,14 +1315,15 @@ export default function App() {
 
   useEffect(() => {
     if (rxWorkletGainRef.current && audioCtxRef.current) {
+      const calibratedGain = Math.max(0.4, Math.min(2.6, rxGainBoost * 0.65));
       try {
         rxWorkletGainRef.current.gain.setTargetAtTime(
-          Math.max(0.5, Math.min(4.0, rxGainBoost)),
+          calibratedGain,
           audioCtxRef.current.currentTime,
           0.015
         );
       } catch {
-        rxWorkletGainRef.current.gain.value = Math.max(0.5, Math.min(4.0, rxGainBoost));
+        rxWorkletGainRef.current.gain.value = calibratedGain;
       }
     }
   }, [rxGainBoost]);
@@ -1370,30 +1377,33 @@ export default function App() {
 
         const rumbleCutFilter = ctx.createBiquadFilter();
         rumbleCutFilter.type = 'highpass';
-        rumbleCutFilter.frequency.value = 180;
+        rumbleCutFilter.frequency.value = 120;
         rumbleCutFilter.Q.value = 0.707;
 
         const hissCutFilter = ctx.createBiquadFilter();
         hissCutFilter.type = 'lowpass';
-        hissCutFilter.frequency.value = 4200;
+        hissCutFilter.frequency.value = 6200;
         hissCutFilter.Q.value = 0.707;
 
         const vocalClarityFilter = ctx.createBiquadFilter();
         vocalClarityFilter.type = 'peaking';
         vocalClarityFilter.frequency.value = 2200;
-        vocalClarityFilter.Q.value = 0.9;
-        vocalClarityFilter.gain.value = 4.0;
+        vocalClarityFilter.Q.value = 0.8;
+        vocalClarityFilter.gain.value = 2.2;
 
         const rxGainNode = ctx.createGain();
-        rxGainNode.gain.value = Math.max(0.5, Math.min(4.0, rxGainBoostRef.current || 2.2));
+        rxGainNode.gain.value = Math.max(
+          0.4,
+          Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65)
+        );
         rxWorkletGainRef.current = rxGainNode;
 
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -2.0;
-        limiter.knee.value = 8.0;
-        limiter.ratio.value = 10.0;
-        limiter.attack.value = 0.003;
-        limiter.release.value = 0.14;
+        limiter.threshold.value = -6.0;
+        limiter.knee.value = 12.0;
+        limiter.ratio.value = 4.0;
+        limiter.attack.value = 0.005;
+        limiter.release.value = 0.16;
 
         rxNode.connect(rumbleCutFilter);
         rumbleCutFilter.connect(hissCutFilter);
@@ -1895,14 +1905,47 @@ export default function App() {
     [soundEnabled, myDeviceId, setVoxInputLevel, playTacticalTone]
   );
 
+  const isDuplicateOrStaleAudioFrame = useCallback(
+    (senderId: string, seq: number, scope: 'RX' | 'RELAY'): boolean => {
+      const key = `${scope}:${senderId}`;
+      const now = Date.now();
+      let entry = seenBinaryAudioSeqRef.current.get(key);
+      if (!entry || now - entry.updatedAt > 2500 || Math.abs(seq - entry.maxSeq) > 2000) {
+        entry = { maxSeq: seq, recentSet: new Set([seq]), updatedAt: now };
+        seenBinaryAudioSeqRef.current.set(key, entry);
+        return false;
+      }
+      if (entry.recentSet.has(seq)) {
+        return true;
+      }
+      if (seq < entry.maxSeq && entry.maxSeq - seq > 48) {
+        return true;
+      }
+      entry.recentSet.add(seq);
+      if (seq > entry.maxSeq) {
+        entry.maxSeq = seq;
+      }
+      if (entry.recentSet.size > 64) {
+        const oldest = entry.recentSet.values().next().value;
+        if (oldest !== undefined) entry.recentSet.delete(oldest);
+      }
+      entry.updatedAt = now;
+      return false;
+    },
+    []
+  );
+
   // ZERO-DELAY BINARY PCM PLAYBACK (0x01):
-  // - Mode CONFERENCE: memutar multi-peer secara tumpang-tindih (overlapping playback) melalui AudioWorklet Ring Mixer (buffer maks 20-40ms) tanpa mengunci mic lokal.
+  // - Mode CONFERENCE: memutar multi-peer secara tumpang-tindih (overlapping playback) melalui AudioWorklet Ring Mixer (buffer 60-180ms adaptive) tanpa mengunci mic lokal.
   // - Mode PTT: patuh half-duplex & anti-collision lock, pemutaran instan tanpa menunggu decode Base64/MediaRecorder.
   const handleIncomingBinaryAudioFrame = useCallback(
     (frame: BinaryAudioFramePayload) => {
       if (!soundEnabled) return;
       if (frame.senderId === myDeviceId) return;
       if (frame.channel !== channel) return;
+      if (isDuplicateOrStaleAudioFrame(frame.senderId, frame.seq, 'RX')) {
+        return;
+      }
 
       const isConference = commModeRef.current === 'CONFERENCE' || frame.isConferenceMode;
       const now = Date.now();
@@ -1952,9 +1995,16 @@ export default function App() {
         }
       }
 
-      setLiveRxKbps(opusBitrateKbpsRef.current || 20);
+      const targetRxKbps = opusBitrateKbpsRef.current || 20;
+      if (liveRxKbpsRef.current !== targetRxKbps) {
+        liveRxKbpsRef.current = targetRxKbps;
+        setLiveRxKbps(targetRxKbps);
+      }
       if (rxKbpsResetTimerRef.current) window.clearTimeout(rxKbpsResetTimerRef.current);
-      rxKbpsResetTimerRef.current = window.setTimeout(() => setLiveRxKbps(0), 650);
+      rxKbpsResetTimerRef.current = window.setTimeout(() => {
+        liveRxKbpsRef.current = 0;
+        setLiveRxKbps(0);
+      }, 700);
 
       const rxNode = rxWorkletNodeRef.current;
       if (rxNode) {
@@ -1975,7 +2025,7 @@ export default function App() {
         return;
       }
 
-      // Async init AudioWorklet mixer and play current frame immediately via 40ms-capped direct PCM fallback
+      // Async init AudioWorklet mixer and play current frame immediately via jitter-buffered direct PCM fallback
       void ensureRxWorkletMixerChain();
       try {
         const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
@@ -1991,13 +2041,26 @@ export default function App() {
         const src = ctx.createBufferSource();
         src.buffer = audioBuf;
         const gain = ctx.createGain();
-        gain.gain.value = Math.max(0.5, Math.min(4.0, rxGainBoostRef.current || 2.2));
+        const targetGain = Math.max(
+          0.4,
+          Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65)
+        );
+        const prevNext =
+          directFallbackNextTimeMapRef.current.get(frame.senderId) || ctx.currentTime + 0.05;
+        const scheduledAt = Math.min(
+          Math.max(ctx.currentTime + 0.004, prevNext),
+          ctx.currentTime + 0.14
+        );
+        gain.gain.setValueAtTime(0.01, scheduledAt);
+        gain.gain.linearRampToValueAtTime(targetGain, scheduledAt + 0.003);
+        gain.gain.setValueAtTime(
+          targetGain,
+          scheduledAt + Math.max(0.004, audioBuf.duration - 0.003)
+        );
+        gain.gain.linearRampToValueAtTime(0.01, scheduledAt + audioBuf.duration);
+
         src.connect(gain);
         gain.connect(ctx.destination);
-
-        const prevNext = directFallbackNextTimeMapRef.current.get(frame.senderId) || ctx.currentTime;
-        // Strict 40ms ring delay cap: jump forward if delayed spike exceeded 40ms
-        const scheduledAt = Math.min(Math.max(ctx.currentTime, prevNext), ctx.currentTime + 0.04);
         src.start(scheduledAt);
         directFallbackNextTimeMapRef.current.set(
           frame.senderId,
@@ -2007,7 +2070,14 @@ export default function App() {
         // Ignore fallback audio error
       }
     },
-    [soundEnabled, myDeviceId, channel, forceStopLocalRecording, ensureRxWorkletMixerChain]
+    [
+      soundEnabled,
+      myDeviceId,
+      channel,
+      forceStopLocalRecording,
+      ensureRxWorkletMixerChain,
+      isDuplicateOrStaleAudioFrame,
+    ]
   );
 
   // Helper to check if an incoming transmission packet collides with an already-active channel lock holder
@@ -2153,21 +2223,26 @@ export default function App() {
         // Ignore
       }
 
-      // 2. Local Hotspot WebSocket Hub (ws.binaryType = 'arraybuffer', prefix 0x01)
-      if (
-        localHotspotWsRef.current &&
-        localHotspotWsRef.current.readyState === WebSocket.OPEN
-      ) {
-        try {
-          localHotspotWsRef.current.send(binaryPacket);
-        } catch {
-          // Ignore
-        }
-      }
-
-      // 3. Offline Hotspot Star-Topology RTCDataChannels (binaryType = 'arraybuffer', prefix 0x01)
-      offlineRtcChannelsRef.current.forEach((dc) => {
+      // 2. Offline Hotspot Star-Topology Unordered Audio DataChannels (zero HoL blocking)
+      let sentViaFastAudioDc = 0;
+      const sentPeerKeys = new Set<string>();
+      offlineRtcAudioChannelsRef.current.forEach((dc, peerKey) => {
         if (dc && dc.readyState === 'open') {
+          sentPeerKeys.add(peerKey);
+          if (dc.bufferedAmount < 24576) {
+            try {
+              dc.send(binaryPacket);
+              sentViaFastAudioDc += 1;
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      });
+
+      // Fallback ke reliable Star DC hanya untuk peer yang belum punya audio DC terbuka
+      offlineRtcChannelsRef.current.forEach((dc, peerKey) => {
+        if (!sentPeerKeys.has(peerKey) && dc && dc.readyState === 'open' && dc.bufferedAmount < 32768) {
           try {
             dc.send(binaryPacket);
           } catch {
@@ -2175,6 +2250,23 @@ export default function App() {
           }
         }
       });
+
+      // 3. Local Hotspot WebSocket Hub (hanya dipakai jika belum ada audio DC aktif atau ada peer tanpa audio DC)
+      const remoteMembersCount = membersRef.current.filter((m) => m.id !== myDeviceId).length;
+      const needsWsHubTransport =
+        sentViaFastAudioDc === 0 || remoteMembersCount > offlineRtcAudioChannelsRef.current.size;
+      if (
+        needsWsHubTransport &&
+        localHotspotWsRef.current &&
+        localHotspotWsRef.current.readyState === WebSocket.OPEN &&
+        localHotspotWsRef.current.bufferedAmount < 32768
+      ) {
+        try {
+          localHotspotWsRef.current.send(binaryPacket);
+        } catch {
+          // Ignore
+        }
+      }
 
       // 4. WebRTC PeerJS P2P DataChannels (binarypack native Uint8Array)
       peerConnectionsRef.current.forEach((conn) => {
@@ -2198,9 +2290,16 @@ export default function App() {
         }
       });
 
-      setLiveTxKbps(opusBitrateKbpsRef.current || 20);
+      const targetTxKbps = opusBitrateKbpsRef.current || 20;
+      if (liveTxKbpsRef.current !== targetTxKbps) {
+        liveTxKbpsRef.current = targetTxKbps;
+        setLiveTxKbps(targetTxKbps);
+      }
       if (txKbpsResetTimerRef.current) window.clearTimeout(txKbpsResetTimerRef.current);
-      txKbpsResetTimerRef.current = window.setTimeout(() => setLiveTxKbps(0), 650);
+      txKbpsResetTimerRef.current = window.setTimeout(() => {
+        liveTxKbpsRef.current = 0;
+        setLiveTxKbps(0);
+      }, 700);
     },
     [channel, myDeviceId, myCallsign]
   );
@@ -2562,9 +2661,22 @@ export default function App() {
                   audioFrame.isPriorityOverride ||
                   !channelLockOwnerRef.current ||
                   channelLockOwnerRef.current.senderId === audioFrame.senderId);
-              if (canRelay) {
-                offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
+              if (canRelay && !isDuplicateOrStaleAudioFrame(audioFrame.senderId, audioFrame.seq, 'RELAY')) {
+                const relayedPeers = new Set<string>();
+                offlineRtcAudioChannelsRef.current.forEach((otherDc, otherKey) => {
                   if (otherKey !== slotId && otherDc.readyState === 'open') {
+                    relayedPeers.add(otherKey);
+                    if (otherDc.bufferedAmount < 24576) {
+                      try {
+                        otherDc.send(binaryBytes);
+                      } catch {
+                        // Ignore relay error
+                      }
+                    }
+                  }
+                });
+                offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
+                  if (otherKey !== slotId && !relayedPeers.has(otherKey) && otherDc.readyState === 'open') {
                     try {
                       otherDc.send(binaryBytes);
                     } catch {
@@ -3453,8 +3565,23 @@ export default function App() {
           !channelLockOwnerRef.current ||
           channelLockOwnerRef.current.senderId === frame.senderId;
         if (!allowRelay) return;
-        offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
+        if (isDuplicateOrStaleAudioFrame(frame.senderId, frame.seq, 'RELAY')) return;
+
+        const relayedKeys = new Set<string>();
+        offlineRtcAudioChannelsRef.current.forEach((otherDc, otherKey) => {
           if (otherKey !== sourceKey && otherDc.readyState === 'open') {
+            relayedKeys.add(otherKey);
+            if (otherDc.bufferedAmount < 24576) {
+              try {
+                otherDc.send(rawBinary);
+              } catch {
+                // Ignore relay error
+              }
+            }
+          }
+        });
+        offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
+          if (otherKey !== sourceKey && !relayedKeys.has(otherKey) && otherDc.readyState === 'open') {
             try {
               otherDc.send(rawBinary);
             } catch {
@@ -3462,10 +3589,17 @@ export default function App() {
             }
           }
         });
+
+        const remoteMembersCount = membersRef.current.filter((m) => m.id !== myDeviceId).length;
+        const hasWsOnlyClients =
+          offlineRtcAudioChannelsRef.current.size === 0 ||
+          remoteMembersCount > offlineRtcAudioChannelsRef.current.size;
         if (
           sourceKey !== 'WS_HUB' &&
+          hasWsOnlyClients &&
           localHotspotWsRef.current &&
-          localHotspotWsRef.current.readyState === WebSocket.OPEN
+          localHotspotWsRef.current.readyState === WebSocket.OPEN &&
+          localHotspotWsRef.current.bufferedAmount < 32768
         ) {
           try {
             localHotspotWsRef.current.send(rawBinary);
@@ -3512,6 +3646,13 @@ export default function App() {
         onDataChannelClose: (remoteId) => {
           offlineRtcChannelsRef.current.delete(`STAR-${remoteId}`);
           setConnectedPeersCount(offlineRtcChannelsRef.current.size);
+        },
+        onAudioChannelOpen: (remoteId, dc) => {
+          dc.binaryType = 'arraybuffer';
+          offlineRtcAudioChannelsRef.current.set(`STAR-${remoteId}`, dc);
+        },
+        onAudioChannelClose: (remoteId) => {
+          offlineRtcAudioChannelsRef.current.delete(`STAR-${remoteId}`);
         },
         onDataChannelMessage: (remoteId, rawPayload) => {
           const processBinaryOrText = (
@@ -3626,6 +3767,7 @@ export default function App() {
             );
             setPingMs((prev) => (prev > 16 ? 8 : prev));
             setPingDelta(1);
+            void ensureRxWorkletMixerChain();
 
             // Mulai handshake Star-Topology WebRTC DataChannel (iceServers: [])
             if (!isMasterRole) {
@@ -4414,6 +4556,7 @@ export default function App() {
     if (ctx) {
       audioCtxRef.current = ctx;
       await unlockMobileAudioSession(ctx, reusableRxAudioRef.current);
+      void ensureRxWorkletMixerChain();
       if (keepAliveEnabledRef.current) {
         if (!keepAliveSessionRef.current) {
           keepAliveSessionRef.current = createSilentKeepAliveController();
@@ -4428,7 +4571,7 @@ export default function App() {
       setMicErrorNotice(null);
       playTacticalTone('start');
     }
-  }, [ensureWebAudioVoxGraph, playTacticalTone]);
+  }, [ensureWebAudioVoxGraph, ensureRxWorkletMixerChain, playTacticalTone]);
 
   // Monitor perubahan status izin mikrofon (Permissions API) & pergantian perangkat audio (TWS Bluetooth)
   // Saat izin diberikan oleh pengguna di Safari/Chrome, sistem otomatis mengaktifkan Web Audio VOX & Keep-Alive!
@@ -5123,38 +5266,57 @@ export default function App() {
               const zeroGain = ctx.createGain();
               zeroGain.gain.value = 0;
 
-              let pendingResampled: number[] = [];
+              const frameOut = new Float32Array(320);
+              let frameWrite = 0;
+              let accSum = 0;
+              let accPos = 0;
               const inRate = ctx.sampleRate || 48000;
               const targetRate = 16000;
-              const ratio = inRate / targetRate;
+              const step = Math.max(1, inRate / targetRate);
 
               processor.onaudioprocess = (ev) => {
                 if (!isTransmittingRef.current || !isPcmRecordingRef.current) return;
                 const inputData = ev.inputBuffer.getChannelData(0);
-                for (let pos = 0; pos < inputData.length; pos += ratio) {
-                  pendingResampled.push(inputData[Math.floor(pos)]);
-                  if (pendingResampled.length >= 320) {
-                    const frameInt16 = new Int16Array(320);
-                    let sumSq = 0;
-                    for (let j = 0; j < 320; j++) {
-                      const s = Math.max(-1, Math.min(1, pendingResampled[j]));
-                      sumSq += s * s;
-                      frameInt16[j] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-                    }
-                    pendingResampled = pendingResampled.slice(320);
-                    const rms = Math.sqrt(sumSq / 320);
-                    const energy = Math.min(100, Math.round(Math.sqrt(Math.max(0, rms - 0.004)) * 125));
-                    if (commModeRef.current === 'CONFERENCE') {
-                      const gateThreshold = Math.max(8, Math.round(voxThresholdRef.current * 0.65));
-                      const nowMs = Date.now();
-                      if (energy >= gateThreshold) {
-                        conferenceVoiceHangUntilRef.current = nowMs + 520;
-                        broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
-                      } else if (nowMs <= conferenceVoiceHangUntilRef.current) {
+                for (let i = 0; i < inputData.length; i++) {
+                  const sIn = inputData[i];
+                  const remaining = step - accPos;
+                  if (remaining > 1.0) {
+                    accSum += sIn;
+                    accPos += 1.0;
+                  } else {
+                    frameOut[frameWrite++] = (accSum + sIn * remaining) / step;
+                    const leftover = 1.0 - remaining;
+                    accSum = sIn * leftover;
+                    accPos = leftover;
+                    if (frameWrite >= 320) {
+                      frameWrite = 0;
+                      const frameInt16 = new Int16Array(320);
+                      let sumSq = 0;
+                      for (let j = 0; j < 320; j++) {
+                        const s = Math.max(-1, Math.min(1, frameOut[j]));
+                        sumSq += s * s;
+                        frameInt16[j] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+                      }
+                      const rms = Math.sqrt(sumSq / 320);
+                      const energy = Math.min(
+                        100,
+                        Math.round(Math.sqrt(Math.max(0, rms - 0.004)) * 125)
+                      );
+                      if (commModeRef.current === 'CONFERENCE') {
+                        const gateThreshold = Math.max(
+                          8,
+                          Math.round(voxThresholdRef.current * 0.65)
+                        );
+                        const nowMs = Date.now();
+                        if (energy >= gateThreshold) {
+                          conferenceVoiceHangUntilRef.current = nowMs + 520;
+                          broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
+                        } else if (nowMs <= conferenceVoiceHangUntilRef.current) {
+                          broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
+                        }
+                      } else {
                         broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
                       }
-                    } else {
-                      broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
                     }
                   }
                 }
@@ -6375,6 +6537,15 @@ export default function App() {
     });
     peerConnectionsRef.current.clear();
 
+    offlineRtcAudioChannelsRef.current.forEach((dc) => {
+      try {
+        dc.close();
+      } catch {
+        // Ignore
+      }
+    });
+    offlineRtcAudioChannelsRef.current.clear();
+
     offlineRtcChannelsRef.current.forEach((dc) => {
       try {
         dc.close();
@@ -6383,6 +6554,7 @@ export default function App() {
       }
     });
     offlineRtcChannelsRef.current.clear();
+    seenBinaryAudioSeqRef.current.clear();
 
     if (offlineStarRtcRef.current) {
       try {
@@ -6991,6 +7163,7 @@ export default function App() {
 
               pc.ondatachannel = (ev) => {
                 const dc = ev.channel;
+                dc.binaryType = 'arraybuffer';
                 const slotKey = offlineSig.sid;
                 dc.onopen = () => {
                   offlineRtcChannelsRef.current.set(slotKey, dc);
@@ -7001,7 +7174,7 @@ export default function App() {
                   const pkt = announcePacketBuilderRef.current();
                   if (pkt) {
                     try {
-                      dc.send(JSON.stringify(pkt));
+                      dc.send(encodeBinaryControlFrame(pkt));
                     } catch {
                       // Ignore
                     }
@@ -7009,6 +7182,19 @@ export default function App() {
                 };
                 dc.onmessage = (msgEv) => {
                   try {
+                    const binaryBytes = extractBinaryBytesSync(msgEv.data);
+                    if (binaryBytes) {
+                      const decoded = decodeBinaryWirePacket(binaryBytes);
+                      if (decoded.kind === 'AUDIO') {
+                        binaryAudioHandlerRef.current(decoded.audio);
+                        return;
+                      }
+                      if (decoded.kind === 'CONTROL') {
+                        const incoming = JSON.parse(decoded.jsonText) as MeshPacket;
+                        if (incoming) packetHandlerRef.current(incoming);
+                        return;
+                      }
+                    }
                     const incoming = JSON.parse(String(msgEv.data)) as MeshPacket;
                     if (incoming) packetHandlerRef.current(incoming);
                   } catch {
@@ -7653,19 +7839,19 @@ export default function App() {
           className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-2.5 py-1 flex flex-col justify-between gap-1 overflow-hidden"
         >
           {/* 1. HEADER DENGAN LOGO SWABUANA (KIRI ATAS) & LOGO PETIR BIRU (KANAN ATAS) */}
-          <div className="flex items-center justify-between gap-2 shrink-0 px-0.5">
+          <div className="flex items-center justify-between gap-2.5 shrink-0 px-0.5">
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-8 h-8 sm:w-10 sm:h-10 object-contain shrink-0 bg-transparent"
+              className="w-11 h-11 sm:w-14 sm:h-14 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(0,229,255,0.4)]"
             />
-            <h1 className="flex-1 text-center font-tactical text-[16px] sm:text-[20px] leading-none font-extrabold tracking-[0.04em] text-white cyan-glow-text truncate">
+            <h1 className="flex-1 text-center font-tactical text-[18px] sm:text-[23px] leading-tight font-extrabold tracking-[0.05em] text-white cyan-glow-text truncate px-1">
               TACTICAL NET-COMM SUBDISRUDAL
             </h1>
             <img
               src="/logo-petir.png"
               alt="Logo Petir Komlek"
-              className="w-8 h-8 sm:w-10 sm:h-10 object-contain shrink-0 bg-transparent"
+              className="w-11 h-11 sm:w-14 sm:h-14 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(0,229,255,0.4)]"
             />
           </div>
 
@@ -7872,28 +8058,11 @@ export default function App() {
               <div className="flex flex-col items-stretch gap-1 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setKeepAliveEnabled((prev) => !prev)}
-                  title="Keep-Alive Silent Audio Stream (Agar Koneksi & Audio Tetap Hidup Saat Layar Mati / Saku)"
-                  className={`px-2.5 min-h-[24px] rounded-lg border font-telemetry text-[10px] font-extrabold flex items-center justify-center whitespace-nowrap cursor-pointer ${
-                    keepAliveEnabled
-                      ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white'
-                      : 'bg-[#0A162B] border-[#2563EB]/60 text-cyan-200/80'
-                  }`}
+                  onClick={() => setActiveBottomModal('settings')}
+                  className="px-2.5 min-h-[36px] rounded-lg bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/60 flex items-center justify-center gap-1 text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer"
                 >
-                  {keepAliveEnabled
-                    ? isBackgroundMode
-                      ? 'SAKU: ON'
-                      : 'KEEP: ON'
-                    : 'KEEP: OFF'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveBottomModal('barcode')}
-                  className="px-2.5 min-h-[24px] rounded-lg bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/60 flex items-center justify-center gap-1 text-[10px] font-extrabold text-white whitespace-nowrap cursor-pointer"
-                >
-                  <QrCode className="w-3 h-3 text-[#00E5FF] shrink-0" />
-                  <span>BARCODE</span>
+                  <Settings className="w-4 h-4 text-[#00E5FF] shrink-0" />
+                  <span>PENGATURAN</span>
                 </button>
               </div>
             </div>
@@ -9077,6 +9246,42 @@ export default function App() {
                           <span>INSTALL APLIKASI FULLSCREEN KE HP</span>
                         </button>
                       )}
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setKeepAliveEnabled((prev) => !prev)}
+                          className={`p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer ${
+                            keepAliveEnabled
+                              ? 'bg-[#2563EB]/40 border-[#60a5fa] text-white'
+                              : 'bg-[#021526] border-cyan-500/30 text-cyan-200'
+                          }`}
+                        >
+                          <div>
+                            <div className="font-bold text-white text-[11px]">Keep-Alive Mode</div>
+                            <div className="text-[9px] text-cyan-300">
+                              {keepAliveEnabled ? 'Aktif (Anti-Suspend)' : 'Mati'}
+                            </div>
+                          </div>
+                          <span className={`px-2 py-1 rounded font-extrabold text-[10px] ${keepAliveEnabled ? 'bg-[#60a5fa] text-[#02182b]' : 'bg-cyan-950 text-cyan-400'}`}>
+                            {keepAliveEnabled ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveBottomModal('barcode');
+                          }}
+                          className="p-2.5 rounded-xl bg-[#021526] hover:bg-[#071e42] border border-[#60a5fa]/40 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div>
+                            <div className="font-bold text-white text-[11px]">Barcode / QR</div>
+                            <div className="text-[9px] text-cyan-300">Bagikan Koneksi LAN</div>
+                          </div>
+                          <QrCode className="w-5 h-5 text-[#60a5fa] shrink-0" />
+                        </button>
+                      </div>
 
                       <div className="p-3 rounded-xl bg-[#021526] border border-[#60a5fa]/45 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
