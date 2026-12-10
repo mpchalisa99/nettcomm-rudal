@@ -7768,15 +7768,24 @@ export default function App() {
           flexDirection: 'column',
           justifyContent: 'space-between',
           touchAction: 'none',
+          boxSizing: 'border-box',
         }}
-        className={`w-full pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] tactical-grid-bg relative ${
+        className={`w-full pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] tactical-grid-bg relative border-4 border-[#2563EB] rounded-2xl shadow-[inset_0_0_18px_rgba(37,99,235,0.65),0_0_25px_rgba(37,99,235,0.4)] ring-1 ring-[#00E5FF]/50 ${
           isMinimizedMode ? 'opacity-25 pointer-events-none' : 'opacity-100'
         } ${
           fullScreenStretch
             ? 'max-w-full'
-            : 'max-w-[460px] sm:border-x-2 sm:border-[#00E5FF]/35 sm:shadow-[0_0_50px_rgba(37,99,235,0.22)]'
+            : 'max-w-[480px] sm:mx-auto'
         }`}
       >
+        {/* Siku Taktis Sudut Kiri Atas */}
+        <div className="absolute top-1 left-1 w-4 h-4 border-t-2 border-l-2 border-[#00E5FF] pointer-events-none z-30" />
+        {/* Siku Taktis Sudut Kanan Atas */}
+        <div className="absolute top-1 right-1 w-4 h-4 border-t-2 border-r-2 border-[#00E5FF] pointer-events-none z-30" />
+        {/* Siku Taktis Sudut Kiri Bawah */}
+        <div className="absolute bottom-1 left-1 w-4 h-4 border-b-2 border-l-2 border-[#00E5FF] pointer-events-none z-30" />
+        {/* Siku Taktis Sudut Kanan Bawah */}
+        <div className="absolute bottom-1 right-1 w-4 h-4 border-b-2 border-r-2 border-[#00E5FF] pointer-events-none z-30" />
         {/* TOP TELEMETRY STATUS STRIP - JARAK TEGAS ANTI-TUMPUK */}
         <header className="px-2.5 py-1 flex items-center justify-between gap-2 text-[10px] sm:text-[11px] font-telemetry text-cyan-100 border-b border-[#00E5FF]/25 bg-[#0A162B]/95 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -7887,26 +7896,11 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Tombol PING & CLEAR Statis */}
+              {/* Tombol PING & CLEAR dipindah ke Menu Settings agar layar utama sangat bersih */}
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleRefreshPing}
-                  className="px-2 min-h-[28px] rounded-lg bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/55 flex items-center gap-1 text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3 text-[#00E5FF]" />
-                  <span>PING</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleEmergencyClear}
-                  title="CLEAR: Putuskan Koneksi, Matikan Mikrofon, Hapus Cache & Reset ke Login"
-                  className="px-2.5 min-h-[28px] rounded-lg bg-red-700 hover:bg-red-600 border border-red-300/80 text-white font-tactical text-[11.5px] font-extrabold tracking-wider flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
-                >
-                  <ShieldAlert className="w-3.5 h-3.5 text-white shrink-0" />
-                  <span>CLEAR</span>
-                </button>
+                <span className="font-telemetry text-[10px] text-cyan-200">
+                  {isHighLatency ? 'LAT TINGGI' : 'LAT RENDAH'}
+                </span>
               </div>
             </div>
 
@@ -9280,6 +9274,32 @@ export default function App() {
                             <div className="text-[9px] text-cyan-300">Bagikan Koneksi LAN</div>
                           </div>
                           <QrCode className="w-5 h-5 text-[#60a5fa] shrink-0" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRefreshPing}
+                          className="p-2.5 rounded-xl bg-[#0c2244] hover:bg-[#2563EB]/40 border border-[#00E5FF]/55 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div>
+                            <div className="font-bold text-white text-[11px]">Tes PING</div>
+                            <div className="text-[9px] text-cyan-300">Uji Latensi Jaringan</div>
+                          </div>
+                          <RefreshCw className="w-4 h-4 text-[#00E5FF] shrink-0" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleEmergencyClear}
+                          className="p-2.5 rounded-xl bg-red-950/80 hover:bg-red-900 border border-red-500 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div>
+                            <div className="font-bold text-white text-[11px]">Clear / Reset</div>
+                            <div className="text-[9px] text-red-200">Putus &amp; Bersihkan</div>
+                          </div>
+                          <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
                         </button>
                       </div>
 
