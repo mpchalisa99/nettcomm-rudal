@@ -44,7 +44,6 @@ import {
   MicOff,
   Repeat,
   CheckCircle2,
-  Zap,
   ScanLine,
 } from 'lucide-react';
 import {
@@ -80,6 +79,7 @@ import {
   optimizeWebRtcSdpForOpusLowLatency,
   installGlobalWebRtcOpusSdpPatch,
   encodePcmChunksToWavBlob,
+  encodeInt16FramesToWavBlob,
   ensureHtmlAudioElementGainBooster,
   preDecodeBase64AudioToBuffer,
   playBase64AudioViaWebAudioFallback,
@@ -186,6 +186,7 @@ interface MeshPacket {
     | 'VOICE_CLIP'
     | 'CHAT_MSG'
     | 'COMM_MODE_SYNC'
+    | 'TALK_ALL'
     | 'PTT_START'
     | 'PTT_END'
     | 'TX_START'
@@ -208,12 +209,18 @@ interface MeshPacket {
   chatText?: string;
   chatMsgId?: string;
   commMode?: CommMode;
+  talkAllActive?: boolean;
   peerNodeId?: string;
   peerList?: PeerSyncEntry[];
 }
 
 const MASTER_PEER_ID = 'PTT-MASTER-01';
-const CLOUD_MESH_TOPIC = 'diskomlekau/tactical/ptt/v3/mesh';
+const getCloudChannelTopic = (ch: number) => `diskomlekau/ch/${ch}`;
+const MAX_SEEN_PACKET_IDS = 200;
+const OUTBOX_MAX_PACKETS = 16;
+const OUTBOX_TTL_MS = 12000;
+const RX_BUSY_AUTO_RELEASE_MS = 3000;
+const STRICT_HALF_DUPLEX_COOLDOWN_MS = 800;
 const WSS_CLOUD_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
@@ -681,10 +688,12 @@ export default function App() {
   useEffect(() => {
     isPasscodeAuthenticatedRef.current = isPasscodeAuthenticated;
     if (isPasscodeAuthenticated) {
-      // Pre-derive and cache AES-256-GCM CryptoKey 100% locally via Web Crypto PBKDF2 (<1ms chunk latency)
-      getOrDeriveTacticalAesKey(activePasscodeRef.current || PASSCODE_HARIAN);
+      // Pre-derive and cache AES-256-GCM CryptoKey (PBKDF2-SHA256 10,000 iterasi) berbasis passcode saluran/sesi
+      getOrDeriveTacticalAesKey(
+        `${activePasscodeRef.current || PASSCODE_HARIAN}:CH${channel}`
+      );
     }
-  }, [isPasscodeAuthenticated]);
+  }, [isPasscodeAuthenticated, channel]);
 
   const [passcodeInput, setPasscodeInput] = useState<string>(() =>
     urlInviteParams.isInvite ? PASSCODE_HARIAN : ''
@@ -945,8 +954,6 @@ export default function App() {
   const [activeBottomModal, setActiveBottomModal] = useState<
     null | 'channels' | 'members' | 'chat' | 'connect' | 'editName' | 'barcode' | 'settings'
   >(null);
-  // Visual-only Override indicator (NO channel locking, NO RX audio muting)
-  const [isPriorityCallout, setIsPriorityCallout] = useState<boolean>(false);
   const activeBottomModalRef = useRef<typeof activeBottomModal>(activeBottomModal);
   useEffect(() => {
     activeBottomModalRef.current = activeBottomModal;
@@ -1022,7 +1029,20 @@ export default function App() {
   const lastVocalDipTimeRef = useRef<number>(0);
   const isVoxTriggeredTxRef = useRef<boolean>(false);
   const rxCooldownUntilRef = useRef<number>(0);
-  // Antrean Pemutaran Audio Penerima + Jitter Buffer Kontinu
+  const rxCooldownRestoreTimerRef = useRef<number | null>(null);
+  const rxPlaybackEndTimerRef = useRef<number | null>(null);
+  const isRxPlayingAudioRef = useRef<boolean>(false);
+  // Gapless Audio Queue & EWMA Adaptive Jitter Buffer (100ms - 200ms) refs
+  const rxGaplessNextStartTimeRef = useRef<number>(0);
+  const rxGaplessDecodeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const activeScheduledRxSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  // Online 500ms WAV/Opus segment TX accumulators
+  const onlineTxInt16BufferRef = useRef<Int16Array[]>([]);
+  const onlineTxInt16SampleCountRef = useRef<number>(0);
+  const onlineTxFloatChunksRef = useRef<Float32Array[]>([]);
+  const onlineTxLastFlushTsRef = useRef<number>(0);
+  const onlineTxHasSpeechInSegmentRef = useRef<boolean>(false);
+  // Antrean Pemutaran Audio Penerima + Adaptive Jitter Buffer
   const rxAudioQueueRef = useRef<
     Array<{
       base64Data: string;
@@ -1039,9 +1059,9 @@ export default function App() {
   const jitterBufferTimerRef = useRef<number | null>(null);
   const latePacketGraceTimerRef = useRef<number | null>(null);
   const lastRxPacketArrivalTsRef = useRef<number>(0);
-  const estimatedRxJitterMsRef = useRef<number>(35);
-  const currentAdaptiveJitterDelayMsRef = useRef<number>(60);
-  // Graceful Degradation Store-and-Forward Outbox Queue saat sinyal hilang sesaat
+  const estimatedRxJitterMsRef = useRef<number>(25);
+  const currentAdaptiveJitterDelayMsRef = useRef<number>(120);
+  // Graceful Degradation Store-and-Forward Outbox Queue saat sinyal hilang sesaat (maks 16 paket, TTL 12 detik)
   const pendingOutboxQueueRef = useRef<
     Array<{ serialized: string; packet: MeshPacket; queuedAt: number }>
   >([]);
@@ -1051,6 +1071,7 @@ export default function App() {
   const peerConnectionsRef = useRef<Map<string, DataConnection>>(new Map());
   const pendingConnectTimestampRef = useRef<Map<string, number>>(new Map());
   const mqttClientsRef = useRef<MqttClient[]>([]);
+  const mqttSubscribedTopicRef = useRef<string>('');
   const offlineRtcChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const offlineRtcAudioChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const offlineMasterPcSlotsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
@@ -1418,9 +1439,8 @@ export default function App() {
   const isTransmittingRef = useRef<boolean>(false);
   const rxSpeakerClearTimersRef = useRef<Map<string, number>>(new Map());
 
-  // Helper terpusat untuk mengatur gain speaker RX:
-  // - Mode PTT (HT): gain = 0 saat tombol PTT ditahan (half-duplex bersih anti-echo),
-  //   langsung kembali ke gain normal saat tombol dilepas.
+  // Helper terpusat untuk mengatur gain speaker RX (Strict Half-Duplex):
+  // - Mode PTT (HT): rxGain = 0 saat TX aktif; kembali ke gain normal (default 2.2x) saat TX berhenti.
   // - Mode Conference: RX speaker selalu terbuka penuh setiap saat.
   const syncRxSpeakerGain = useCallback(
     (forceMuted?: boolean) => {
@@ -1433,7 +1453,7 @@ export default function App() {
           : commModeRef.current === 'PTT' && isTransmittingRef.current;
       const targetGain = shouldMuteSpeaker
         ? 0
-        : Math.max(0.4, Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65));
+        : Math.max(0.5, Math.min(3.5, rxGainBoostRef.current || 2.2));
       try {
         rxGainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.008);
       } catch {
@@ -1442,6 +1462,27 @@ export default function App() {
     },
     []
   );
+
+  // Strict Half-Duplex TX mute & 800 ms cooldown saat RX memutar audio agar suara speaker tidak memicu VOX/echo
+  const syncTxHalfDuplexMute = useCallback((rxActive: boolean) => {
+    const preAmp = voxPreAmpGainRef.current;
+    const ctx = audioCtxRef.current;
+    const inCooldown = Date.now() < rxCooldownUntilRef.current;
+    const shouldMuteTxPath = (rxActive || inCooldown) && !isTransmittingRef.current;
+    if (shouldMuteTxPath) {
+      voiceOnsetStartTimeRef.current = 0;
+      voxVoiceFramesRef.current = 0;
+      lastVocalDipTimeRef.current = 0;
+    }
+    if (preAmp && ctx) {
+      const target = shouldMuteTxPath ? 0 : 1.65;
+      try {
+        preAmp.gain.setTargetAtTime(target, ctx.currentTime, 0.008);
+      } catch {
+        preAmp.gain.value = target;
+      }
+    }
+  }, []);
 
   useEffect(() => {
     isTransmittingRef.current = isTransmitting;
@@ -1539,7 +1580,7 @@ export default function App() {
         commModeRef.current === 'PTT' && isTransmittingRef.current;
       rxGainNode.gain.value = shouldMuteSpeaker
         ? 0
-        : Math.max(0.4, Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65));
+        : Math.max(0.5, Math.min(3.5, rxGainBoostRef.current || 2.2));
 
       const rumbleCutFilter = ctx.createBiquadFilter();
       rumbleCutFilter.type = 'highpass';
@@ -1628,10 +1669,14 @@ export default function App() {
         track.enabled = false;
       });
     }
-    rxCooldownUntilRef.current = Date.now() + 350;
+    rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
   }, [setMicLevel, syncRxSpeakerGain]);
 
-  // Play incoming Base64 voice clip (fallback WebRTC/MQTT): jalur RX selalu terbuka & bebas kunci
+  // Gapless Audio Queue RX (Online Hybrid Mesh):
+  // - Adaptive Jitter Buffer (100 ms - 200 ms) menggunakan EWMA (Exponentially Weighted Moving Average)
+  // - Pre-decode setiap segmen masuk menjadi AudioBuffer sebelum dijadwalkan berurutan via source.start(nextStartTime)
+  // - Penguat GainNode (2.2x) + Strict Half-Duplex (mute jalur TX saat RX aktif + cooldown 800 ms setelah selesai)
+  // - Auto-release status sibuk maksimal 3 detik sejak paket terakhir diterima
   const playIncomingAudioBase64 = useCallback(
     (
       base64Data: string,
@@ -1641,184 +1686,170 @@ export default function App() {
       if (!soundEnabled) return;
       if (senderDeviceId && senderDeviceId === myDeviceId) return;
 
-      const now = Date.now();
-      remoteActiveTxRef.current = senderCallsign;
-
-      if (rxAudioQueueRef.current.length >= 10) {
-        rxAudioQueueRef.current.splice(0, rxAudioQueueRef.current.length - 6);
+      const nowMs = Date.now();
+      // EWMA Adaptive Jitter Buffer (100ms - 200ms)
+      if (lastRxPacketArrivalTsRef.current > 0 && nowMs - lastRxPacketArrivalTsRef.current < 2500) {
+        const deltaMs = nowMs - lastRxPacketArrivalTsRef.current;
+        const instJitter = Math.min(250, Math.abs(deltaMs - 500));
+        estimatedRxJitterMsRef.current =
+          estimatedRxJitterMsRef.current * 0.8 + instJitter * 0.2;
+      } else {
+        estimatedRxJitterMsRef.current = 25;
       }
+      lastRxPacketArrivalTsRef.current = nowMs;
+      const adaptiveDelayMs = Math.max(
+        100,
+        Math.min(200, Math.round(100 + estimatedRxJitterMsRef.current * 0.8))
+      );
+      currentAdaptiveJitterDelayMsRef.current = adaptiveDelayMs;
+
+      // Perbarui status sibuk saluran dengan auto-release maksimal 3 detik (3000 ms)
+      const speakerKey = senderDeviceId || senderCallsign || 'REMOTE';
+      remoteActiveTxRef.current = senderCallsign;
+      setIncomingSpeaker((prev) => (prev === senderCallsign ? prev : senderCallsign));
+      const prevBusyTimer = rxSpeakerClearTimersRef.current.get(speakerKey);
+      if (prevBusyTimer) window.clearTimeout(prevBusyTimer);
+      const busyAutoReleaseTimer = window.setTimeout(() => {
+        rxSpeakerClearTimersRef.current.delete(speakerKey);
+        if (remoteActiveTxRef.current === senderCallsign) {
+          remoteActiveTxRef.current = null;
+        }
+        setIncomingSpeaker((curr) => (curr === senderCallsign ? null : curr));
+      }, RX_BUSY_AUTO_RELEASE_MS);
+      rxSpeakerClearTimersRef.current.set(speakerKey, busyAutoReleaseTimer);
 
       const preDecodeCtx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
-      if (preDecodeCtx) {
-        audioCtxRef.current = preDecodeCtx;
+      if (!preDecodeCtx) {
+        // HTMLAudio fallback bila Web Audio API tidak tersedia
+        try {
+          if (!reusableRxAudioRef.current) {
+            const el = new Audio();
+            el.setAttribute('playsinline', 'true');
+            el.setAttribute('webkit-playsinline', 'true');
+            reusableRxAudioRef.current = el;
+          }
+          const audio = reusableRxAudioRef.current;
+          audio.pause();
+          audio.src = base64Data;
+          const mutedByTx = commModeRef.current === 'PTT' && isTransmittingRef.current;
+          audio.muted = mutedByTx;
+          audio.volume = mutedByTx ? 0 : 1.0;
+          isRxPlayingAudioRef.current = true;
+          syncTxHalfDuplexMute(true);
+          const handlePlaybackFinish = () => {
+            isRxPlayingAudioRef.current = false;
+            rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
+            syncTxHalfDuplexMute(false);
+          };
+          audio.onended = handlePlaybackFinish;
+          audio.onerror = () => handlePlaybackFinish();
+          audio.play().catch(() => handlePlaybackFinish());
+        } catch {
+          // Ignore HTMLAudio fallback error
+        }
+        return;
       }
-      const decodedBufferPromise = preDecodeCtx
-        ? preDecodeBase64AudioToBuffer(preDecodeCtx, base64Data)
-        : undefined;
 
-      rxAudioQueueRef.current.push({
-        base64Data,
-        senderCallsign,
-        senderDeviceId,
-        enqueuedAt: now,
-        decodedBufferPromise,
-      });
+      audioCtxRef.current = preDecodeCtx;
+      if (
+        (preDecodeCtx.state as string) === 'suspended' ||
+        (preDecodeCtx.state as string) === 'interrupted'
+      ) {
+        preDecodeCtx.resume().catch(() => {});
+      }
 
-      const finalizeQueue = (lastSpeaker: string) => {
-        isRxQueuePlayingRef.current = false;
-        isJitterBufferingRef.current = false;
-        activeWebAudioRxStopRef.current = null;
-        if (!remoteActiveTxRef.current || remoteActiveTxRef.current === lastSpeaker) {
-          remoteActiveTxRef.current = null;
-          setIncomingSpeaker((curr) => (curr === lastSpeaker ? null : curr));
-        }
-      };
+      // Pre-decode audio segmen segera saat paket tiba (paralel, tapi dijadwalkan berurutan via chain)
+      const decodedBufferPromise = preDecodeBase64AudioToBuffer(preDecodeCtx, base64Data);
 
-      const playNextSegmentInQueue = () => {
-        const nextItem = rxAudioQueueRef.current.shift();
-        if (!nextItem) {
-          finalizeQueue(senderCallsign);
-          return;
-        }
-
-        const upcomingItem = rxAudioQueueRef.current[0];
-        if (upcomingItem && !upcomingItem.decodedBufferPromise) {
-          const ctxForUpcoming = getOrCreateCompatibleAudioContext(audioCtxRef.current);
-          if (ctxForUpcoming) {
-            audioCtxRef.current = ctxForUpcoming;
-            upcomingItem.decodedBufferPromise = preDecodeBase64AudioToBuffer(
-              ctxForUpcoming,
-              upcomingItem.base64Data
-            );
-          }
-        }
-
-        setIncomingSpeaker(nextItem.senderCallsign);
-        lastRxSegmentStartTsRef.current = Date.now();
-
-        const remainingQueueDepth = rxAudioQueueRef.current.length;
-        const adaptivePlaybackRate =
-          remainingQueueDepth >= 4 ? 1.06 : remainingQueueDepth >= 2 ? 1.03 : 1.0;
-
-        let segmentEndedHandled = false;
-        const onSegmentEnded = () => {
-          if (segmentEndedHandled) return;
-          segmentEndedHandled = true;
-          activeWebAudioRxStopRef.current = null;
-          if (rxAudioQueueRef.current.length > 0) {
-            playNextSegmentInQueue();
-          } else {
-            if (latePacketGraceTimerRef.current) {
-              window.clearTimeout(latePacketGraceTimerRef.current);
-            }
-            latePacketGraceTimerRef.current = window.setTimeout(() => {
-              latePacketGraceTimerRef.current = null;
-              if (rxAudioQueueRef.current.length > 0) {
-                playNextSegmentInQueue();
-              } else {
-                finalizeQueue(nextItem.senderCallsign);
-              }
-            }, 180);
-          }
-        };
-
-        const effectiveSpeakerGain =
-          commModeRef.current === 'PTT' && isTransmittingRef.current
-            ? 0
-            : rxGainBoostRef.current || 2.2;
-
-        const playViaHtmlAudioWithGainFallback = () => {
-          try {
-            if (!reusableRxAudioRef.current) {
-              const el = new Audio();
-              el.setAttribute('playsinline', 'true');
-              el.setAttribute('webkit-playsinline', 'true');
-              reusableRxAudioRef.current = el;
-            }
-            const audio = reusableRxAudioRef.current;
-            audio.pause();
-            audio.src = nextItem.base64Data;
-            audio.muted = effectiveSpeakerGain === 0;
-            audio.volume = effectiveSpeakerGain === 0 ? 0 : 1.0;
-            audio.playbackRate = adaptivePlaybackRate;
-
-            const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
-            if (ctx) {
-              audioCtxRef.current = ctx;
-              ensureHtmlAudioElementGainBooster(ctx, audio, effectiveSpeakerGain);
-            }
-
-            activeAudioElementRef.current = audio;
-            audio.onended = onSegmentEnded;
-            audio.onerror = onSegmentEnded;
-            const playPromise = audio.play();
-            if (playPromise !== undefined) {
-              playPromise.catch(onSegmentEnded);
-            }
-          } catch {
-            onSegmentEnded();
-          }
-        };
-
-        (async () => {
+      rxGaplessDecodeChainRef.current = rxGaplessDecodeChainRef.current
+        .then(async () => {
           const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
-          if (!ctx) {
-            playViaHtmlAudioWithGainFallback();
-            return;
-          }
+          if (!ctx) return;
           audioCtxRef.current = ctx;
-          const preDecodedBuf = nextItem.decodedBufferPromise
-            ? await nextItem.decodedBufferPromise
-            : null;
-          const handle = await playBase64AudioViaWebAudioFallback(
-            ctx,
-            nextItem.base64Data,
-            onSegmentEnded,
-            effectiveSpeakerGain,
-            preDecodedBuf,
-            adaptivePlaybackRate
-          );
-          if (handle) {
-            activeWebAudioRxStopRef.current = handle.stop;
-          } else {
-            playViaHtmlAudioWithGainFallback();
+          if ((ctx.state as string) === 'suspended' || (ctx.state as string) === 'interrupted') {
+            await ctx.resume().catch(() => {});
           }
-        })();
-      };
 
-      if (latePacketGraceTimerRef.current) {
-        window.clearTimeout(latePacketGraceTimerRef.current);
-        latePacketGraceTimerRef.current = null;
-        playNextSegmentInQueue();
-        return;
-      }
+          const rxBus = ensureRxPlaybackGraph();
+          syncRxSpeakerGain();
+          if (!rxBus) return;
 
-      if (isRxQueuePlayingRef.current || isJitterBufferingRef.current) {
-        if (
-          !isJitterBufferingRef.current &&
-          lastRxSegmentStartTsRef.current > 0 &&
-          now - lastRxSegmentStartTsRef.current > 3000
-        ) {
-          playNextSegmentInQueue();
-        }
-        return;
-      }
+          const audioBuffer = await decodedBufferPromise;
+          if (!audioBuffer) return;
 
-      // 60ms continuous jitter cushion before playback
-      isRxQueuePlayingRef.current = true;
-      isJitterBufferingRef.current = true;
-      setIncomingSpeaker(senderCallsign);
+          const nowCtx = ctx.currentTime;
+          const jitterLeadSec = Math.max(
+            0.1,
+            Math.min(0.2, currentAdaptiveJitterDelayMsRef.current / 1000)
+          );
+          if (
+            rxGaplessNextStartTimeRef.current <= nowCtx + 0.008 ||
+            rxGaplessNextStartTimeRef.current - nowCtx > 1.8
+          ) {
+            rxGaplessNextStartTimeRef.current = nowCtx + jitterLeadSec;
+          }
 
-      if (jitterBufferTimerRef.current) {
-        window.clearTimeout(jitterBufferTimerRef.current);
-      }
-      jitterBufferTimerRef.current = window.setTimeout(() => {
-        jitterBufferTimerRef.current = null;
-        isJitterBufferingRef.current = false;
-        playNextSegmentInQueue();
-      }, 60);
+          const startAt = rxGaplessNextStartTimeRef.current;
+          const duration = Math.max(0.02, audioBuffer.duration);
+          const endAt = startAt + duration;
+          rxGaplessNextStartTimeRef.current = endAt;
+          lastRxSegmentStartTsRef.current = Date.now();
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+
+          // Envelope 3ms halus agar sambungan antar segmen 500ms 100% gapless bebas klik
+          const segGain = ctx.createGain();
+          segGain.gain.setValueAtTime(0.001, startAt);
+          segGain.gain.linearRampToValueAtTime(1.0, startAt + Math.min(0.003, duration * 0.2));
+          if (duration > 0.01) {
+            segGain.gain.setValueAtTime(1.0, Math.max(startAt + 0.004, endAt - 0.003));
+            segGain.gain.linearRampToValueAtTime(0.001, endAt);
+          }
+
+          source.connect(segGain);
+          segGain.connect(rxBus);
+          activeScheduledRxSourcesRef.current.add(source);
+
+          source.onended = () => {
+            activeScheduledRxSourcesRef.current.delete(source);
+            try {
+              source.disconnect();
+              segGain.disconnect();
+            } catch {
+              // Ignore cleanup error
+            }
+          };
+
+          source.start(startAt);
+
+          // Strict Half-Duplex: mute jalur TX selama RX memutar audio + cooldown 800 ms setelah selesai
+          isRxPlayingAudioRef.current = true;
+          syncTxHalfDuplexMute(true);
+          const remainingMs = Math.max(80, Math.ceil((endAt - ctx.currentTime) * 1000));
+          if (rxPlaybackEndTimerRef.current) {
+            window.clearTimeout(rxPlaybackEndTimerRef.current);
+          }
+          if (rxCooldownRestoreTimerRef.current) {
+            window.clearTimeout(rxCooldownRestoreTimerRef.current);
+            rxCooldownRestoreTimerRef.current = null;
+          }
+          rxPlaybackEndTimerRef.current = window.setTimeout(() => {
+            rxPlaybackEndTimerRef.current = null;
+            isRxPlayingAudioRef.current = false;
+            rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
+            syncTxHalfDuplexMute(false);
+            rxCooldownRestoreTimerRef.current = window.setTimeout(() => {
+              rxCooldownRestoreTimerRef.current = null;
+              if (!isRxPlayingAudioRef.current) {
+                syncTxHalfDuplexMute(false);
+              }
+            }, STRICT_HALF_DUPLEX_COOLDOWN_MS + 20);
+          }, remainingMs);
+        })
+        .catch(() => {});
     },
-    [soundEnabled, myDeviceId]
+    [soundEnabled, myDeviceId, ensureRxPlaybackGraph, syncRxSpeakerGain, syncTxHalfDuplexMute]
   );
 
   const isDuplicateOrStaleAudioFrame = useCallback(
@@ -1851,8 +1882,8 @@ export default function App() {
     []
   );
 
-  // PEMUTARAN AUDIO RX DENGAN CIRCULAR RING-BUFFER (AudioWorklet JitterRingBufferProcessor + ScriptProcessor Fallback):
-  // - Jalur RX / Speaker SELALU terbuka setiap saat (tidak pernah terkunci paket remote)
+  // PEMUTARAN AUDIO RX OFFLINE DENGAN CIRCULAR RING-BUFFER (AudioWorklet JitterRingBufferProcessor + ScriptProcessor Fallback):
+  // - Jalur RX / Speaker selalu terbuka setiap saat (tidak pernah terkunci paket remote)
   // - Pada mode PTT (HT): speaker dikecilkan (gain = 0) selama tombol PTT ditahan; kembali terbuka saat dilepas
   // - Pre-buffer ~90ms (~3 frame), catch-up jump (>220ms -> 80ms), filter seqNum 16-bit, dan PLC 10ms
   const handleIncomingBinaryAudioFrame = useCallback(
@@ -1867,6 +1898,8 @@ export default function App() {
 
       const now = Date.now();
       const speakerLabel = frame.callsign || 'UNIT';
+      isRxPlayingAudioRef.current = true;
+      syncTxHalfDuplexMute(true);
       if (commModeRef.current === 'CONFERENCE' || frame.isConferenceMode) {
         const hadSpeaker = conferenceSpeakerTimestampsRef.current.has(speakerLabel);
         conferenceSpeakerTimestampsRef.current.set(speakerLabel, now);
@@ -1876,17 +1909,21 @@ export default function App() {
       } else {
         remoteActiveTxRef.current = speakerLabel;
         setIncomingSpeaker((prev) => (prev === speakerLabel ? prev : speakerLabel));
-        const prevTimer = rxSpeakerClearTimersRef.current.get(frame.senderId);
-        if (prevTimer) window.clearTimeout(prevTimer);
-        const clearTimer = window.setTimeout(() => {
-          rxSpeakerClearTimersRef.current.delete(frame.senderId);
-          if (remoteActiveTxRef.current === speakerLabel) {
-            remoteActiveTxRef.current = null;
-          }
-          setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
-        }, 700);
-        rxSpeakerClearTimersRef.current.set(frame.senderId, clearTimer);
       }
+
+      const prevTimer = rxSpeakerClearTimersRef.current.get(frame.senderId);
+      if (prevTimer) window.clearTimeout(prevTimer);
+      const clearTimer = window.setTimeout(() => {
+        rxSpeakerClearTimersRef.current.delete(frame.senderId);
+        isRxPlayingAudioRef.current = false;
+        rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
+        syncTxHalfDuplexMute(false);
+        if (remoteActiveTxRef.current === speakerLabel) {
+          remoteActiveTxRef.current = null;
+        }
+        setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
+      }, 750);
+      rxSpeakerClearTimersRef.current.set(frame.senderId, clearTimer);
 
       const targetRxKbps = opusBitrateKbpsRef.current || 20;
       if (liveRxKbpsRef.current !== targetRxKbps) {
@@ -1897,7 +1934,7 @@ export default function App() {
       rxKbpsResetTimerRef.current = window.setTimeout(() => {
         liveRxKbpsRef.current = 0;
         setLiveRxKbps(0);
-      }, 700);
+      }, 750);
 
       try {
         const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
@@ -1958,20 +1995,21 @@ export default function App() {
       ensureRxPlaybackGraph,
       ensureRxRingPipeline,
       syncRxSpeakerGain,
+      syncTxHalfDuplexMute,
       isDuplicateOrStaleAudioFrame,
     ]
   );
 
-  // Helper untuk memancarkan ulang paket yang tertahan di Store-and-Forward Outbox saat sinyal pulih (Graceful Degradation)
+  // Helper untuk memancarkan ulang paket yang tertahan di Store-and-Forward Outbox saat sinyal pulih (maks 16 paket, TTL 12 detik)
   const flushPendingOutboxPackets = useCallback(() => {
     if (pendingOutboxQueueRef.current.length === 0) return;
     const now = Date.now();
-    // Hanya kirim paket yang masih segar (< 15 detik) agar tidak memutar suara usang
-    const validQueue = pendingOutboxQueueRef.current.filter(
-      (item) => now - item.queuedAt <= 15000
-    );
+    const validQueue = pendingOutboxQueueRef.current
+      .filter((item) => now - item.queuedAt <= OUTBOX_TTL_MS)
+      .slice(-OUTBOX_MAX_PACKETS);
     pendingOutboxQueueRef.current = [];
 
+    const activeTopic = getCloudChannelTopic(channelRef.current);
     for (const item of validQueue) {
       let delivered = false;
       peerConnectionsRef.current.forEach((conn) => {
@@ -2008,14 +2046,17 @@ export default function App() {
       mqttClientsRef.current.forEach((client) => {
         if (client && client.connected) {
           try {
-            client.publish(CLOUD_MESH_TOPIC, item.serialized, { qos: 0 });
+            client.publish(activeTopic, item.serialized, { qos: 0 });
             delivered = true;
           } catch {
             // Ignore
           }
         }
       });
-      if (!delivered && now - item.queuedAt <= 12000) {
+      if (!delivered && now - item.queuedAt <= OUTBOX_TTL_MS) {
+        if (pendingOutboxQueueRef.current.length >= OUTBOX_MAX_PACKETS) {
+          pendingOutboxQueueRef.current.shift();
+        }
         pendingOutboxQueueRef.current.push(item);
       }
     }
@@ -2106,10 +2147,11 @@ export default function App() {
       });
 
       // 5. WSS Cloud Mesh Brokers (when internet is available, raw Uint8Array binary publish)
+      const activeTopic = getCloudChannelTopic(channelRef.current);
       mqttClientsRef.current.forEach((client) => {
         if (client && client.connected) {
           try {
-            client.publish(CLOUD_MESH_TOPIC, binaryPacket as unknown as string, { qos: 0 });
+            client.publish(activeTopic, binaryPacket as unknown as string, { qos: 0 });
           } catch {
             // Ignore
           }
@@ -2130,7 +2172,8 @@ export default function App() {
     [channel, myDeviceId, myCallsign]
   );
 
-  // Send control/chat packet using binary 0x02 prefix on WebSocket & RTCDataChannel + fallback Cloud/PeerJS
+  // Send control/chat/voice packet paralel via WebRTC PeerJS + Dual MQTT WSS (diskomlekau/ch/{channel})
+  // dengan deduplikasi 200 packetId & Store-and-Forward Outbox Queue (maks 16 paket, TTL 12 detik)
   const broadcastMeshPacket = useCallback(
     (partial: Omit<MeshPacket, 'senderId' | 'callsign' | 'ip' | 'role' | 'channel' | 'timestamp'>) => {
       if (!myCallsign) return;
@@ -2138,9 +2181,10 @@ export default function App() {
         .toString(36)
         .substring(2, 7)}`;
       seenPacketIdsRef.current.add(pktId);
-      if (seenPacketIdsRef.current.size > 400) {
+      while (seenPacketIdsRef.current.size > MAX_SEEN_PACKET_IDS) {
         const first = seenPacketIdsRef.current.values().next().value;
         if (first) seenPacketIdsRef.current.delete(first);
+        else break;
       }
 
       const fullPacket: MeshPacket = {
@@ -2158,6 +2202,7 @@ export default function App() {
 
       const serialized = JSON.stringify(fullPacket);
       const binaryControlPacket = encodeBinaryControlFrame(serialized);
+      const activeTopic = getCloudChannelTopic(channel);
       let anyNetworkDelivered = false;
 
       // 1. Local BroadcastChannel (instant same-device multi-tab sync)
@@ -2204,11 +2249,11 @@ export default function App() {
         }
       }
 
-      // 5. WSS Cloud Mesh Brokers (when internet is available, binary 0x02)
+      // 5. Dual WSS MQTT Cloud Mesh Brokers (topik khusus channel diskomlekau/ch/{channel}, qos: 0)
       mqttClientsRef.current.forEach((client) => {
         if (client && client.connected) {
           try {
-            client.publish(CLOUD_MESH_TOPIC, binaryControlPacket as unknown as string, { qos: 0 });
+            client.publish(activeTopic, binaryControlPacket as unknown as string, { qos: 0 });
             anyNetworkDelivered = true;
           } catch {
             // Ignore publish error
@@ -2216,14 +2261,17 @@ export default function App() {
         }
       });
 
-      // GRACEFUL DEGRADATION STORE-AND-FORWARD:
+      // STORE-AND-FORWARD OUTBOX QUEUE (Maks 16 paket kontrol penting, TTL 12 detik):
       if (
         !anyNetworkDelivered &&
-        (fullPacket.type === 'VOICE_CLIP' ||
+        (fullPacket.type === 'ANNOUNCE' ||
+          fullPacket.type === 'PEER_LIST_SYNC' ||
           fullPacket.type === 'CHAT_MSG' ||
-          fullPacket.type === 'COMM_MODE_SYNC')
+          fullPacket.type === 'COMM_MODE_SYNC' ||
+          fullPacket.type === 'TALK_ALL' ||
+          fullPacket.type === 'VOICE_CLIP')
       ) {
-        if (pendingOutboxQueueRef.current.length >= 16) {
+        if (pendingOutboxQueueRef.current.length >= OUTBOX_MAX_PACKETS) {
           pendingOutboxQueueRef.current.shift();
         }
         pendingOutboxQueueRef.current.push({
@@ -2624,7 +2672,6 @@ export default function App() {
         pendingConnectTimestampRef.current.set(remotePeerId, Date.now());
         const conn = activePeer.connect(remotePeerId, {
           reliable: true,
-          serialization: 'json',
         });
         registerPeerConnection(conn);
       } catch {
@@ -2643,9 +2690,10 @@ export default function App() {
       if (pkt.packetId) {
         if (seenPacketIdsRef.current.has(pkt.packetId)) return;
         seenPacketIdsRef.current.add(pkt.packetId);
-        if (seenPacketIdsRef.current.size > 400) {
+        while (seenPacketIdsRef.current.size > MAX_SEEN_PACKET_IDS) {
           const first = seenPacketIdsRef.current.values().next().value;
           if (first) seenPacketIdsRef.current.delete(first);
+          else break;
         }
       }
 
@@ -2859,6 +2907,18 @@ export default function App() {
         return;
       }
 
+      // SINKRONISASI SIARAN SEMUA (TALK ALL) - TANPA LOCKOUT SALURAN
+      if (pkt.type === 'TALK_ALL') {
+        const isAllActive = Boolean(pkt.talkAllActive);
+        setMembers((prev) =>
+          prev.map((m) => ({
+            ...m,
+            isTargeted: isAllActive || true,
+          }))
+        );
+        return;
+      }
+
       if (pkt.type === 'TX_START' || pkt.type === 'PTT_START') {
         if (commModeRef.current === 'CONFERENCE') return;
         const speakerLabel = pkt.callsign;
@@ -2874,7 +2934,7 @@ export default function App() {
             remoteActiveTxRef.current = null;
           }
           setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
-        }, 3500);
+        }, RX_BUSY_AUTO_RELEASE_MS);
         rxSpeakerClearTimersRef.current.set(pkt.senderId, clearTimer);
 
         if (isNewSpeaker) {
@@ -2900,9 +2960,18 @@ export default function App() {
           decryptAudioPayloadAesGcm(
             pkt.audioCiphertext,
             pkt.aesIv,
-            activePasscodeRef.current || PASSCODE_HARIAN
-          ).then((decryptedBase64) => {
-            if (!decryptedBase64) return;
+            `${activePasscodeRef.current || PASSCODE_HARIAN}:CH${pkt.channel}`
+          ).then(async (decryptedBase64) => {
+            let finalDecrypted = decryptedBase64;
+            if (!finalDecrypted) {
+              // Backward fallback jika pengirim lama belum menyertakan :CH
+              finalDecrypted = await decryptAudioPayloadAesGcm(
+                pkt.audioCiphertext!,
+                pkt.aesIv!,
+                activePasscodeRef.current || PASSCODE_HARIAN
+              );
+            }
+            if (!finalDecrypted) return;
             setE2eDecryptedRxCount((c) => c + 1);
             const approxRxKbps = Math.max(
               8,
@@ -2916,7 +2985,7 @@ export default function App() {
             if (rxKbpsResetTimerRef.current) window.clearTimeout(rxKbpsResetTimerRef.current);
             rxKbpsResetTimerRef.current = window.setTimeout(() => setLiveRxKbps(0), 1400);
             setLastAesIvPreview(`RX-GCM IV:${pkt.aesIv?.slice(0, 8)}…`);
-            playIncomingAudioBase64(decryptedBase64, pkt.callsign, pkt.senderId);
+            playIncomingAudioBase64(finalDecrypted, pkt.callsign, pkt.senderId);
           });
         } else if (pkt.audioBase64) {
           setLiveRxKbps(opusBitrateKbpsRef.current);
@@ -3246,11 +3315,13 @@ export default function App() {
 
         client.on('connect', () => {
           if (isCancelled) return;
-          client.subscribe(CLOUD_MESH_TOPIC, { qos: 0 }, () => {
+          const activeTopic = getCloudChannelTopic(channelRef.current);
+          mqttSubscribedTopicRef.current = activeTopic;
+          client.subscribe(activeTopic, { qos: 0 }, () => {
             const pkt = announcePacketBuilderRef.current();
             if (pkt) {
               try {
-                client.publish(CLOUD_MESH_TOPIC, JSON.stringify(pkt), { qos: 0 });
+                client.publish(activeTopic, JSON.stringify(pkt), { qos: 0 });
               } catch {
                 // Ignore publish error
               }
@@ -3522,6 +3593,47 @@ export default function App() {
     manualMasterIp,
     flushPendingOutboxPackets,
   ]);
+
+  // Dinamis ganti topik MQTT (diskomlekau/ch/{channel}) saat pengguna memutar dial saluran di mode ONLINE INTERNET
+  useEffect(() => {
+    if (
+      connectionMode !== 'ONLINE_INTERNET' ||
+      !isPasscodeAuthenticated ||
+      !isSetupCompleted
+    ) {
+      return;
+    }
+    const newTopic = getCloudChannelTopic(channel);
+    const oldTopic = mqttSubscribedTopicRef.current;
+    if (oldTopic === newTopic) return;
+    mqttSubscribedTopicRef.current = newTopic;
+
+    mqttClientsRef.current.forEach((client) => {
+      if (client && client.connected) {
+        if (oldTopic) {
+          try {
+            client.unsubscribe(oldTopic);
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          client.subscribe(newTopic, { qos: 0 }, () => {
+            const pkt = announcePacketBuilderRef.current();
+            if (pkt) {
+              try {
+                client.publish(newTopic, JSON.stringify(pkt), { qos: 0 });
+              } catch {
+                // Ignore
+              }
+            }
+          });
+        } catch {
+          // Ignore
+        }
+      }
+    });
+  }, [channel, connectionMode, isPasscodeAuthenticated, isSetupCompleted]);
 
   // Segera siarkan heartbeat 0x01 saat channel, callsign, atau status bicara berubah di mode OFFLINE LAN AUTO P2P
   useEffect(() => {
@@ -3986,7 +4098,7 @@ export default function App() {
           const flushedChunks = pcmChunksRef.current;
           pcmChunksRef.current = [];
           const sampleRate = audioCtxRef.current?.sampleRate || 44100;
-          const wavBlob = encodePcmChunksToWavBlob(flushedChunks, sampleRate);
+          const wavBlob = encodePcmChunksToWavBlob(flushedChunks, sampleRate, 16000);
           dispatchRecordedVoiceBlob(wavBlob);
         }
         if (voxEnabledRef.current && !isRxQueuePlayingRef.current && !remoteActiveTxRef.current) {
@@ -4054,10 +4166,10 @@ export default function App() {
         reader.onloadend = async () => {
           const base64Audio = reader.result as string;
           if (base64Audio) {
-            // ENKRIPSI AUDIO END-TO-END (AES-256-GCM via window.crypto.subtle — 100% lokal PBKDF2)
+            // ENKRIPSI AUDIO END-TO-END (AES-256-GCM via window.crypto.subtle — PBKDF2-SHA256 10.000 iterasi)
             const encrypted = await encryptAudioPayloadAesGcm(
               base64Audio,
-              activePasscodeRef.current || PASSCODE_HARIAN
+              `${activePasscodeRef.current || PASSCODE_HARIAN}:CH${channelRef.current}`
             );
 
             const currentTxKbps = opusBitrateKbpsRef.current || 20;
@@ -4150,6 +4262,10 @@ export default function App() {
       isVoxTriggeredTxRef.current = !isConference && triggerSource === 'VOX';
       lastVoiceActiveTimeRef.current = txStartTs;
       conferenceVoiceHangUntilRef.current = 0;
+      onlineTxInt16BufferRef.current = [];
+      onlineTxInt16SampleCountRef.current = 0;
+      onlineTxLastFlushTsRef.current = txStartTs;
+      onlineTxHasSpeechInSegmentRef.current = false;
 
       // Jalur RX selalu terbuka setiap saat; di mode PTT (HT), gain speaker dikecilkan ke 0 selama tombol ditahan (half-duplex bersih)
       ensureRxPlaybackGraph();
@@ -4244,25 +4360,60 @@ export default function App() {
                   });
 
                   const frameRate: 16000 | 24000 = payload.sampleRate === 24000 ? 24000 : 16000;
-                  if (commModeRef.current === 'CONFERENCE') {
-                    // VOX Activity Gate: hanya kirim paket data saat suara melewati ambang (+520ms ekor ucapan)
-                    const gateThreshold = Math.max(8, Math.round(voxThresholdRef.current * 0.65));
-                    const nowMs = Date.now();
+                  const isConf = commModeRef.current === 'CONFERENCE';
+                  const gateThreshold = Math.max(8, Math.round(voxThresholdRef.current * 0.65));
+                  const nowMs = Date.now();
+
+                  if (isConf) {
                     if (voiceEnergy >= gateThreshold) {
                       conferenceVoiceHangUntilRef.current = nowMs + 520;
                       if (!conferenceGateActiveRef.current) {
                         conferenceGateActiveRef.current = true;
                         setConferenceGateActive(true);
                       }
-                      broadcastBinaryAudioFrame(payload.pcmBuffer as ArrayBuffer, frameRate);
-                    } else if (nowMs <= conferenceVoiceHangUntilRef.current) {
-                      broadcastBinaryAudioFrame(payload.pcmBuffer as ArrayBuffer, frameRate);
-                    } else if (conferenceGateActiveRef.current) {
+                      onlineTxHasSpeechInSegmentRef.current = true;
+                    } else if (nowMs > conferenceVoiceHangUntilRef.current && conferenceGateActiveRef.current) {
                       conferenceGateActiveRef.current = false;
                       setConferenceGateActive(false);
                     }
+                  }
+
+                  if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
+                    // Mode OFFLINE: Siarkan frame biner 40ms via window.AndroidUDP port 45454 / WebRTC data channel
+                    if (isConf) {
+                      if (voiceEnergy >= gateThreshold || nowMs <= conferenceVoiceHangUntilRef.current) {
+                        broadcastBinaryAudioFrame(payload.pcmBuffer as ArrayBuffer, frameRate);
+                      }
+                    } else {
+                      broadcastBinaryAudioFrame(payload.pcmBuffer as ArrayBuffer, frameRate);
+                    }
                   } else {
-                    broadcastBinaryAudioFrame(payload.pcmBuffer as ArrayBuffer, frameRate);
+                    // Mode ONLINE: Akumulasi Int16 16 kHz Mono ke dalam segmen kontinu 500 ms (8.000 sampel)
+                    const frameInt16 = new Int16Array(payload.pcmBuffer as ArrayBuffer);
+                    onlineTxInt16BufferRef.current.push(frameInt16);
+                    onlineTxInt16SampleCountRef.current += frameInt16.length;
+
+                    const elapsedMs = nowMs - (onlineTxLastFlushTsRef.current || nowMs);
+                    if (
+                      onlineTxInt16SampleCountRef.current >= 8000 ||
+                      (onlineTxInt16SampleCountRef.current >= 4000 && elapsedMs >= 500)
+                    ) {
+                      const shouldSend =
+                        !isConf ||
+                        onlineTxHasSpeechInSegmentRef.current ||
+                        nowMs <= conferenceVoiceHangUntilRef.current;
+                      if (shouldSend) {
+                        const wavBlob = encodeInt16FramesToWavBlob(
+                          onlineTxInt16BufferRef.current,
+                          16000
+                        );
+                        dispatchRecordedVoiceBlob(wavBlob);
+                      }
+                      onlineTxInt16BufferRef.current = [];
+                      onlineTxInt16SampleCountRef.current = 0;
+                      onlineTxLastFlushTsRef.current = nowMs;
+                      onlineTxHasSpeechInSegmentRef.current = false;
+                    }
                   }
                 };
 
@@ -4338,20 +4489,53 @@ export default function App() {
                         100,
                         Math.round(Math.sqrt(Math.max(0, rms - 0.004)) * 125)
                       );
-                      if (commModeRef.current === 'CONFERENCE') {
-                        const gateThreshold = Math.max(
-                          8,
-                          Math.round(voxThresholdRef.current * 0.65)
-                        );
-                        const nowMs = Date.now();
-                        if (energy >= gateThreshold) {
-                          conferenceVoiceHangUntilRef.current = nowMs + 520;
-                          broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
-                        } else if (nowMs <= conferenceVoiceHangUntilRef.current) {
+                      if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
+                        if (commModeRef.current === 'CONFERENCE') {
+                          const gateThreshold = Math.max(
+                            8,
+                            Math.round(voxThresholdRef.current * 0.65)
+                          );
+                          const nowMs = Date.now();
+                          if (energy >= gateThreshold) {
+                            conferenceVoiceHangUntilRef.current = nowMs + 520;
+                            broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
+                          } else if (nowMs <= conferenceVoiceHangUntilRef.current) {
+                            broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
+                          }
+                        } else {
                           broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
                         }
                       } else {
-                        broadcastBinaryAudioFrame(frameInt16.buffer, 16000);
+                        // Online mode ScriptProcessor accumulation ke segmen 500 ms 16 kHz Mono
+                        onlineTxInt16BufferRef.current.push(frameInt16);
+                        onlineTxInt16SampleCountRef.current += frameInt16.length;
+                        const nowMs = Date.now();
+                        const isConf = commModeRef.current === 'CONFERENCE';
+                        if (isConf && energy >= Math.max(8, Math.round(voxThresholdRef.current * 0.65))) {
+                          conferenceVoiceHangUntilRef.current = nowMs + 520;
+                          onlineTxHasSpeechInSegmentRef.current = true;
+                        }
+                        const elapsedMs = nowMs - (onlineTxLastFlushTsRef.current || nowMs);
+                        if (
+                          onlineTxInt16SampleCountRef.current >= 8000 ||
+                          (onlineTxInt16SampleCountRef.current >= 4000 && elapsedMs >= 500)
+                        ) {
+                          const shouldSend =
+                            !isConf ||
+                            onlineTxHasSpeechInSegmentRef.current ||
+                            nowMs <= conferenceVoiceHangUntilRef.current;
+                          if (shouldSend) {
+                            const wavBlob = encodeInt16FramesToWavBlob(
+                              onlineTxInt16BufferRef.current,
+                              16000
+                            );
+                            dispatchRecordedVoiceBlob(wavBlob);
+                          }
+                          onlineTxInt16BufferRef.current = [];
+                          onlineTxInt16SampleCountRef.current = 0;
+                          onlineTxLastFlushTsRef.current = nowMs;
+                          onlineTxHasSpeechInSegmentRef.current = false;
+                        }
                       }
                     }
                   }
@@ -4380,7 +4564,7 @@ export default function App() {
                 const segmentChunks: Blob[] = [];
                 recordedChunksRef.current = segmentChunks;
 
-                const targetBitrateBps = (opusBitrateKbpsRef.current || 20) * 1000;
+                const targetBitrateBps = 12000;
                 const { options: recorderOptions, negotiatedMime, timesliceMs } =
                   createOpusLowBitrateRecorderOptions(targetBitrateBps);
 
@@ -4435,7 +4619,7 @@ export default function App() {
                     // Ignore
                   }
                 }
-              }, 850);
+              }, 500);
             }
           }
         } else {
@@ -4523,6 +4707,23 @@ export default function App() {
       }
     }
 
+    if (onlineTxInt16BufferRef.current.length > 0) {
+      if (
+        onlineTxInt16SampleCountRef.current >= 1280 &&
+        (commModeRef.current !== 'CONFERENCE' || onlineTxHasSpeechInSegmentRef.current)
+      ) {
+        const leftoverWav = encodeInt16FramesToWavBlob(
+          onlineTxInt16BufferRef.current,
+          16000
+        );
+        dispatchRecordedVoiceBlob(leftoverWav);
+      }
+      onlineTxInt16BufferRef.current = [];
+      onlineTxInt16SampleCountRef.current = 0;
+      onlineTxLastFlushTsRef.current = 0;
+      onlineTxHasSpeechInSegmentRef.current = false;
+    }
+
     if (isPcmRecordingRef.current) {
       isPcmRecordingRef.current = false;
       pcmChunksRef.current = [];
@@ -4536,7 +4737,7 @@ export default function App() {
       pcmZeroGainRef.current = null;
     }
 
-    rxCooldownUntilRef.current = Date.now() + 300;
+    rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
     // Speaker langsung kembali siap menerima suara saat tombol PTT dilepas
     syncRxSpeakerGain(false);
 
@@ -4727,13 +4928,19 @@ export default function App() {
         }
 
         const now = Date.now();
-        // Restore microphone pre-amp gain & track for VOX detection
+        const inCooldown =
+          now < rxCooldownUntilRef.current ||
+          isRxPlayingAudioRef.current ||
+          Boolean(remoteActiveTxRef.current);
+
+        // Strict Half-Duplex: mute microphone pre-amp gain saat RX memutar suara / dalam masa cooldown 800 ms
         if (voxPreAmpGainRef.current && audioCtxRef.current) {
-          if (voxPreAmpGainRef.current.gain.value < 1.0) {
+          const targetGain = inCooldown ? 0 : 1.65;
+          if (voxPreAmpGainRef.current.gain.value !== targetGain) {
             try {
-              voxPreAmpGainRef.current.gain.setValueAtTime(1.65, audioCtxRef.current.currentTime);
+              voxPreAmpGainRef.current.gain.setValueAtTime(targetGain, audioCtxRef.current.currentTime);
             } catch {
-              voxPreAmpGainRef.current.gain.value = 1.65;
+              voxPreAmpGainRef.current.gain.value = targetGain;
             }
           }
         }
@@ -4825,6 +5032,13 @@ export default function App() {
         }
 
         if (!isTransmittingRef.current) {
+          // Strict Half-Duplex VOX Guard: Jika sedang memutar audio atau cooldown 800 ms, suara speaker tidak boleh memicu VOX
+          if (inCooldown) {
+            voiceOnsetStartTimeRef.current = 0;
+            voxVoiceFramesRef.current = 0;
+            lastVocalDipTimeRef.current = 0;
+            return;
+          }
           if (voxEnabledRef.current && isVocalPatternValid) {
             if (voiceOnsetStartTimeRef.current === 0) {
               voiceOnsetStartTimeRef.current = now;
@@ -5392,7 +5606,30 @@ export default function App() {
     rxRingFallbackRef.current = null;
     rxRingSetupPromiseRef.current = null;
     rxMasterGainNodeRef.current = null;
-    setIsPriorityCallout(false);
+    if (rxPlaybackEndTimerRef.current) {
+      window.clearTimeout(rxPlaybackEndTimerRef.current);
+      rxPlaybackEndTimerRef.current = null;
+    }
+    if (rxCooldownRestoreTimerRef.current) {
+      window.clearTimeout(rxCooldownRestoreTimerRef.current);
+      rxCooldownRestoreTimerRef.current = null;
+    }
+    activeScheduledRxSourcesRef.current.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    });
+    activeScheduledRxSourcesRef.current.clear();
+    rxGaplessNextStartTimeRef.current = 0;
+    rxGaplessDecodeChainRef.current = Promise.resolve();
+    isRxPlayingAudioRef.current = false;
+    rxCooldownUntilRef.current = 0;
+    onlineTxInt16BufferRef.current = [];
+    onlineTxInt16SampleCountRef.current = 0;
+    onlineTxFloatChunksRef.current = [];
 
     // 2. Hentikan seluruh MediaStreamTrack mikrofon (MediaStreamTrack.stop()) & kamera scanner
     if (mediaStreamRef.current) {
@@ -6925,8 +7162,8 @@ export default function App() {
             </div>
           </section>
 
-          {/* 4. BAR AKSI & IDENTITAS: TALK ALL • ID: GARUDA-1 [Edit] • OVERRIDE (NON-LOCKING) */}
-          <section className="shrink-0 grid grid-cols-12 gap-1.5 items-center">
+          {/* 4. BAR AKSI & IDENTITAS: TALK ALL • ID: GARUDA-1 [Edit] */}
+          <section className="shrink-0 grid grid-cols-12 gap-2 items-center">
             <button
               type="button"
               onClick={() => {
@@ -6935,39 +7172,28 @@ export default function App() {
                 if (next) {
                   setMembers((prev) => prev.map((m) => ({ ...m, isTargeted: true })));
                 }
+                broadcastMeshPacket({
+                  type: 'TALK_ALL',
+                  talkAllActive: next,
+                });
               }}
-              className={`col-span-4 h-[30px] px-2 rounded-full border font-tactical text-[12px] font-extrabold tracking-wide flex items-center justify-center gap-1 cursor-pointer ${
+              className={`col-span-6 h-[32px] px-3 rounded-full border font-tactical text-[12px] font-extrabold tracking-wide flex items-center justify-center gap-1.5 cursor-pointer ${
                 talkAll
                   ? 'cyan-btn-glow border-[#7DD3FC] text-[#071426]'
-                  : 'bg-[#0D1F3A] border-[#38BDF8]/45 text-sky-100'
+                  : 'bg-[#0D1F3A] border-[#38BDF8]/45 text-sky-100 hover:border-[#38BDF8]'
               }`}
             >
               <Radio className={`w-3.5 h-3.5 shrink-0 ${talkAll ? 'text-[#071426]' : 'text-[#38BDF8]'}`} />
-              <span className="truncate">TALK ALL</span>
+              <span className="truncate">SIARAN SEMUA (TALK ALL)</span>
             </button>
 
             <button
               type="button"
               onClick={() => openEditNameModal()}
-              className="col-span-4 h-[30px] px-2 rounded-full tactical-panel text-white font-telemetry text-[10.5px] font-bold flex items-center justify-center gap-1 min-w-0 cursor-pointer hover:border-[#38BDF8]"
+              className="col-span-6 h-[32px] px-3 rounded-full tactical-panel text-white font-telemetry text-[11px] font-bold flex items-center justify-center gap-1.5 min-w-0 cursor-pointer hover:border-[#38BDF8]"
             >
               <span className="truncate">ID: {myCallsign}</span>
-              <Pencil className="w-3 h-3 text-[#38BDF8] shrink-0" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsPriorityCallout((v) => !v)}
-              title="Panggilan Prioritas (Tanpa mengunci audio dua arah)"
-              className={`col-span-4 h-[30px] px-2 rounded-full border font-tactical text-[11.5px] font-extrabold tracking-wide flex items-center justify-center gap-1 cursor-pointer ${
-                isPriorityCallout
-                  ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white'
-                  : 'tactical-panel text-sky-100 hover:border-[#38BDF8]'
-              }`}
-            >
-              <Zap className={`w-3.5 h-3.5 shrink-0 ${isPriorityCallout ? 'text-[#7DD3FC]' : 'text-[#38BDF8]'}`} />
-              <span className="truncate">OVERRIDE</span>
-              <span className={`w-2 h-2 rounded-full shrink-0 ${isPriorityCallout ? 'bg-[#7DD3FC]' : 'bg-[#38BDF8]/45'}`} />
+              <Pencil className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
             </button>
           </section>
 

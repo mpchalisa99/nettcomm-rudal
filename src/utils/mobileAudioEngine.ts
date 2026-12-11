@@ -605,16 +605,16 @@ export function installGlobalWebRtcOpusSdpPatch(targetBitrateBps = 20000): void 
 }
 
 /**
- * Encodes Float32 PCM chunks into a universally compatible 16-bit Mono WAV Blob
- * Used when MediaRecorder is unavailable or fails on older iOS Safari / HarmonyOS WebViews
+ * Encodes Float32 PCM chunks into a universally compatible 16 kHz 16-bit Mono WAV Blob
+ * Used for 500 ms Web Audio API segments and Safari/HarmonyOS fallback capture.
  */
 export function encodePcmChunksToWavBlob(
   chunks: Float32Array[],
-  inputSampleRate: number
+  inputSampleRate: number,
+  targetSampleRate = 16000
 ): Blob {
-  // Use 12000 Hz narrowband/wideband speech mono for ultra-compact bandwidth & crisp human speech (300Hz - 3.4kHz)
-  const targetRate = 12000;
-  const ratio = Math.max(1, inputSampleRate / targetRate);
+  const targetRate = targetSampleRate || 16000;
+  const ratio = Math.max(0.25, inputSampleRate / targetRate);
   const totalInputSamples = chunks.reduce((acc, c) => acc + c.length, 0);
   const outputLength = Math.max(1, Math.floor(totalInputSamples / ratio));
 
@@ -633,10 +633,10 @@ export function encodePcmChunksToWavBlob(
     offset += chunk.length;
   }
 
-  // Remove DC offset and normalize quiet speech so transmitted voice is always clear
+  // Remove DC offset and gently normalize quiet speech so transmitted voice stays clear
   const dcOffset = totalInputSamples > 0 ? sum / totalInputSamples : 0;
   const normGain =
-    maxPeak > 0.015 && maxPeak < 0.65 ? Math.min(2.2, 0.78 / maxPeak) : 1.0;
+    maxPeak > 0.015 && maxPeak < 0.65 ? Math.min(2.0, 0.78 / maxPeak) : 1.0;
 
   const buffer = new ArrayBuffer(44 + outputLength * 2);
   const view = new DataView(buffer);
@@ -666,6 +666,48 @@ export function encodePcmChunksToWavBlob(
     const cleaned = (merged[srcIdx] - dcOffset) * normGain;
     const sample = Math.max(-1, Math.min(1, cleaned));
     view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Encodes pre-resampled 16 kHz Mono Int16 PCM frames (from AudioWorkletNode) directly into a 16 kHz WAV Blob.
+ */
+export function encodeInt16FramesToWavBlob(
+  frames: Int16Array[],
+  sampleRate = 16000
+): Blob {
+  const totalSamples = frames.reduce((acc, f) => acc + f.length, 0);
+  const dataByteLen = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLen);
+  const view = new DataView(buffer);
+
+  const writeString = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(pos + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLen, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, 'data');
+  view.setUint32(40, dataByteLen, true);
+
+  const pcmOut = new Int16Array(buffer, 44, totalSamples);
+  let offset = 0;
+  for (const frame of frames) {
+    pcmOut.set(frame, offset);
+    offset += frame.length;
   }
 
   return new Blob([buffer], { type: 'audio/wav' });

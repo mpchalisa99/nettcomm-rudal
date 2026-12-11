@@ -25,22 +25,10 @@ export const MAX_STAR_CLIENTS = 20;
 export const STORAGE_CONNECTION_MODE_KEY = 'diskomlekau_connection_mode_v1';
 export const STORAGE_MANUAL_MASTER_IP_KEY = 'diskomlekau_manual_master_ip_v1';
 
-// IP-literal STUN servers first for Online mode resilience + TURN fallback
+// IP-literal STUN servers only for Online mode so WebRTC/PeerJS never hangs on slow DNS
 export const ONLINE_WEBRTC_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:74.125.250.129:19302' },
   { urls: 'stun:142.250.82.127:19302' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
 ];
 
 /**
