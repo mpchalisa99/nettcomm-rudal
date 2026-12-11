@@ -14,14 +14,23 @@ if (!fs.existsSync(androidDir)) {
 const androidJavaTargetDir = path.join(androidDir, 'app', 'src', 'main', 'java', pkgPath);
 fs.mkdirSync(androidJavaTargetDir, { recursive: true });
 
-// 1. Hapus MainActivity.java bawaan Capacitor agar tidak bentrok dengan MainActivity.kt
-const oldJavaMain = path.join(androidJavaTargetDir, 'MainActivity.java');
-if (fs.existsSync(oldJavaMain)) {
-  fs.unlinkSync(oldJavaMain);
-  console.log('Removed default MainActivity.java');
+// 1. Hapus semua MainActivity.java bawaan Capacitor agar tidak bentrok dengan MainActivity.kt
+const androidJavaRootDir = path.join(androidDir, 'app', 'src', 'main', 'java');
+function removeDuplicateMainActivityJava(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      removeDuplicateMainActivityJava(fullPath);
+    } else if (entry.isFile() && entry.name === 'MainActivity.java') {
+      fs.unlinkSync(fullPath);
+      console.log(`Removed conflicting Java file -> ${path.relative(rootDir, fullPath)}`);
+    }
+  }
 }
+removeDuplicateMainActivityJava(androidJavaRootDir);
 
-// 2. Salin 3 file Kotlin + AndroidManifest.xml
+// 2. Salin 4 file Kotlin + AndroidManifest.xml
 const filesToCopy = [
   {
     from: path.join(nativeSrcDir, 'java', pkgPath, 'MainActivity.kt'),
@@ -30,6 +39,10 @@ const filesToCopy = [
   {
     from: path.join(nativeSrcDir, 'java', pkgPath, 'TacticalAndroidBridge.kt'),
     to: path.join(androidJavaTargetDir, 'TacticalAndroidBridge.kt'),
+  },
+  {
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'AndroidUdpBridge.kt'),
+    to: path.join(androidJavaTargetDir, 'AndroidUdpBridge.kt'),
   },
   {
     from: path.join(nativeSrcDir, 'java', pkgPath, 'ForegroundPTTService.kt'),

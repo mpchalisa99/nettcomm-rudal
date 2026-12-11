@@ -33,7 +33,10 @@ jobs:
       - name: Siapkan Capacitor Android & Pasang Native Hotspot Bridge
         run: |
           npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
-          npx cap add android
+          if [ ! -f "android/build.gradle" ]; then
+            rm -rf android
+            npx cap add android
+          fi
           node scripts/setup-android-native.mjs
           npx cap sync android
 

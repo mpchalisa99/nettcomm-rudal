@@ -133,10 +133,10 @@ class AndroidUdpBridge(
     }
 
     @JavascriptInterface
-    fun sendBroadcast(base64Data: String?) {
-        if (!running.get() || base64Data.isNullOrEmpty()) return
+    fun sendBroadcast(base64Payload: String?) {
+        if (!running.get() || base64Payload.isNullOrEmpty()) return
         val bytes = try {
-            Base64.decode(base64Data, Base64.DEFAULT)
+            Base64.decode(base64Payload, Base64.DEFAULT)
         } catch (_: Exception) {
             return
         }
