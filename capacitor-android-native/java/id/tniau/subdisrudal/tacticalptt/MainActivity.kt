@@ -43,7 +43,17 @@ class MainActivity : BridgeActivity() {
         // Jaga layar tetap aktif saat operasi taktis
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        tacticalBridge = TacticalAndroidBridge(applicationContext)
+        tacticalBridge = TacticalAndroidBridge(applicationContext) {
+            runOnUiThread {
+                try {
+                    bridge?.webView?.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('tacticalWifiDirectUpdate'));",
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         // Daftarkan JavascriptInterface `window.AndroidBridge` pada WebView Capacitor
         bridge?.let { capBridge ->
@@ -79,6 +89,7 @@ class MainActivity : BridgeActivity() {
 
     override fun onDestroy() {
         if (::tacticalBridge.isInitialized) {
+            tacticalBridge.releaseWifiDirect()
             tacticalBridge.stopLocalMasterServer()
         }
         super.onDestroy()

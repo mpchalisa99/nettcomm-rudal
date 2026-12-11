@@ -4,12 +4,14 @@ import {
   Globe,
   KeyRound,
   Lock,
+  Radio,
   RefreshCw,
   Server,
   Shield,
   ShieldAlert,
   Smartphone,
   Upload,
+  Wifi,
   WifiOff,
   AlertTriangle,
   Pencil,
@@ -19,6 +21,8 @@ import {
   LOCAL_UDP_DISCOVERY_PORT,
   LOCAL_WS_SIGNALING_PORT,
   NetworkRole,
+  OfflineTransportType,
+  WifiDirectState,
   hasAndroidBridge,
 } from '../utils/androidBridge';
 import { MAX_STAR_CLIENTS } from '../utils/hybridSignaling';
@@ -27,6 +31,13 @@ import { PASSCODE_HARIAN, deriveLocalPasscodeFingerprint } from '../utils/tactic
 interface TacticalAuthScreenProps {
   connectionMode: ConnectionMode;
   onChangeConnectionMode: (mode: ConnectionMode) => void;
+  offlineTransportType: OfflineTransportType;
+  onChangeOfflineTransportType: (transport: OfflineTransportType) => void;
+  wifiDirectState: WifiDirectState;
+  onStartWifiDirectScan: () => void;
+  onConnectWifiDirectPeer: (deviceAddress: string) => void;
+  onCreateWifiDirectGroup: () => void;
+  onDisconnectWifiDirect: () => void;
   setupRole: NetworkRole;
   onChangeSetupRole: (role: NetworkRole) => void;
   isPasscodeAuthenticated: boolean;
@@ -58,6 +69,13 @@ interface TacticalAuthScreenProps {
 export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   connectionMode,
   onChangeConnectionMode,
+  offlineTransportType,
+  onChangeOfflineTransportType,
+  wifiDirectState,
+  onStartWifiDirectScan,
+  onConnectWifiDirectPeer,
+  onCreateWifiDirectGroup,
+  onDisconnectWifiDirect,
   setupRole,
   onChangeSetupRole,
   isPasscodeAuthenticated,
@@ -242,6 +260,127 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 </span>
               </button>
             </div>
+
+            {isOffline && (
+              <div className="pt-1.5 border-t border-blue-400/25 space-y-1.5 font-telemetry">
+                <div className="flex items-center justify-between text-[9px] font-bold text-cyan-200">
+                  <span>JALUR OFFLINE (0% INTERNET):</span>
+                  <span className="text-[#00E5FF]">
+                    {offlineTransportType === 'WIFI_DIRECT'
+                      ? 'WI-FI SAJA • TANPA HOTSPOT'
+                      : 'HOTSPOT • 1-20 HP'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onChangeOfflineTransportType('HOTSPOT')}
+                    className={`px-2 py-1.5 rounded-lg border text-left cursor-pointer ${
+                      offlineTransportType === 'HOTSPOT'
+                        ? 'bg-[#2563EB]/45 border-[#00E5FF] text-white'
+                        : 'bg-[#020f24] border-blue-500/25 text-blue-200/75'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold">
+                      <span>HOTSPOT LAN</span>
+                      <Radio className="w-3 h-3 text-[#00E5FF]" />
+                    </div>
+                    <div className="text-[8.5px] text-blue-100/75 leading-tight">
+                      1 HP nyalakan Hotspot
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeOfflineTransportType('WIFI_DIRECT')}
+                    className={`px-2 py-1.5 rounded-lg border text-left cursor-pointer ${
+                      offlineTransportType === 'WIFI_DIRECT'
+                        ? 'bg-[#2563EB]/45 border-[#00E5FF] text-white'
+                        : 'bg-[#020f24] border-blue-500/25 text-blue-200/75'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold">
+                      <span>WI-FI DIRECT</span>
+                      <Wifi className="w-3 h-3 text-[#00E5FF]" />
+                    </div>
+                    <div className="text-[8.5px] text-blue-100/75 leading-tight">
+                      Nyalakan Wi-Fi saja (2 HP)
+                    </div>
+                  </button>
+                </div>
+
+                {offlineTransportType === 'WIFI_DIRECT' && (
+                  <div className="p-2 rounded-xl bg-[#041b3d] border border-[#00E5FF]/45 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[9.5px] font-bold text-[#00E5FF] truncate">
+                        {wifiDirectState.isConnected
+                          ? wifiDirectState.isGroupOwner
+                            ? `P2P TERHUBUNG • MASTER (${wifiDirectState.groupOwnerAddress || '192.168.49.1'})`
+                            : `P2P TERHUBUNG • CLIENT -> ${wifiDirectState.groupOwnerAddress || '192.168.49.1'}`
+                          : 'SAMBUNG LANGSUNG TANPA HOTSPOT'}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={onStartWifiDirectScan}
+                          className="px-2 py-1 rounded bg-[#2563EB] border border-[#00E5FF]/80 text-white text-[9px] font-extrabold flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          <span>{wifiDirectState.isDiscovering ? 'Memindai...' : 'Scan HP'}</span>
+                        </button>
+                        {wifiDirectState.isConnected ? (
+                          <button
+                            type="button"
+                            onClick={onDisconnectWifiDirect}
+                            className="px-2 py-1 rounded bg-red-950/90 border border-red-400/70 text-red-100 text-[9px] font-extrabold cursor-pointer"
+                          >
+                            Putus
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={onCreateWifiDirectGroup}
+                            className="px-2 py-1 rounded bg-[#082c61] border border-blue-400/60 text-cyan-100 text-[9px] font-extrabold cursor-pointer"
+                          >
+                            Host P2P
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-[8.5px] text-blue-100/85 leading-snug">
+                      {wifiDirectState.statusMessage}
+                    </div>
+
+                    {wifiDirectState.peers.length > 0 && (
+                      <div className="space-y-1 max-h-24 overflow-y-auto pt-0.5">
+                        {wifiDirectState.peers.map((peer) => (
+                          <div
+                            key={peer.deviceAddress}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#021129] border border-blue-400/35"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-bold text-white truncate">
+                                {peer.deviceName || peer.deviceAddress}
+                              </div>
+                              <div className="text-[8px] text-cyan-300/80">
+                                {peer.statusLabel} • {peer.deviceAddress}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onConnectWifiDirectPeer(peer.deviceAddress)}
+                              className="px-2 py-1 rounded bg-[#2563EB] border border-[#00E5FF] text-white text-[9px] font-extrabold shrink-0 cursor-pointer"
+                            >
+                              {peer.status === 0 ? 'Terhubung' : 'Sambung'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 2. PEMILIH PERAN JARINGAN (MASTER MAX 20 CLIENT / CLIENT) */}
@@ -316,7 +455,10 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   <div className="px-2.5 py-1.5 rounded-lg bg-blue-950/90 border border-blue-400/60 text-blue-100 text-[9.5px] leading-snug flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5" />
                     <span>
-                      <strong>Mode Browser:</strong> Hotspot penuh (Server WS:{LOCAL_WS_SIGNALING_PORT} &amp; UDP Discovery:{LOCAL_UDP_DISCOVERY_PORT}) memerlukan versi <strong>APK Android</strong>. Fallback WebSocket IP manual tetap aktif.
+                      <strong>Mode Browser:</strong>{' '}
+                      {offlineTransportType === 'WIFI_DIRECT'
+                        ? 'Wi-Fi Direct (tanpa Hotspot) berjalan penuh pada build APK Android; di browser tetap tersedia fallback WebSocket LAN manual.'
+                        : `Hotspot penuh (Server WS:${LOCAL_WS_SIGNALING_PORT} & UDP Discovery:${LOCAL_UDP_DISCOVERY_PORT}) memerlukan versi APK Android. Fallback WebSocket IP manual tetap aktif.`}
                     </span>
                   </div>
                 )}

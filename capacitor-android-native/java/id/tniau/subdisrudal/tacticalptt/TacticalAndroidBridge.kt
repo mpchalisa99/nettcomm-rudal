@@ -1,16 +1,28 @@
 package id.tniau.subdisrudal.tacticalptt
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import android.net.wifi.WpsInfo
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Looper
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -35,15 +47,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Native JavascriptInterface (`window.AndroidBridge`) untuk DUAL-COMM DISKOMLEKAU.
  *
- * Fitur Offline Hotspot (0% Internet):
- * - MASTER: menyalakan Local WebSocket Signaling Server (TCP port 8080) &
- *   UDP Discovery Responder (UDP port 8888) langsung di HP Android.
- * - CLIENT: memprioritaskan jaringan Wi-Fi Hotspot (bindSocket/bindProcessToNetwork),
- *   mengirim UDP Broadcast + Unicast probe ke port 8888, serta membaca DHCP Server/Gateway
- *   Android agar otomatis menemukan IP HP MASTER meski Mobile Data aktif.
+ * Fitur Offline (0% Internet):
+ * - HOTSPOT LAN: MASTER menyalakan Local WebSocket Signaling Server (TCP port 8080) &
+ *   UDP Discovery Responder (UDP port 8888); CLIENT auto-discover IP Master via DHCP/UDP.
+ * - WI-FI DIRECT (`WifiP2pManager`): 2 HP cukup menyalakan Wi-Fi saja tanpa Hotspot manual;
+ *   Android membentuk grup P2P langsung (192.168.49.x) untuk jalur WebSocket & WebRTC/audio lokal.
  * - Background Anti-Putus: menjalankan ForegroundPTTService (Mic + MediaPlayback + WakeLock).
  */
-class TacticalAndroidBridge(private val context: Context) {
+class TacticalAndroidBridge(
+    private val context: Context,
+    private val onWifiDirectChanged: (() -> Unit)? = null
+) {
 
     companion object {
         private const val DISCOVERY_REQUEST = "DISKOMLEKAU_DISCOVER_MASTER_V1"
@@ -59,6 +73,21 @@ class TacticalAndroidBridge(private val context: Context) {
     private var udpSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val wsClients = CopyOnWriteArrayList<WsClientSession>()
+
+    // Wi-Fi Direct (WifiP2pManager) States
+    private val wifiP2pLock = Any()
+    private var wifiP2pManager: WifiP2pManager? = null
+    private var wifiP2pChannel: WifiP2pManager.Channel? = null
+    private var wifiP2pReceiver: BroadcastReceiver? = null
+
+    @Volatile private var wifiP2pEnabled = false
+    @Volatile private var wifiP2pDiscovering = false
+    @Volatile private var wifiP2pConnected = false
+    @Volatile private var wifiP2pIsGroupOwner = false
+    @Volatile private var wifiP2pGroupOwnerIp: String? = null
+    @Volatile private var wifiP2pLocalDeviceName: String = ""
+    @Volatile private var wifiP2pStatusMessage: String = "Siap memindai Wi-Fi Direct (nyalakan Wi-Fi saja)"
+    private val wifiP2pPeers = CopyOnWriteArrayList<WifiP2pDevice>()
 
     @JavascriptInterface
     fun startLocalMasterServer(wsPort: Int, udpPort: Int): String {
@@ -155,11 +184,21 @@ class TacticalAndroidBridge(private val context: Context) {
 
     @JavascriptInterface
     fun getLocalHotspotIp(): String {
+        if (wifiP2pConnected && wifiP2pIsGroupOwner) {
+            val p2pIp = wifiP2pGroupOwnerIp
+            if (isValidPrivateIpv4(p2pIp)) return p2pIp!!
+        }
         return findBestLanIpv4(preferHotspotAp = true) ?: ""
     }
 
     @JavascriptInterface
     fun discoverMasterIp(): String {
+        // Prioritas 1: Jika terhubung via Wi-Fi Direct (WifiP2pManager), langsung arahkan ke IP Group Owner (192.168.49.1)
+        if (wifiP2pConnected && isValidPrivateIpv4(wifiP2pGroupOwnerIp)) {
+            unbindProcessNetwork()
+            return wifiP2pGroupOwnerIp!!
+        }
+
         val udpPort = 8888
         val wifiNetwork = findActiveWifiNetwork()
 
@@ -326,6 +365,387 @@ class TacticalAndroidBridge(private val context: Context) {
                 context.stopService(Intent(context, ForegroundPTTService::class.java))
             } catch (_: Exception) {
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wi-Fi Direct (WifiP2pManager) — Koneksi Langsung 2 HP Tanpa Hotspot
+    // -------------------------------------------------------------------------
+    private fun hasWifiDirectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun ensureWifiDirectInitialized(): Boolean {
+        synchronized(wifiP2pLock) {
+            if (wifiP2pManager == null) {
+                wifiP2pManager = context.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+            }
+            val manager = wifiP2pManager ?: return false
+            if (wifiP2pChannel == null) {
+                wifiP2pChannel = manager.initialize(context.applicationContext, Looper.getMainLooper()) {
+                    wifiP2pDiscovering = false
+                    wifiP2pConnected = false
+                    wifiP2pStatusMessage = "Channel Wi-Fi Direct terputus, tekan Scan lagi."
+                    emitWifiDirectChanged()
+                }
+            }
+            if (wifiP2pReceiver == null) {
+                val receiver = object : BroadcastReceiver() {
+                    @SuppressLint("MissingPermission")
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        val action = intent?.action ?: return
+                        val mgr = wifiP2pManager ?: return
+                        val ch = wifiP2pChannel ?: return
+                        when (action) {
+                            WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                                val state = intent.getIntExtra(
+                                    WifiP2pManager.EXTRA_WIFI_STATE,
+                                    WifiP2pManager.WIFI_P2P_STATE_DISABLED
+                                )
+                                wifiP2pEnabled = (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
+                                if (!wifiP2pEnabled) {
+                                    wifiP2pDiscovering = false
+                                    wifiP2pConnected = false
+                                    wifiP2pIsGroupOwner = false
+                                    wifiP2pGroupOwnerIp = null
+                                    wifiP2pPeers.clear()
+                                    wifiP2pStatusMessage = "Wi-Fi HP mati — aktifkan Wi-Fi untuk Wi-Fi Direct."
+                                } else if (!wifiP2pConnected) {
+                                    wifiP2pStatusMessage = "Wi-Fi ON — siap Scan HP Lawan."
+                                }
+                                emitWifiDirectChanged()
+                            }
+                            WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                                if (!hasWifiDirectPermission()) return
+                                mgr.requestPeers(ch) { peerList ->
+                                    wifiP2pPeers.clear()
+                                    peerList?.deviceList?.let { wifiP2pPeers.addAll(it) }
+                                    if (!wifiP2pConnected) {
+                                        wifiP2pStatusMessage = if (wifiP2pPeers.isEmpty()) {
+                                            "Memindai... pastikan HP lawan juga membuka menu Wi-Fi Direct."
+                                        } else {
+                                            "Ditemukan ${wifiP2pPeers.size} perangkat siap sambung."
+                                        }
+                                    }
+                                    emitWifiDirectChanged()
+                                }
+                            }
+                            WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                                mgr.requestConnectionInfo(ch) { info ->
+                                    if (info != null && info.groupFormed) {
+                                        wifiP2pConnected = true
+                                        wifiP2pDiscovering = false
+                                        wifiP2pIsGroupOwner = info.isGroupOwner
+                                        val ownerIp = info.groupOwnerAddress?.hostAddress
+                                        wifiP2pGroupOwnerIp = if (isValidPrivateIpv4(ownerIp)) ownerIp else "192.168.49.1"
+                                        unbindProcessNetwork()
+                                        wifiP2pStatusMessage = if (info.isGroupOwner) {
+                                            "Terhubung P2P sebagai MASTER (${wifiP2pGroupOwnerIp})"
+                                        } else {
+                                            "Terhubung P2P sebagai CLIENT ke ${wifiP2pGroupOwnerIp}"
+                                        }
+                                    } else {
+                                        wifiP2pConnected = false
+                                        wifiP2pIsGroupOwner = false
+                                        wifiP2pGroupOwnerIp = null
+                                        wifiP2pStatusMessage = "Koneksi Wi-Fi Direct terputus."
+                                    }
+                                    emitWifiDirectChanged()
+                                }
+                            }
+                            WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
+                                val device: WifiP2pDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    intent.getParcelableExtra(
+                                        WifiP2pManager.EXTRA_WIFI_P2P_DEVICE,
+                                        WifiP2pDevice::class.java
+                                    )
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                                }
+                                if (device != null && !device.deviceName.isNullOrBlank()) {
+                                    wifiP2pLocalDeviceName = device.deviceName
+                                    emitWifiDirectChanged()
+                                }
+                            }
+                        }
+                    }
+                }
+                val filter = IntentFilter().apply {
+                    addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+                    addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+                    addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+                    addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.applicationContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    context.applicationContext.registerReceiver(receiver, filter)
+                }
+                wifiP2pReceiver = receiver
+            }
+            return wifiP2pChannel != null
+        }
+    }
+
+    private fun emitWifiDirectChanged() {
+        try {
+            onWifiDirectChanged?.invoke()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun formatWifiP2pError(reasonCode: Int, fallback: String): String {
+        return when (reasonCode) {
+            WifiP2pManager.P2P_UNSUPPORTED -> "Perangkat tidak mendukung Wi-Fi Direct."
+            WifiP2pManager.BUSY -> "Wi-Fi Direct sedang sibuk, tunggu beberapa detik."
+            WifiP2pManager.ERROR -> "$fallback Pastikan Wi-Fi HP ON."
+            else -> "$fallback (Kode $reasonCode)"
+        }
+    }
+
+    private fun deviceStatusLabel(status: Int): String {
+        return when (status) {
+            WifiP2pDevice.CONNECTED -> "Terhubung"
+            WifiP2pDevice.INVITED -> "Mengundang..."
+            WifiP2pDevice.FAILED -> "Gagal"
+            WifiP2pDevice.AVAILABLE -> "Siap"
+            WifiP2pDevice.UNAVAILABLE -> "Sibuk"
+            else -> "Tersedia"
+        }
+    }
+
+    @JavascriptInterface
+    fun isWifiDirectSupported(): Boolean {
+        val mgr = context.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        return mgr != null && context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+    }
+
+    @SuppressLint("MissingPermission")
+    @JavascriptInterface
+    fun startWifiDirectDiscovery(): String {
+        if (!isWifiDirectSupported()) {
+            return JSONObject().put("ok", false).put("message", "HP ini tidak mendukung Wi-Fi Direct.").toString()
+        }
+        if (!hasWifiDirectPermission()) {
+            wifiP2pStatusMessage = "Izin Lokasi / Perangkat Terdekat diperlukan untuk scan Wi-Fi Direct."
+            emitWifiDirectChanged()
+            return JSONObject().put("ok", false).put("message", wifiP2pStatusMessage).toString()
+        }
+        if (!ensureWifiDirectInitialized()) {
+            return JSONObject().put("ok", false).put("message", "Gagal inisialisasi WifiP2pManager.").toString()
+        }
+        val mgr = wifiP2pManager!!
+        val ch = wifiP2pChannel!!
+        wifiP2pDiscovering = true
+        wifiP2pStatusMessage = "Memindai HP sekitar via Wi-Fi Direct..."
+        emitWifiDirectChanged()
+
+        mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                wifiP2pDiscovering = true
+                if (!wifiP2pConnected) {
+                    wifiP2pStatusMessage = if (wifiP2pPeers.isEmpty()) {
+                        "Scan aktif — menunggu HP lawan membuka Wi-Fi Direct..."
+                    } else {
+                        "Ditemukan ${wifiP2pPeers.size} HP siap sambung."
+                    }
+                }
+                // Tarik daftar peer terbaru segera bila sudah ada cache di sistem
+                mgr.requestPeers(ch) { peerList ->
+                    wifiP2pPeers.clear()
+                    peerList?.deviceList?.let { wifiP2pPeers.addAll(it) }
+                    emitWifiDirectChanged()
+                }
+                emitWifiDirectChanged()
+            }
+
+            override fun onFailure(reason: Int) {
+                wifiP2pDiscovering = false
+                wifiP2pStatusMessage = formatWifiP2pError(reason, "Gagal memulai scan Wi-Fi Direct.")
+                emitWifiDirectChanged()
+            }
+        })
+        return JSONObject().put("ok", true).put("message", wifiP2pStatusMessage).toString()
+    }
+
+    @JavascriptInterface
+    fun stopWifiDirectDiscovery() {
+        val mgr = wifiP2pManager ?: return
+        val ch = wifiP2pChannel ?: return
+        wifiP2pDiscovering = false
+        try {
+            mgr.stopPeerDiscovery(ch, null)
+        } catch (_: Exception) {
+        }
+        emitWifiDirectChanged()
+    }
+
+    @SuppressLint("MissingPermission")
+    @JavascriptInterface
+    fun connectWifiDirectPeer(deviceAddress: String?, preferGroupOwner: Boolean): String {
+        val mac = deviceAddress?.trim().orEmpty()
+        if (mac.isEmpty()) {
+            return JSONObject().put("ok", false).put("message", "Alamat perangkat Wi-Fi Direct kosong.").toString()
+        }
+        if (!hasWifiDirectPermission()) {
+            return JSONObject().put("ok", false).put("message", "Izin Lokasi / Perangkat Terdekat belum diberikan.").toString()
+        }
+        if (!ensureWifiDirectInitialized()) {
+            return JSONObject().put("ok", false).put("message", "WifiP2pManager belum siap.").toString()
+        }
+        val mgr = wifiP2pManager!!
+        val ch = wifiP2pChannel!!
+        val config = WifiP2pConfig().apply {
+            this.deviceAddress = mac
+            wps.setup = WpsInfo.PBC
+            groupOwnerIntent = if (preferGroupOwner) 15 else 0
+        }
+        wifiP2pStatusMessage = "Mengirim permintaan sambung ke $mac..."
+        emitWifiDirectChanged()
+
+        mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                wifiP2pStatusMessage = "Permintaan dikirim — ketuk TERIMA jika muncul pop-up di HP lawan."
+                emitWifiDirectChanged()
+            }
+
+            override fun onFailure(reason: Int) {
+                wifiP2pStatusMessage = formatWifiP2pError(reason, "Gagal menyambung ke perangkat.")
+                emitWifiDirectChanged()
+            }
+        })
+        return JSONObject().put("ok", true).put("message", wifiP2pStatusMessage).toString()
+    }
+
+    @SuppressLint("MissingPermission")
+    @JavascriptInterface
+    fun createWifiDirectGroup(): String {
+        if (!isWifiDirectSupported()) {
+            return JSONObject().put("ok", false).put("message", "Wi-Fi Direct tidak didukung.").toString()
+        }
+        if (!hasWifiDirectPermission()) {
+            return JSONObject().put("ok", false).put("message", "Izin Lokasi / Perangkat Terdekat diperlukan.").toString()
+        }
+        if (!ensureWifiDirectInitialized()) {
+            return JSONObject().put("ok", false).put("message", "WifiP2pManager belum siap.").toString()
+        }
+        val mgr = wifiP2pManager!!
+        val ch = wifiP2pChannel!!
+        wifiP2pStatusMessage = "Membentuk grup Wi-Fi Direct (MASTER)..."
+        emitWifiDirectChanged()
+
+        mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                mgr.requestConnectionInfo(ch) { info ->
+                    if (info != null && info.groupFormed) {
+                        wifiP2pConnected = true
+                        wifiP2pIsGroupOwner = info.isGroupOwner
+                        val ownerIp = info.groupOwnerAddress?.hostAddress
+                        wifiP2pGroupOwnerIp = if (isValidPrivateIpv4(ownerIp)) ownerIp else "192.168.49.1"
+                    } else {
+                        wifiP2pConnected = true
+                        wifiP2pIsGroupOwner = true
+                        wifiP2pGroupOwnerIp = "192.168.49.1"
+                    }
+                    unbindProcessNetwork()
+                    wifiP2pStatusMessage = "Grup P2P MASTER aktif (${wifiP2pGroupOwnerIp}). HP lawan tinggal Scan & Sambung."
+                    emitWifiDirectChanged()
+                }
+            }
+
+            override fun onFailure(reason: Int) {
+                wifiP2pStatusMessage = formatWifiP2pError(reason, "Gagal membentuk grup P2P.")
+                emitWifiDirectChanged()
+            }
+        })
+        return JSONObject().put("ok", true).put("message", wifiP2pStatusMessage).toString()
+    }
+
+    @JavascriptInterface
+    fun disconnectWifiDirect(): String {
+        val mgr = wifiP2pManager
+        val ch = wifiP2pChannel
+        wifiP2pDiscovering = false
+        wifiP2pConnected = false
+        wifiP2pIsGroupOwner = false
+        wifiP2pGroupOwnerIp = null
+        if (mgr != null && ch != null) {
+            try {
+                mgr.cancelConnect(ch, null)
+            } catch (_: Exception) {
+            }
+            try {
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        wifiP2pStatusMessage = "Koneksi Wi-Fi Direct diputus."
+                        emitWifiDirectChanged()
+                    }
+                    override fun onFailure(reason: Int) {
+                        wifiP2pStatusMessage = "Koneksi Wi-Fi Direct dibersihkan."
+                        emitWifiDirectChanged()
+                    }
+                })
+            } catch (_: Exception) {
+            }
+        }
+        wifiP2pStatusMessage = "Koneksi Wi-Fi Direct diputus."
+        emitWifiDirectChanged()
+        return JSONObject().put("ok", true).put("message", wifiP2pStatusMessage).toString()
+    }
+
+    @JavascriptInterface
+    fun getWifiDirectState(): String {
+        val peersArray = JSONArray()
+        for (p in wifiP2pPeers) {
+            val obj = JSONObject()
+            obj.put("deviceName", p.deviceName?.ifBlank { p.deviceAddress } ?: "HP Android")
+            obj.put("deviceAddress", p.deviceAddress ?: "")
+            obj.put("status", p.status)
+            obj.put("statusLabel", deviceStatusLabel(p.status))
+            obj.put("isGroupOwner", p.isGroupOwner)
+            peersArray.put(obj)
+        }
+        return JSONObject()
+            .put("supported", isWifiDirectSupported())
+            .put("p2pEnabled", wifiP2pEnabled)
+            .put("hasPermission", hasWifiDirectPermission())
+            .put("isDiscovering", wifiP2pDiscovering)
+            .put("isConnected", wifiP2pConnected)
+            .put("isGroupOwner", wifiP2pIsGroupOwner)
+            .put("groupOwnerAddress", wifiP2pGroupOwnerIp ?: "")
+            .put("localDeviceName", wifiP2pLocalDeviceName)
+            .put("peers", peersArray)
+            .put("statusMessage", wifiP2pStatusMessage)
+            .toString()
+    }
+
+    fun releaseWifiDirect() {
+        synchronized(wifiP2pLock) {
+            try {
+                wifiP2pReceiver?.let { context.applicationContext.unregisterReceiver(it) }
+            } catch (_: Exception) {
+            }
+            wifiP2pReceiver = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                try {
+                    wifiP2pChannel?.close()
+                } catch (_: Exception) {
+                }
+            }
+            wifiP2pChannel = null
+            wifiP2pConnected = false
+            wifiP2pDiscovering = false
         }
     }
 
@@ -773,9 +1193,14 @@ class TacticalAndroidBridge(private val context: Context) {
                         val ip = addr.hostAddress ?: continue
                         if (!isValidPrivateIpv4(ip)) continue
                         var score = 10
+                        if (wifiP2pConnected && (name.startsWith("p2p") || ip.startsWith("192.168.49."))) {
+                            score += 95
+                        }
                         if (preferHotspotAp) {
                             if (name.startsWith("ap") || name.contains("softap") || name.startsWith("swlan") || name.contains("tether")) {
                                 score += 70
+                            } else if (name.startsWith("p2p")) {
+                                score += 65
                             } else if (name.startsWith("wlan1") || name.startsWith("wlan2") || name.contains("bridge")) {
                                 score += 60
                             } else if (name.startsWith("wlan")) {
@@ -787,12 +1212,15 @@ class TacticalAndroidBridge(private val context: Context) {
                                 score += 35
                             }
                         } else {
-                            if (name.startsWith("wlan")) score += 60
+                            if (name.startsWith("p2p")) score += 65
+                            else if (name.startsWith("wlan")) score += 60
                             else if (name.startsWith("eth")) score += 30
                         }
 
                         // Prioritaskan subnet LAN/Hotspot standar 192.168.x.x di atas 172.16.x.x / 10.x.x.x
-                        if (ip.startsWith("192.168.")) {
+                        if (ip.startsWith("192.168.49.")) {
+                            score += 50
+                        } else if (ip.startsWith("192.168.")) {
                             score += 40
                         } else if (ip.startsWith("172.")) {
                             score += 15

@@ -95,10 +95,15 @@ import {
 } from './utils/tacticalCrypto';
 import {
   ConnectionMode,
+  OfflineTransportType,
   NetworkRole,
+  WifiDirectState,
+  INITIAL_WIFI_DIRECT_STATE,
   DEFAULT_HOTSPOT_GATEWAY_IP,
+  DEFAULT_WIFI_DIRECT_GO_IP,
   LOCAL_UDP_DISCOVERY_PORT,
   LOCAL_WS_SIGNALING_PORT,
+  STORAGE_OFFLINE_TRANSPORT_KEY,
   hasAndroidBridge,
   sanitizeLanIpAddress,
   invokeStartLocalMasterServer,
@@ -107,6 +112,11 @@ import {
   invokeDiscoverMasterIp,
   invokeStartForegroundPTTService,
   invokeStopForegroundPTTService,
+  invokeGetWifiDirectState,
+  invokeStartWifiDirectDiscovery,
+  invokeConnectWifiDirectPeer,
+  invokeCreateWifiDirectGroup,
+  invokeDisconnectWifiDirect,
 } from './utils/androidBridge';
 import {
   MAX_STAR_CLIENTS,
@@ -652,6 +662,23 @@ export default function App() {
   const [isNativeBgServiceActive, setIsNativeBgServiceActive] = useState<boolean>(false);
   const [isConnectingAuthSubmit, setIsConnectingAuthSubmit] = useState<boolean>(false);
   const [capacityWarningNotice, setCapacityWarningNotice] = useState<string | null>(null);
+  const [offlineTransportType, setOfflineTransportType] = useState<OfflineTransportType>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_OFFLINE_TRANSPORT_KEY);
+      if (saved === 'WIFI_DIRECT' || saved === 'HOTSPOT') return saved;
+    } catch {
+      // Ignore storage error
+    }
+    return 'HOTSPOT';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_OFFLINE_TRANSPORT_KEY, offlineTransportType);
+    } catch {
+      // Ignore storage error
+    }
+  }, [offlineTransportType]);
+  const [wifiDirectState, setWifiDirectState] = useState<WifiDirectState>(INITIAL_WIFI_DIRECT_STATE);
 
   // Autentikasi Passcode Operasional Harian (100% lokal di perangkat via Web Crypto PBKDF2 + AES-256-GCM)
   const [isPasscodeAuthenticated, setIsPasscodeAuthenticated] = useState<boolean>(() => {
@@ -1151,6 +1178,113 @@ export default function App() {
     connectionMode,
     setupIpMode,
     runAutoDiscoverMasterIp,
+  ]);
+
+  const refreshWifiDirectState = useCallback(async () => {
+    const next = await invokeGetWifiDirectState();
+    setWifiDirectState(next);
+  }, []);
+
+  const handleStartWifiDirectScan = useCallback(async () => {
+    const res = await invokeStartWifiDirectDiscovery();
+    setWifiDirectState((prev) => ({
+      ...prev,
+      statusMessage: res.message,
+      isDiscovering: res.ok ? true : prev.isDiscovering,
+    }));
+    await refreshWifiDirectState();
+  }, [refreshWifiDirectState]);
+
+  const handleConnectWifiDirectPeer = useCallback(
+    async (deviceAddress: string) => {
+      const preferGo =
+        (!isSetupCompleted && setupIpMode === '192.168.43.1') ||
+        (isSetupCompleted && role === 'MASTER');
+      const res = await invokeConnectWifiDirectPeer(deviceAddress, preferGo);
+      setWifiDirectState((prev) => ({ ...prev, statusMessage: res.message }));
+      await refreshWifiDirectState();
+    },
+    [isSetupCompleted, setupIpMode, role, refreshWifiDirectState]
+  );
+
+  const handleCreateWifiDirectGroup = useCallback(async () => {
+    const res = await invokeCreateWifiDirectGroup();
+    setWifiDirectState((prev) => ({ ...prev, statusMessage: res.message }));
+    await refreshWifiDirectState();
+  }, [refreshWifiDirectState]);
+
+  const handleDisconnectWifiDirect = useCallback(async () => {
+    const res = await invokeDisconnectWifiDirect();
+    setWifiDirectState((prev) => ({
+      ...prev,
+      isConnected: false,
+      isGroupOwner: false,
+      groupOwnerAddress: '',
+      statusMessage: res.message,
+    }));
+    await refreshWifiDirectState();
+  }, [refreshWifiDirectState]);
+
+  // Dengarkan event native Android & polling ringan saat Wi-Fi Direct aktif/terbuka
+  useEffect(() => {
+    const onNativeUpdate = () => {
+      void refreshWifiDirectState();
+    };
+    window.addEventListener('tacticalWifiDirectUpdate', onNativeUpdate);
+
+    const shouldPoll =
+      connectionMode === 'OFFLINE_HOTSPOT' &&
+      (offlineTransportType === 'WIFI_DIRECT' || activeBottomModal === 'settings');
+
+    if (shouldPoll) {
+      void refreshWifiDirectState();
+    }
+    const timer = shouldPoll
+      ? window.setInterval(() => {
+          void refreshWifiDirectState();
+        }, 1600)
+      : null;
+
+    return () => {
+      window.removeEventListener('tacticalWifiDirectUpdate', onNativeUpdate);
+      if (timer) window.clearInterval(timer);
+    };
+  }, [connectionMode, offlineTransportType, activeBottomModal, refreshWifiDirectState]);
+
+  // Sinkronisasi otomatis IP Group Owner (192.168.49.1) & peran saat Wi-Fi Direct berhasil terhubung
+  useEffect(() => {
+    if (connectionMode !== 'OFFLINE_HOTSPOT' || !wifiDirectState.isConnected) return;
+    const goIp = sanitizeLanIpAddress(wifiDirectState.groupOwnerAddress) || DEFAULT_WIFI_DIRECT_GO_IP;
+
+    if (!isSetupCompleted) {
+      setSetupIpMode(wifiDirectState.isGroupOwner ? '192.168.43.1' : 'CLIENT');
+      if (wifiDirectState.isGroupOwner) {
+        setDetectedMasterHostIp(goIp);
+      } else {
+        setDiscoveredMasterIp(goIp);
+        setDiscoveryStatusText(`Wi-Fi Direct terhubung ke Master ${goIp}`);
+      }
+      return;
+    }
+
+    const desiredRole: NetworkRole = wifiDirectState.isGroupOwner ? 'MASTER' : 'CLIENT';
+    if (role !== desiredRole) {
+      setRole(desiredRole);
+    }
+    if (wifiDirectState.isGroupOwner) {
+      setDetectedMasterHostIp(goIp);
+      setLocalIp(goIp);
+    } else {
+      setDiscoveredMasterIp(goIp);
+      setDiscoveryStatusText(`Wi-Fi Direct terhubung ke Master ${goIp}`);
+    }
+  }, [
+    connectionMode,
+    wifiDirectState.isConnected,
+    wifiDirectState.isGroupOwner,
+    wifiDirectState.groupOwnerAddress,
+    isSetupCompleted,
+    role,
   ]);
 
   // Integrasi Screen Wake Lock API + Background Service Worker Keep-Alive (/tactical-bg-sw.js)
@@ -6402,9 +6536,12 @@ export default function App() {
   // Memutuskan koneksi WebSocket/WebRTC/MQTT secara instan, menghentikan seluruh stream mikrofon (MediaStreamTrack.stop()),
   // menghapus cache penyimpanan lokal (sessionStorage, localStorage, Cache API, CryptoKey RAM), dan me-reset ke halaman login awal.
   const handleEmergencyClear = useCallback(async () => {
-    // 0. Hentikan Native Android Foreground Service & Local Master Server segera
+    // 0. Hentikan Native Android Foreground Service, Local Master Server & Wi-Fi Direct
     invokeStopForegroundPTTService();
     invokeStopLocalMasterServer();
+    if (hasAndroidBridge()) {
+      void invokeDisconnectWifiDirect();
+    }
     setIsNativeBgServiceActive(false);
 
     // 1. Hentikan transmisi aktif, bungkam receiver & bersihkan cache antrean audio / jitter buffer
@@ -7609,6 +7746,23 @@ export default function App() {
           setConnectionMode(mode);
           if (passcodeError) setPasscodeError(null);
         }}
+        offlineTransportType={offlineTransportType}
+        onChangeOfflineTransportType={(transport) => {
+          setOfflineTransportType(transport);
+        }}
+        wifiDirectState={wifiDirectState}
+        onStartWifiDirectScan={() => {
+          void handleStartWifiDirectScan();
+        }}
+        onConnectWifiDirectPeer={(addr) => {
+          void handleConnectWifiDirectPeer(addr);
+        }}
+        onCreateWifiDirectGroup={() => {
+          void handleCreateWifiDirectGroup();
+        }}
+        onDisconnectWifiDirect={() => {
+          void handleDisconnectWifiDirect();
+        }}
         setupRole={setupIpMode === '192.168.43.1' ? 'MASTER' : 'CLIENT'}
         onChangeSetupRole={(nextRole) => {
           setSetupIpMode(nextRole === 'MASTER' ? '192.168.43.1' : 'CLIENT');
@@ -7954,12 +8108,12 @@ export default function App() {
                   <span className="truncate" title={offlineSignalingMessage || offlineWsEndpoint}>
                     {isMasterDevice
                       ? isHotspotLanHubConnected
-                        ? `HOTSPOT IP ${detectedMasterHostIp} • ${offlineWsEndpoint}`
+                        ? `${offlineTransportType === 'WIFI_DIRECT' || wifiDirectState.isConnected ? 'P2P DIRECT' : 'HOTSPOT IP'} ${detectedMasterHostIp} • ${offlineWsEndpoint}`
                         : !hasAndroidBridge()
-                        ? `HOTSPOT ${detectedMasterHostIp} • Browser Fallback`
+                        ? `${offlineTransportType === 'WIFI_DIRECT' ? 'P2P DIRECT' : 'HOTSPOT'} ${detectedMasterHostIp} • Browser Fallback`
                         : offlineSignalingMessage || `Menyalakan WS:${LOCAL_WS_SIGNALING_PORT}...`
                       : isHotspotLanHubConnected
-                      ? `TERHUBUNG: ${offlineWsEndpoint}`
+                      ? `TERHUBUNG${offlineTransportType === 'WIFI_DIRECT' || wifiDirectState.isConnected ? ' P2P' : ''}: ${offlineWsEndpoint}`
                       : !hasAndroidBridge()
                       ? `TARGET: ${offlineWsEndpoint}`
                       : offlineSignalingMessage || `TARGET: ${offlineWsEndpoint}`}
@@ -9301,6 +9455,91 @@ export default function App() {
                           </div>
                           <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
                         </button>
+                      </div>
+
+                      {/* PANEL WI-FI DIRECT (2 HP LANGSUNG TANPA HOTSPOT) */}
+                      <div className="p-3 rounded-xl bg-[#021526] border border-[#00E5FF]/45 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-white font-bold flex items-center gap-1.5">
+                              <Wifi className="w-3.5 h-3.5 text-[#00E5FF] shrink-0" />
+                              <span>Wi-Fi Direct (Tanpa Hotspot)</span>
+                            </div>
+                            <div className="text-[9.5px] text-cyan-200/80 truncate">
+                              {wifiDirectState.isConnected
+                                ? wifiDirectState.isGroupOwner
+                                  ? `Terhubung MASTER P2P (${wifiDirectState.groupOwnerAddress || '192.168.49.1'})`
+                                  : `Terhubung CLIENT P2P -> ${wifiDirectState.groupOwnerAddress || '192.168.49.1'}`
+                                : 'Keduanya cukup nyalakan Wi-Fi saja (2 HP langsung)'}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleStartWifiDirectScan();
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#2563EB] border border-[#00E5FF] text-white text-[10px] font-extrabold flex items-center gap-1 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>{wifiDirectState.isDiscovering ? 'Scan...' : 'Scan HP'}</span>
+                            </button>
+                            {wifiDirectState.isConnected ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void handleDisconnectWifiDirect();
+                                }}
+                                className="px-2 py-1.5 rounded-lg bg-red-950 border border-red-400 text-red-100 text-[10px] font-extrabold cursor-pointer"
+                              >
+                                Putus
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void handleCreateWifiDirectGroup();
+                                }}
+                                className="px-2 py-1.5 rounded-lg bg-[#082c61] border border-blue-400/60 text-cyan-100 text-[10px] font-extrabold cursor-pointer"
+                              >
+                                Host P2P
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-[9.5px] text-cyan-200/85">
+                          {wifiDirectState.statusMessage}
+                        </div>
+
+                        {wifiDirectState.peers.length > 0 && (
+                          <div className="space-y-1 max-h-28 overflow-y-auto pt-1 border-t border-cyan-500/20">
+                            {wifiDirectState.peers.map((peer) => (
+                              <div
+                                key={peer.deviceAddress}
+                                className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#041b3d] border border-blue-400/35"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-[10.5px] font-bold text-white truncate">
+                                    {peer.deviceName || peer.deviceAddress}
+                                  </div>
+                                  <div className="text-[8.5px] text-cyan-300/80">
+                                    {peer.statusLabel} • {peer.deviceAddress}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void handleConnectWifiDirectPeer(peer.deviceAddress);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-[#2563EB] border border-[#00E5FF] text-white text-[9.5px] font-extrabold shrink-0 cursor-pointer"
+                                >
+                                  {peer.status === 0 ? 'Terhubung' : 'Sambung'}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="p-3 rounded-xl bg-[#021526] border border-[#60a5fa]/45 space-y-2.5">
