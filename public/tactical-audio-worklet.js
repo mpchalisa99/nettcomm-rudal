@@ -1,6 +1,10 @@
 // Ultra-Low-Latency AudioWorklet Processors for DUAL-COMM DISKOMLEKAU
 // 1. TacticalTxCaptureProcessor: Anti-aliased DC-blocked capture (40ms PCM16 = 640 samples @ 16kHz Mono)
-// 2. TacticalRxRingMixerProcessor: Multi-peer Adaptive Jitter-Buffered Ring Mixer (60ms prefill, 180ms max, smooth PLC)
+// 2. JitterRingBufferProcessor: Multi-peer Adaptive Circular Jitter-Buffered Ring Mixer
+//    - Pre-buffer: 90 ms (~3 frames @ 40ms / 80-100ms range) before playback start
+//    - 16-bit seqNum duplicate/late packet discard (wraparound-safe)
+//    - Overflow jump-ahead: if occupancy > 220 ms, advance read index to newest 80 ms
+//    - Packet Loss Concealment (PLC): smooth 10 ms fade-out on underrun/gap to prevent clicks
 
 const TX_TARGET_SAMPLE_RATE = 16000;
 const TX_FRAME_SAMPLES_40MS = 640; // 40ms at 16,000 Hz Mono = 640 Int16 samples (1,280 bytes)
@@ -102,7 +106,6 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
         }
       }
     } else if (inRate > outRate) {
-      // Exact area-averaging anti-aliased decimation + gentle 1-pole pre-LP filter
       const step = inRate / outRate;
       const lpAlpha = Math.min(0.85, Math.max(0.32, (outRate * 0.95) / inRate));
       for (let i = 0; i < channelData.length; i++) {
@@ -129,7 +132,6 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
         }
       }
     } else {
-      // Rare upsampling path (e.g., 8kHz BT SCO -> 16kHz)
       const step = inRate / outRate;
       let pos = this.resamplePhase;
       while (pos < channelData.length) {
@@ -151,13 +153,18 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
   }
 }
 
-class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
+class JitterRingBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    this.prebufferMs = 50; // optimized 50ms pre-fill for ultra-low latency & zero stutter
-    this.maxBufferMs = 150; // 150ms ceiling
+    // Target pre-buffer ~90 ms (80-100 ms range, ~3 frame cushion) before output starts
+    this.prebufferMs = 90;
+    // Overflow ceiling 220 ms -> trim/jump read pointer to newest 80 ms
+    this.maxBufferMs = 220;
+    this.trimTargetMs = 80;
+    // 10 ms smooth fade-out on packet loss / underrun
+    this.plcFadeMs = 10;
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -174,14 +181,14 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
         return;
       }
       if (data.type === 'CLEAR_PEER' && data.senderId) {
-        this.peerRings.delete(data.senderId);
+        this.peerRings.delete(String(data.senderId));
         return;
       }
       if (data.type === 'PUSH_PCM_FRAME' && data.pcmBuffer && data.senderId) {
         if (this.muted) return;
         const pcm16 = new Int16Array(data.pcmBuffer);
         const inRate = data.sampleRate || 16000;
-        const seq = typeof data.seq === 'number' ? data.seq : undefined;
+        const seq = typeof data.seq === 'number' ? data.seq & 0xffff : undefined;
         this.enqueuePeerFrame(String(data.senderId), pcm16, inRate, seq);
       }
     };
@@ -191,7 +198,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
       const outRate = sampleRate || 48000;
-      const cap = Math.max(8192, Math.ceil(outRate * 0.5));
+      const cap = Math.max(16384, Math.ceil(outRate * 0.65));
       slot = {
         ring: new Float32Array(cap),
         cap,
@@ -201,10 +208,12 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
         lastActiveMs: currentTime * 1000,
         firstPendingMs: currentTime * 1000,
         isPrimed: false,
+        queuedFrames: 0,
         fadeInRemaining: 128,
         prevInSample: 0,
         lastOutSample: 0,
         plcTailRemaining: 0,
+        plcTotalSamples: Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000)),
         agcGain: 1.0,
         hasSeq: false,
         lastSeq: 0,
@@ -220,11 +229,11 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     const slot = this.getOrCreateSlot(senderId);
     const nowMs = currentTime * 1000;
 
+    // 16-bit sequence check (0..65535 wraparound safe): buang paket duplikat / telat datang
     if (seq !== undefined) {
-      if (slot.hasSeq) {
-        if (seq === slot.lastSeq) return;
-        const diff = slot.lastSeq - seq;
-        if (diff > 0 && diff < 2000 && nowMs - slot.lastActiveMs < 2000) {
+      if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
+        const delta = (seq - slot.lastSeq + 65536) % 65536;
+        if (delta === 0 || delta > 32768) {
           return;
         }
       }
@@ -232,23 +241,25 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
       slot.lastSeq = seq;
     }
 
-    const maxOccupancySamples = Math.max(960, Math.round((outRate * this.maxBufferMs) / 1000));
-    const targetTrimSamples = Math.max(480, Math.round((outRate * 40) / 1000));
+    const maxOccupancySamples = Math.max(1600, Math.round((outRate * this.maxBufferMs) / 1000));
+    const targetTrimSamples = Math.max(640, Math.round((outRate * this.trimTargetMs) / 1000));
 
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
 
+    // Overflow Catch-Up (>220 ms): lompati penunjuk baca ke 80 ms terbaru agar latensi tidak menumpuk
     if (slot.count + outCount > maxOccupancySamples) {
       const dropCount = Math.max(0, slot.count - targetTrimSamples);
       if (dropCount > 0) {
         slot.readIdx = (slot.readIdx + dropCount) % slot.cap;
         slot.count -= dropCount;
-        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 64);
+        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96);
       }
       if (slot.count + outCount > slot.cap) {
         slot.readIdx = 0;
         slot.writeIdx = 0;
         slot.count = 0;
+        slot.queuedFrames = 0;
         slot.isPrimed = false;
         slot.fadeInRemaining = 128;
       }
@@ -256,18 +267,19 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
 
     if (slot.count === 0) {
       slot.firstPendingMs = nowMs;
+      slot.queuedFrames = 0;
     }
 
-    // AGC smooth calculation
+    // AGC ringan untuk menjaga kejernihan suara antar perangkat
     let maxAbs = 0;
     for (let i = 0; i < pcm16.length; i++) {
       const a = Math.abs(pcm16[i]);
       if (a > maxAbs) maxAbs = a;
     }
     const peakNorm = maxAbs / 32768;
-    const targetAgc = peakNorm > 0.01 && peakNorm < 0.5 ? Math.min(1.8, 0.65 / peakNorm) : 1.0;
+    const targetAgc = peakNorm > 0.015 && peakNorm < 0.45 ? Math.min(1.5, 0.56 / peakNorm) : 1.0;
     const prevAgc = slot.agcGain;
-    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.2;
+    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.16;
     slot.agcGain = nextAgc;
 
     if (ratio === 1) {
@@ -296,9 +308,11 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
 
     slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
     slot.lastActiveMs = nowMs;
+    slot.queuedFrames += 1;
 
-    const prebufferSamples = Math.max(320, Math.round((outRate * this.prebufferMs) / 1000));
-    if (!slot.isPrimed && slot.count >= prebufferSamples) {
+    // Pre-buffer ~80-100ms (~3 frame) sebelum memutar audio ke speaker
+    const prebufferSamples = Math.max(640, Math.round((outRate * this.prebufferMs) / 1000));
+    if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) {
       slot.isPrimed = true;
       slot.plcTailRemaining = 0;
     }
@@ -311,8 +325,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     const len = outChannel.length;
 
     if (this.muted || this.peerRings.size === 0) {
-      outChannel.fill(0);
-      for (let ch = 1; ch < output.length; ch++) {
+      for (let ch = 0; ch < output.length; ch++) {
         output[ch].fill(0);
       }
       return true;
@@ -321,10 +334,12 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     outChannel.fill(0);
     const outRate = sampleRate || 48000;
     const nowMs = currentTime * 1000;
+    const plcTotal = Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000));
     let activePeerCount = 0;
 
     for (const [peerId, slot] of this.peerRings.entries()) {
-      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 50) {
+      // Timeout pengaman 110ms bila pengirim berhenti bicara sebelum 3 frame terkumpul
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) {
         slot.isPrimed = true;
       }
 
@@ -344,24 +359,34 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
           outChannel[i] += sample;
         }
         if (toRead < len) {
+          // Underrun / paket hilang di udara: lakukan PLC fade-out halus 10 ms tanpa bunyi 'klik'
+          slot.plcTotalSamples = plcTotal;
+          slot.plcTailRemaining = plcTotal;
           for (let i = toRead; i < len; i++) {
-            slot.lastOutSample *= 0.92;
-            outChannel[i] += slot.lastOutSample;
+            const gain = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
+            const decayed = slot.lastOutSample * gain;
+            outChannel[i] += decayed;
+            if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
           }
+          slot.lastOutSample = slot.lastOutSample * (slot.plcTailRemaining / plcTotal);
           slot.isPrimed = false;
+          slot.queuedFrames = 0;
           slot.firstPendingMs = nowMs;
           slot.fadeInRemaining = 128;
-          slot.plcTailRemaining = Math.round(outRate * 0.005);
         }
       } else if (slot.plcTailRemaining > 0) {
         activePeerCount++;
+        const total = slot.plcTotalSamples || plcTotal;
         const tailN = Math.min(len, slot.plcTailRemaining);
         for (let i = 0; i < tailN; i++) {
-          slot.lastOutSample *= 0.92;
-          outChannel[i] += slot.lastOutSample;
+          const gain = slot.plcTailRemaining / total;
+          outChannel[i] += slot.lastOutSample * gain;
+          slot.plcTailRemaining--;
         }
-        slot.plcTailRemaining -= tailN;
-      } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 3500) {
+        if (slot.plcTailRemaining <= 0) {
+          slot.lastOutSample = 0;
+        }
+      } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
         this.peerRings.delete(peerId);
       }
     }
@@ -369,7 +394,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     if (activePeerCount > 1) {
       const scale = 1 / Math.sqrt(activePeerCount);
       for (let i = 0; i < len; i++) {
-        outChannel[i] = Math.tanh(outChannel[i] * scale * 1.2);
+        outChannel[i] = Math.tanh(outChannel[i] * scale * 1.15);
       }
     } else if (activePeerCount === 1) {
       for (let i = 0; i < len; i++) {
@@ -387,4 +412,5 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor('tactical-tx-capture-processor', TacticalTxCaptureProcessor);
-registerProcessor('tactical-rx-ring-mixer-processor', TacticalRxRingMixerProcessor);
+registerProcessor('tactical-rx-ring-mixer-processor', JitterRingBufferProcessor);
+registerProcessor('jitter-ring-buffer-processor', JitterRingBufferProcessor);

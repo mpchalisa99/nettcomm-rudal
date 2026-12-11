@@ -7,7 +7,7 @@
  *
  * Format Paket Biner:
  *  - `0x01` + UTF-8 JSON `{ id, deviceId, callsign, channel, speaking, timestamp }` (Heartbeat setiap 1.500 ms)
- *  - `0x02` + `channelNumber` (1 byte) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono dari AudioWorkletNode)
+ *  - `0x02` + `channelNumber` (1 byte) + `seqNum` (2 byte uint16) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono dari AudioWorkletNode)
  *  - `0x03` + UTF-8 JSON `{ id, deviceId, callsign, channel, text, msgId, timestamp }` (Pop-up Chat)
  */
 
@@ -44,6 +44,7 @@ export interface UdpMeshPeer {
 
 export interface UdpMeshAudioEvent {
   channelNumber: number;
+  seqNum: number;
   pcmBuffer: ArrayBuffer;
   senderIp: string;
   senderId: string;
@@ -115,6 +116,7 @@ class UdpMeshService {
   private pruneTimer: number | null = null;
   private fallbackChannel: BroadcastChannel | null = null;
   private seenChatIds = new Set<string>();
+  private txAudioSeq = 0;
 
   start(config: UdpMeshStartConfig): void {
     this.stop();
@@ -235,17 +237,21 @@ class UdpMeshService {
   }
 
   /**
-   * Bungkus paket audio biner dari AudioWorkletNode dengan header `[0x02, channelNumber, ...audioBytes]`,
+   * Bungkus paket audio biner dari AudioWorkletNode dengan header `[0x02, channelNumber, seqH, seqL, ...audioBytes]`,
    * ubah ke Base64, lalu kirim lewat `window.AndroidUDP.sendBroadcast()`.
    */
   sendAudio(channelNumber: number, pcmBuffer: ArrayBuffer): void {
     if (!this.isRunning || !this.config) return;
     const audioBytes = new Uint8Array(pcmBuffer);
     if (audioBytes.byteLength === 0) return;
-    const packet = new Uint8Array(2 + audioBytes.byteLength);
+    const seqNum = this.txAudioSeq & 0xffff;
+    this.txAudioSeq = (this.txAudioSeq + 1) & 0xffff;
+    const packet = new Uint8Array(4 + audioBytes.byteLength);
     packet[0] = UDP_HEADER_AUDIO;
     packet[1] = Math.max(1, Math.min(255, channelNumber));
-    packet.set(audioBytes, 2);
+    packet[2] = (seqNum >> 8) & 0xff;
+    packet[3] = seqNum & 0xff;
+    packet.set(audioBytes, 4);
     this.dispatchBroadcast(bytesToBase64(packet));
   }
 
@@ -381,18 +387,19 @@ class UdpMeshService {
       return;
     }
 
-    // 2. AUDIO BINER ([0x02, channelNumber, ...audioBytes])
+    // 2. AUDIO BINER ([0x02, channelNumber, seqH, seqL, ...audioBytes])
     if (header === UDP_HEADER_AUDIO) {
-      if (bytes.byteLength < 4) return;
+      if (bytes.byteLength < 6) return;
       const channelNumber = bytes[1];
       const activeChannel = this.config.getChannel();
       if (channelNumber !== activeChannel) return;
 
-      const pcmLen = bytes.byteLength - 2;
+      const seqNum = ((bytes[2] << 8) | bytes[3]) & 0xffff;
+      const pcmLen = bytes.byteLength - 4;
       const alignedLen = pcmLen - (pcmLen % 2);
       if (alignedLen <= 0) return;
       const pcmCopy = new Uint8Array(alignedLen);
-      pcmCopy.set(bytes.subarray(2, 2 + alignedLen));
+      pcmCopy.set(bytes.subarray(4, 4 + alignedLen));
 
       // Identifikasi user pengirim dari tabel IP -> Peer agar sorotan cyan di grid menyala
       let mappedId = senderIp ? this.peerIdByIp.get(senderIp) : undefined;
@@ -440,6 +447,7 @@ class UdpMeshService {
 
       this.config.onAudioPacket({
         channelNumber,
+        seqNum,
         pcmBuffer: pcmCopy.buffer,
         senderIp,
         senderId: resolvedSenderId,

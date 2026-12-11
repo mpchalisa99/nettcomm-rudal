@@ -38,60 +38,53 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Pure Tactical Dark Navy (#0A162B), Electric Blue (#2563EB) & Tactical Cyan (#00E5FF) */
+/* Tactical Dark Navy Grid (#0A182E + #132A4A) & Bright Cyan (#38BDF8) */
 .tactical-grid-bg {
-  background-color: #0A162B;
+  background-color: #0A182E;
   background-image:
-    radial-gradient(circle at 50% 10%, rgba(37, 99, 235, 0.24), transparent 52%),
-    radial-gradient(circle at 85% 48%, rgba(0, 229, 255, 0.12), transparent 50%),
-    linear-gradient(to right, rgba(0, 229, 255, 0.05) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(0, 229, 255, 0.05) 1px, transparent 1px),
-    linear-gradient(165deg, #0c1c38 0%, #0A162B 55%, #060f1f 100%);
-  background-size: 100% 100%, 100% 100%, 24px 24px, 24px 24px, 100% 100%;
+    radial-gradient(circle at 50% 48%, rgba(56, 189, 248, 0.14), transparent 55%),
+    linear-gradient(to right, #132A4A 1px, transparent 1px),
+    linear-gradient(to bottom, #132A4A 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px, 24px 24px;
 }
 
 .tactical-panel {
-  background: linear-gradient(155deg, rgba(13, 30, 62, 0.96) 0%, rgba(10, 22, 43, 0.97) 100%);
-  border: 1.5px solid rgba(0, 229, 255, 0.4);
-  box-shadow:
-    0 0 14px rgba(37, 99, 235, 0.2),
-    inset 0 1px 0 rgba(0, 229, 255, 0.16);
+  background: rgba(13, 31, 58, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.12);
 }
 
 .tactical-panel-inset {
-  background: linear-gradient(180deg, #061022 0%, #0A162B 100%);
-  border: 1px solid rgba(0, 229, 255, 0.35);
+  background: rgba(7, 20, 38, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.35);
   box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.65);
 }
 
 .cyan-glow-text {
   text-shadow:
-    0 0 10px rgba(0, 229, 255, 0.5),
-    0 0 18px rgba(37, 99, 235, 0.45);
+    0 0 10px rgba(56, 189, 248, 0.45),
+    0 0 18px rgba(29, 78, 216, 0.35);
 }
 
 .cyan-btn-glow {
-  background: linear-gradient(135deg, #00E5FF 0%, #2563EB 100%);
+  background: linear-gradient(180deg, #7DD3FC 0%, #38BDF8 100%);
   box-shadow:
-    0 0 14px rgba(0, 229, 255, 0.4),
-    inset 0 1px 1px rgba(255, 255, 255, 0.45);
+    0 0 14px rgba(56, 189, 248, 0.38),
+    inset 0 1px 1px rgba(255, 255, 255, 0.55);
 }
 
 .ptt-ring-outer {
-  background: radial-gradient(circle at 50% 35%, #2563EB 0%, #1d4ed8 58%, #0A162B 100%);
+  background: radial-gradient(circle at 50% 42%, #1e40af 0%, #0d2347 68%, #071426 100%);
   box-shadow:
-    0 0 20px rgba(37, 99, 235, 0.55),
-    inset 0 2px 6px rgba(0, 229, 255, 0.35),
-    inset 0 -6px 12px rgba(4, 10, 22, 0.85);
+    0 0 22px rgba(56, 189, 248, 0.45),
+    inset 0 0 14px rgba(56, 189, 248, 0.35);
 }
 
 .ptt-ring-active {
-  background: radial-gradient(circle at 50% 35%, #00E5FF 0%, #2563EB 58%, #0A162B 100%);
+  background: radial-gradient(circle at 50% 42%, #38BDF8 0%, #1D4ED8 66%, #0A182E 100%);
   box-shadow:
-    0 0 28px rgba(0, 229, 255, 0.72),
-    0 0 42px rgba(37, 99, 235, 0.55),
-    inset 0 2px 8px rgba(255, 255, 255, 0.65),
-    inset 0 -6px 12px rgba(6, 15, 31, 0.85);
+    0 0 28px rgba(56, 189, 248, 0.72),
+    inset 0 0 16px rgba(255, 255, 255, 0.45);
 }
 
 .ptt-inner-active-pulse,

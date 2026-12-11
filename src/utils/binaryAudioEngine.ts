@@ -13,7 +13,7 @@ export const BINARY_PREFIX_AUDIO = 0x01;
 export const BINARY_PREFIX_CONTROL = 0x02;
 
 export const WORKLET_TX_NAME = 'tactical-tx-capture-processor';
-export const WORKLET_RX_NAME = 'tactical-rx-ring-mixer-processor';
+export const WORKLET_RX_NAME = 'jitter-ring-buffer-processor';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -122,7 +122,6 @@ export function decodeBinaryWirePacket(raw: ArrayBuffer | Uint8Array): DecodedBi
     );
 
     const pcmLength = bytes.byteLength - headerLen;
-    // Copy aligned PCM slice into standalone ArrayBuffer so Int16Array / Transferable never throws
     const alignedLen = pcmLength - (pcmLength % 2);
     if (alignedLen <= 0) return { kind: 'UNKNOWN' };
     const pcmCopy = new Uint8Array(alignedLen);
@@ -172,8 +171,6 @@ export function extractBinaryBytesSync(data: unknown): Uint8Array<ArrayBuffer> |
 
 /**
  * Creates or resumes a low-latency AudioContext configured with latencyHint: 'interactive'
- * using the device's native hardware sample rate (typically 48kHz) so Android/iOS Hardware AEC
- * and AudioFlinger fast-path operate without OS resampling jitter.
  */
 export function getOrCreateInteractiveAudioContext(
   existing: AudioContext | null,
@@ -332,21 +329,23 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
-class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
+class JitterRingBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    this.prebufferMs = 60;
-    this.maxBufferMs = 180;
+    this.prebufferMs = 90;
+    this.maxBufferMs = 220;
+    this.trimTargetMs = 80;
+    this.plcFadeMs = 10;
     this.port.onmessage = (event) => {
       const data = event.data;
       if (!data) return;
       if (data.type === 'SET_MUTED') { this.muted = Boolean(data.muted); if (this.muted) this.peerRings.clear(); return; }
       if (data.type === 'CLEAR_ALL') { this.peerRings.clear(); return; }
-      if (data.type === 'CLEAR_PEER' && data.senderId) { this.peerRings.delete(data.senderId); return; }
+      if (data.type === 'CLEAR_PEER' && data.senderId) { this.peerRings.delete(String(data.senderId)); return; }
       if (data.type === 'PUSH_PCM_FRAME' && data.pcmBuffer && data.senderId && !this.muted) {
-        const seq = typeof data.seq === 'number' ? data.seq : undefined;
+        const seq = typeof data.seq === 'number' ? (data.seq & 0xffff) : undefined;
         this.enqueuePeerFrame(String(data.senderId), new Int16Array(data.pcmBuffer), data.sampleRate || 16000, seq);
       }
     };
@@ -355,8 +354,8 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
       const outRate = sampleRate || 48000;
-      const cap = Math.max(8192, Math.ceil(outRate * 0.5));
-      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: currentTime * 1000, firstPendingMs: currentTime * 1000, isPrimed: false, fadeInRemaining: 192, prevInSample: 0, lastOutSample: 0, plcTailRemaining: 0, agcGain: 1.0, hasSeq: false, lastSeq: 0 };
+      const cap = Math.max(16384, Math.ceil(outRate * 0.65));
+      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: currentTime * 1000, firstPendingMs: currentTime * 1000, isPrimed: false, queuedFrames: 0, fadeInRemaining: 128, prevInSample: 0, lastOutSample: 0, plcTailRemaining: 0, plcTotalSamples: Math.max(128, Math.round((outRate * 10) / 1000)), agcGain: 1.0, hasSeq: false, lastSeq: 0 };
       this.peerRings.set(senderId, slot);
     }
     return slot;
@@ -367,30 +366,29 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     const slot = this.getOrCreateSlot(senderId);
     const nowMs = currentTime * 1000;
     if (seq !== undefined) {
-      if (slot.hasSeq) {
-        if (seq === slot.lastSeq) return;
-        const diff = slot.lastSeq - seq;
-        if (diff > 0 && diff < 2500 && nowMs - slot.lastActiveMs < 2500) return;
+      if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
+        const delta = (seq - slot.lastSeq + 65536) % 65536;
+        if (delta === 0 || delta > 32768) return;
       }
       slot.hasSeq = true;
       slot.lastSeq = seq;
     }
-    const maxOcc = Math.max(1280, Math.round((outRate * this.maxBufferMs) / 1000));
-    const trimTo = Math.max(640, Math.round((outRate * 75) / 1000));
+    const maxOcc = Math.max(1600, Math.round((outRate * this.maxBufferMs) / 1000));
+    const trimTo = Math.max(640, Math.round((outRate * this.trimTargetMs) / 1000));
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
     if (slot.count + outCount > maxOcc) {
       const drop = Math.max(0, slot.count - trimTo);
-      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 128); }
-      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; slot.isPrimed = false; slot.fadeInRemaining = 192; }
+      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96); }
+      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; slot.queuedFrames = 0; slot.isPrimed = false; slot.fadeInRemaining = 128; }
     }
-    if (slot.count === 0) slot.firstPendingMs = nowMs;
+    if (slot.count === 0) { slot.firstPendingMs = nowMs; slot.queuedFrames = 0; }
     let maxAbs = 0;
     for (let i = 0; i < pcm16.length; i++) { const a = Math.abs(pcm16[i]); if (a > maxAbs) maxAbs = a; }
     const pk = maxAbs / 32768;
-    const targetAgc = pk > 0.015 && pk < 0.42 ? Math.min(1.42, 0.52 / pk) : 1.0;
+    const targetAgc = pk > 0.015 && pk < 0.45 ? Math.min(1.5, 0.56 / pk) : 1.0;
     const prevAgc = slot.agcGain;
-    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.14;
+    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.16;
     slot.agcGain = nextAgc;
     if (ratio === 1) {
       for (let i = 0; i < pcm16.length; i++) {
@@ -417,8 +415,9 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     }
     slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
     slot.lastActiveMs = nowMs;
-    const prebufferSamples = Math.max(480, Math.round((outRate * this.prebufferMs) / 1000));
-    if (!slot.isPrimed && slot.count >= prebufferSamples) { slot.isPrimed = true; slot.plcTailRemaining = 0; }
+    slot.queuedFrames += 1;
+    const prebufferSamples = Math.max(640, Math.round((outRate * this.prebufferMs) / 1000));
+    if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) { slot.isPrimed = true; slot.plcTailRemaining = 0; }
   }
   process(_inputs, outputs) {
     const output = outputs[0];
@@ -432,9 +431,10 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     out.fill(0);
     const outRate = sampleRate || 48000;
     const nowMs = currentTime * 1000;
+    const plcTotal = Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000));
     let activePeers = 0;
     for (const [peerId, slot] of this.peerRings.entries()) {
-      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 75) slot.isPrimed = true;
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) slot.isPrimed = true;
       if (slot.isPrimed && slot.count > 0) {
         activePeers++;
         const n = Math.min(len, slot.count);
@@ -442,19 +442,30 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
           let s = slot.ring[slot.readIdx];
           slot.readIdx = (slot.readIdx + 1) % slot.cap;
           slot.count--;
-          if (slot.fadeInRemaining > 0) { s *= (193 - slot.fadeInRemaining) / 192; slot.fadeInRemaining--; }
+          if (slot.fadeInRemaining > 0) { s *= (129 - slot.fadeInRemaining) / 128; slot.fadeInRemaining--; }
           slot.lastOutSample = s;
           out[i] += s;
         }
         if (n < len) {
-          for (let i = n; i < len; i++) { slot.lastOutSample *= 0.94; out[i] += slot.lastOutSample; }
-          slot.isPrimed = false; slot.firstPendingMs = nowMs; slot.fadeInRemaining = 192; slot.plcTailRemaining = Math.round(outRate * 0.006);
+          slot.plcTotalSamples = plcTotal;
+          slot.plcTailRemaining = plcTotal;
+          for (let i = n; i < len; i++) {
+            const gain = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
+            out[i] += slot.lastOutSample * gain;
+            if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
+          }
+          slot.lastOutSample = slot.lastOutSample * (slot.plcTailRemaining / plcTotal);
+          slot.isPrimed = false; slot.queuedFrames = 0; slot.firstPendingMs = nowMs; slot.fadeInRemaining = 128;
         }
       } else if (slot.plcTailRemaining > 0) {
         activePeers++;
+        const total = slot.plcTotalSamples || plcTotal;
         const tailN = Math.min(len, slot.plcTailRemaining);
-        for (let i = 0; i < tailN; i++) { slot.lastOutSample *= 0.94; out[i] += slot.lastOutSample; }
-        slot.plcTailRemaining -= tailN;
+        for (let i = 0; i < tailN; i++) {
+          out[i] += slot.lastOutSample * (slot.plcTailRemaining / total);
+          slot.plcTailRemaining--;
+        }
+        if (slot.plcTailRemaining <= 0) slot.lastOutSample = 0;
       } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
         this.peerRings.delete(peerId);
       }
@@ -471,7 +482,8 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
 }
 function activePeerCountSafe(n) { return n > 1 ? n : 1; }
 registerProcessor('tactical-tx-capture-processor', TacticalTxCaptureProcessor);
-registerProcessor('tactical-rx-ring-mixer-processor', TacticalRxRingMixerProcessor);
+registerProcessor('tactical-rx-ring-mixer-processor', JitterRingBufferProcessor);
+registerProcessor('jitter-ring-buffer-processor', JitterRingBufferProcessor);
 `;
 
 export async function ensureTacticalAudioWorkletModules(ctx: AudioContext): Promise<boolean> {
@@ -507,4 +519,223 @@ export async function ensureTacticalAudioWorkletModules(ctx: AudioContext): Prom
 
   workletLoadPromiseMap.set(ctx, promise);
   return promise;
+}
+
+export interface RxJitterRingFallbackHandle {
+  pushFrame: (senderId: string, pcmBuffer: ArrayBuffer, inRate: number, seq?: number) => void;
+  clearAll: () => void;
+  disconnect: () => void;
+}
+
+/**
+ * Fallback Circular Ring-Buffer via ScriptProcessorNode untuk perangkat Android WebView lama
+ * yang belum mendukung AudioWorkletNode, mempertahankan perilaku identik (prebuffer ~90ms,
+ * overflow jump >220ms -> 80ms, filter seqNum 16-bit, dan PLC fade-out 10ms).
+ */
+export function createRxJitterRingFallbackProcessor(
+  ctx: AudioContext,
+  destinationNode: AudioNode
+): RxJitterRingFallbackHandle | null {
+  try {
+    const outRate = ctx.sampleRate || 48000;
+    const processor = ctx.createScriptProcessor(1024, 1, 1);
+    const dummyIn = ctx.createGain();
+    dummyIn.gain.value = 0;
+
+    interface FallbackSlot {
+      ring: Float32Array;
+      cap: number;
+      readIdx: number;
+      writeIdx: number;
+      count: number;
+      lastActiveMs: number;
+      firstPendingMs: number;
+      isPrimed: boolean;
+      queuedFrames: number;
+      fadeInRemaining: number;
+      prevInSample: number;
+      lastOutSample: number;
+      plcTailRemaining: number;
+      plcTotalSamples: number;
+      hasSeq: boolean;
+      lastSeq: number;
+    }
+
+    const peerRings = new Map<string, FallbackSlot>();
+    const prebufferSamples = Math.max(640, Math.round((outRate * 90) / 1000));
+    const maxOccupancySamples = Math.max(1600, Math.round((outRate * 220) / 1000));
+    const targetTrimSamples = Math.max(640, Math.round((outRate * 80) / 1000));
+    const plcTotal = Math.max(128, Math.round((outRate * 10) / 1000));
+
+    processor.onaudioprocess = (ev) => {
+      const out = ev.outputBuffer.getChannelData(0);
+      const len = out.length;
+      out.fill(0);
+      if (peerRings.size === 0) return;
+
+      const nowMs = Date.now();
+      let activePeers = 0;
+      for (const [peerId, slot] of peerRings.entries()) {
+        if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) {
+          slot.isPrimed = true;
+        }
+        if (slot.isPrimed && slot.count > 0) {
+          activePeers++;
+          const n = Math.min(len, slot.count);
+          for (let i = 0; i < n; i++) {
+            let s = slot.ring[slot.readIdx];
+            slot.readIdx = (slot.readIdx + 1) % slot.cap;
+            slot.count--;
+            if (slot.fadeInRemaining > 0) {
+              s *= (129 - slot.fadeInRemaining) / 128;
+              slot.fadeInRemaining--;
+            }
+            slot.lastOutSample = s;
+            out[i] += s;
+          }
+          if (n < len) {
+            slot.plcTotalSamples = plcTotal;
+            slot.plcTailRemaining = plcTotal;
+            for (let i = n; i < len; i++) {
+              const g = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
+              out[i] += slot.lastOutSample * g;
+              if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
+            }
+            slot.lastOutSample *= slot.plcTailRemaining / plcTotal;
+            slot.isPrimed = false;
+            slot.queuedFrames = 0;
+            slot.firstPendingMs = nowMs;
+            slot.fadeInRemaining = 128;
+          }
+        } else if (slot.plcTailRemaining > 0) {
+          activePeers++;
+          const tailN = Math.min(len, slot.plcTailRemaining);
+          const total = slot.plcTotalSamples || plcTotal;
+          for (let i = 0; i < tailN; i++) {
+            out[i] += slot.lastOutSample * (slot.plcTailRemaining / total);
+            slot.plcTailRemaining--;
+          }
+          if (slot.plcTailRemaining <= 0) slot.lastOutSample = 0;
+        } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
+          peerRings.delete(peerId);
+        }
+      }
+
+      if (activePeers > 1) {
+        const sc = 1 / Math.sqrt(activePeers);
+        for (let i = 0; i < len; i++) out[i] = Math.tanh(out[i] * sc * 1.15);
+      }
+    };
+
+    dummyIn.connect(processor);
+    processor.connect(destinationNode);
+
+    return {
+      pushFrame(senderId, pcmBuffer, inRate, seq) {
+        const pcm16 = new Int16Array(pcmBuffer);
+        if (pcm16.length === 0) return;
+        const nowMs = Date.now();
+        let slot = peerRings.get(senderId);
+        if (!slot) {
+          const cap = Math.max(16384, Math.ceil(outRate * 0.65));
+          slot = {
+            ring: new Float32Array(cap),
+            cap,
+            readIdx: 0,
+            writeIdx: 0,
+            count: 0,
+            lastActiveMs: nowMs,
+            firstPendingMs: nowMs,
+            isPrimed: false,
+            queuedFrames: 0,
+            fadeInRemaining: 128,
+            prevInSample: 0,
+            lastOutSample: 0,
+            plcTailRemaining: 0,
+            plcTotalSamples: plcTotal,
+            hasSeq: false,
+            lastSeq: 0,
+          };
+          peerRings.set(senderId, slot);
+        }
+
+        if (seq !== undefined) {
+          const seq16 = seq & 0xffff;
+          if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
+            const delta = (seq16 - slot.lastSeq + 65536) % 65536;
+            if (delta === 0 || delta > 32768) return;
+          }
+          slot.hasSeq = true;
+          slot.lastSeq = seq16;
+        }
+
+        const ratio = outRate / (inRate || 16000);
+        const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
+        if (slot.count + outCount > maxOccupancySamples) {
+          const drop = Math.max(0, slot.count - targetTrimSamples);
+          if (drop > 0) {
+            slot.readIdx = (slot.readIdx + drop) % slot.cap;
+            slot.count -= drop;
+            slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96);
+          }
+          if (slot.count + outCount > slot.cap) {
+            slot.readIdx = 0;
+            slot.writeIdx = 0;
+            slot.count = 0;
+            slot.queuedFrames = 0;
+            slot.isPrimed = false;
+            slot.fadeInRemaining = 128;
+          }
+        }
+
+        if (slot.count === 0) {
+          slot.firstPendingMs = nowMs;
+          slot.queuedFrames = 0;
+        }
+
+        if (ratio === 1) {
+          for (let i = 0; i < pcm16.length; i++) {
+            slot.ring[slot.writeIdx] = pcm16[i] / 32768;
+            slot.writeIdx = (slot.writeIdx + 1) % slot.cap;
+            slot.count++;
+          }
+        } else {
+          const N = pcm16.length;
+          const prevIn = slot.prevInSample;
+          for (let i = 0; i < outCount; i++) {
+            const p = i / ratio - 1.0;
+            const i0 = Math.floor(p);
+            const f = p - i0;
+            const s0 = i0 < 0 ? prevIn : pcm16[i0] / 32768;
+            const i1 = Math.min(N - 1, i0 + 1);
+            const s1 = i1 < 0 ? prevIn : pcm16[i1] / 32768;
+            slot.ring[slot.writeIdx] = s0 + (s1 - s0) * f;
+            slot.writeIdx = (slot.writeIdx + 1) % slot.cap;
+            slot.count++;
+          }
+        }
+        slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
+        slot.lastActiveMs = nowMs;
+        slot.queuedFrames += 1;
+        if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) {
+          slot.isPrimed = true;
+          slot.plcTailRemaining = 0;
+        }
+      },
+      clearAll() {
+        peerRings.clear();
+      },
+      disconnect() {
+        peerRings.clear();
+        try {
+          dummyIn.disconnect();
+          processor.disconnect();
+        } catch {
+          // Ignore
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
 }
