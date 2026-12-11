@@ -3,10 +3,10 @@
  * =================================================================
  * - Transmisi Biner Murni (`ws.binaryType = 'arraybuffer'`, `dc.binaryType = 'arraybuffer'`)
  * - 1-byte prefix header:
- *     0x01 = Raw 20ms PCM16 Audio Frame (Zero Base64 / Zero JSON overhead)
+ *     0x01 = Raw 40ms PCM16 Audio Frame (640 samples @ 16kHz Mono)
  *     0x02 = UTF-8 JSON Chat / Control / Status Frame
- * - AudioWorkletNode capture: latencyHint 'interactive', 16kHz (320 samples / 20ms frame)
- * - Zero-Delay Playback Ring Buffer: multi-peer overlapping mixer capped at 20-40ms max buffer
+ * - AudioWorkletNode capture: latencyHint 'interactive', 16kHz Mono (640 samples / 40ms frame)
+ * - Continuous 60ms Jitter-Buffered Playback
  */
 
 export const BINARY_PREFIX_AUDIO = 0x01;
@@ -20,7 +20,6 @@ const textDecoder = new TextDecoder();
 
 export interface BinaryAudioFramePayload {
   channel: number;
-  isPriorityOverride: boolean;
   isConferenceMode: boolean;
   sampleRate: 16000 | 24000;
   seq: number;
@@ -35,11 +34,11 @@ export type DecodedBinaryPacket =
   | { kind: 'UNKNOWN' };
 
 /**
- * Encodes a 20ms PCM16 frame into a compact binary packet prefixed with 0x01.
+ * Encodes a 40ms PCM16 Mono frame into a compact binary packet prefixed with 0x01.
  * Wire layout:
  * [0]      0x01
  * [1]      channel (uint8)
- * [2]      flags (bit0 = isPriorityOverride, bit1 = isConferenceMode)
+ * [2]      flags (bit1 = isConferenceMode)
  * [3]      sampleRateCode (1 = 16000, 2 = 24000)
  * [4..7]   seq (uint32 little-endian)
  * [8]      senderIdLen (uint8, <= 40)
@@ -48,7 +47,6 @@ export type DecodedBinaryPacket =
  */
 export function encodeBinaryAudioFrame(params: {
   channel: number;
-  isPriorityOverride: boolean;
   isConferenceMode: boolean;
   sampleRate: number;
   seq: number;
@@ -66,9 +64,7 @@ export function encodeBinaryAudioFrame(params: {
 
   out[0] = BINARY_PREFIX_AUDIO;
   out[1] = Math.max(1, Math.min(255, params.channel));
-  out[2] =
-    (params.isPriorityOverride ? 0x01 : 0x00) |
-    (params.isConferenceMode ? 0x02 : 0x00);
+  out[2] = params.isConferenceMode ? 0x02 : 0x00;
   out[3] = params.sampleRate === 24000 ? 2 : 1;
   view.setUint32(4, params.seq >>> 0, true);
   out[8] = senderBytes.byteLength;
@@ -136,7 +132,6 @@ export function decodeBinaryWirePacket(raw: ArrayBuffer | Uint8Array): DecodedBi
       kind: 'AUDIO',
       audio: {
         channel,
-        isPriorityOverride: (flags & 0x01) !== 0,
         isConferenceMode: (flags & 0x02) !== 0,
         sampleRate,
         seq,
@@ -227,7 +222,7 @@ const INLINE_WORKLET_FALLBACK_CODE = `
 class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.frameBuffer = new Float32Array(320);
+    this.frameBuffer = new Float32Array(640);
     this.frameWriteIndex = 0;
     this.accSum = 0;
     this.accPos = 0;
@@ -256,7 +251,7 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
         const nextRate = data.sampleRate === 24000 ? 24000 : 16000;
         if (nextRate !== this.targetRate) {
           this.targetRate = nextRate;
-          this.frameBuffer = new Float32Array(Math.round((nextRate * 20) / 1000));
+          this.frameBuffer = new Float32Array(Math.round((nextRate * 40) / 1000));
           this.frameWriteIndex = 0;
           this.accSum = 0;
           this.accPos = 0;
@@ -278,7 +273,7 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
       if (a > peak) peak = a;
       pcm16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
     }
-    this.port.postMessage({ type: 'AUDIO_FRAME_20MS', pcmBuffer: pcm16.buffer, sampleRate: this.targetRate, rms: Math.sqrt(sumSq / len), peak }, [pcm16.buffer]);
+    this.port.postMessage({ type: 'AUDIO_FRAME_40MS', pcmBuffer: pcm16.buffer, sampleRate: this.targetRate, rms: Math.sqrt(sumSq / len), peak }, [pcm16.buffer]);
     this.frameWriteIndex = 0;
   }
   process(inputs) {

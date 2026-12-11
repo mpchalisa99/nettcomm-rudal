@@ -35,7 +35,6 @@ import {
   Shield,
   ShieldAlert,
   KeyRound,
-  Zap,
   WifiOff,
   Globe,
   AlertTriangle,
@@ -53,7 +52,6 @@ import {
   extractBinaryBytesSync,
   ensureTacticalAudioWorkletModules,
   WORKLET_TX_NAME,
-  WORKLET_RX_NAME,
   BinaryAudioFramePayload,
 } from './utils/binaryAudioEngine';
 import { FLUTTER_SOURCE_FILES } from './data/flutterSourceFiles';
@@ -162,14 +160,6 @@ interface PeerSyncEntry {
   channel: number;
 }
 
-interface ChannelLockInfo {
-  senderId: string;
-  callsign: string;
-  startedAt: number;
-  updatedAt: number;
-  isPriorityOverride?: boolean;
-}
-
 type CommMode = 'PTT' | 'CONFERENCE';
 
 interface TacticalChatMessage {
@@ -195,11 +185,6 @@ interface MeshPacket {
     | 'PTT_END'
     | 'TX_START'
     | 'TX_STOP'
-    | 'CHANNEL_LOCK'
-    | 'CHANNEL_UNLOCK'
-    | 'CHANNEL_BUSY'
-    | 'PRIORITY_OVERRIDE'
-    | 'PRIORITY_OVERRIDE_END'
     | 'PING'
     | 'PONG';
   senderId: string;
@@ -220,10 +205,6 @@ interface MeshPacket {
   commMode?: CommMode;
   peerNodeId?: string;
   peerList?: PeerSyncEntry[];
-  lockOwnerId?: string;
-  lockOwnerCallsign?: string;
-  lockStartedAt?: number;
-  isPriorityOverride?: boolean;
 }
 
 const MASTER_PEER_ID = 'PTT-MASTER-01';
@@ -347,14 +328,10 @@ const liveAudioMeterStore = new LiveAudioMeterStore();
 const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
   voxThreshold,
   onChangeThreshold,
-  isPttLocked,
-  activeLockSpeaker,
   voxEnabled,
 }: {
   voxThreshold: number;
   onChangeThreshold: (val: number) => void;
-  isPttLocked: boolean;
-  activeLockSpeaker: string | null;
   voxEnabled: boolean;
 }) {
   const barFillRef = useRef<HTMLDivElement | null>(null);
@@ -362,21 +339,16 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
 
   const propsRef = useRef({
     voxThreshold,
-    isPttLocked,
-    activeLockSpeaker,
     voxEnabled,
   });
   propsRef.current = {
     voxThreshold,
-    isPttLocked,
-    activeLockSpeaker,
     voxEnabled,
   };
 
   useEffect(() => {
     const applyDirectDomUpdate = (snap: LiveAudioMeterSnapshot) => {
-      const { voxThreshold: thr, isPttLocked: locked, activeLockSpeaker: speaker, voxEnabled: voxOn } =
-        propsRef.current;
+      const { voxThreshold: thr, voxEnabled: voxOn } = propsRef.current;
 
       if (barFillRef.current) {
         barFillRef.current.style.width = `${Math.min(100, snap.voxInputLevel)}%`;
@@ -387,9 +359,7 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
       }
 
       if (statusTextRef.current) {
-        statusTextRef.current.textContent = locked
-          ? `LOCKED (${speaker})`
-          : voxOn
+        statusTextRef.current.textContent = voxOn
           ? `MIC:${snap.voxInputLevel}%•THR:${thr}%`
           : 'MANUAL PTT';
       }
@@ -397,7 +367,7 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
 
     applyDirectDomUpdate(liveAudioMeterStore.getSnapshot());
     return liveAudioMeterStore.subscribe(applyDirectDomUpdate);
-  }, [voxThreshold, isPttLocked, activeLockSpeaker, voxEnabled]);
+  }, [voxThreshold, voxEnabled]);
 
   const initialSnap = liveAudioMeterStore.getSnapshot();
 
@@ -415,9 +385,7 @@ const VoxThresholdSliderRow = React.memo(function VoxThresholdSliderRow({
           ref={statusTextRef}
           className="font-telemetry text-[10.5px] font-bold text-cyan-100/95 shrink-0 text-right"
         >
-          {isPttLocked
-            ? `LOCKED (${activeLockSpeaker})`
-            : voxEnabled
+          {voxEnabled
             ? `MIC:${initialSnap.voxInputLevel}% • THR:${voxThreshold}%`
             : 'MANUAL PTT'}
         </span>
@@ -901,8 +869,6 @@ export default function App() {
     if (saved === 8 || saved === 12 || saved === 16 || saved === 20) return saved;
     return 20;
   });
-  // Status Tombol Kontrol Prioritas Override (Menghentikan transmisi klien lain seketika)
-  const [isPriorityOverride, setIsPriorityOverride] = useState<boolean>(false);
 
   // Helper terpusat untuk memperbarui indikator level audio dinamis (via LiveAudioMeterStore)
   // tanpa memicu re-render pada halaman utama App!
@@ -1006,15 +972,13 @@ export default function App() {
   const [selectedNativeFileIndex, setSelectedNativeFileIndex] = useState<number>(0);
   const [copiedText, setCopiedText] = useState<string | null>(null);
 
-  // Low-latency AudioWorklet TX/RX refs & pure binary transmission counters
+  // Low-latency AudioWorklet TX & Continuous 60ms Jitter-Buffered RX refs
   const txWorkletNodeRef = useRef<AudioWorkletNode | null>(null);
   const txWorkletSinkGainRef = useRef<GainNode | null>(null);
-  const rxWorkletNodeRef = useRef<AudioWorkletNode | null>(null);
-  const rxWorkletGainRef = useRef<GainNode | null>(null);
-  const rxWorkletInitPromiseRef = useRef<Promise<AudioWorkletNode | null> | null>(null);
+  const rxMasterGainNodeRef = useRef<GainNode | null>(null);
+  const rxNextStartTimeMapRef = useRef<Map<string, number>>(new Map());
   const txBinarySeqRef = useRef<number>(0);
   const conferenceVoiceHangUntilRef = useRef<number>(0);
-  const directFallbackNextTimeMapRef = useRef<Map<string, number>>(new Map());
   const seenBinaryAudioSeqRef = useRef<
     Map<string, { maxSeq: number; recentSet: Set<number>; updatedAt: number }>
   >(new Map());
@@ -1039,7 +1003,7 @@ export default function App() {
   const reusableRxAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeWebAudioRxStopRef = useRef<(() => void) | null>(null);
   const animFrameRef = useRef<number | null>(null);
-  // VOX (Voice Activity Detection), Adaptive Noise Gate & Channel Lockout / Anti-Collision refs
+  // VOX (Voice Activity Detection) & Adaptive Noise Gate refs
   const voxEnabledRef = useRef<boolean>(voxEnabled);
   const voxThresholdRef = useRef<number>(voxThreshold);
   const voxHoldMsRef = useRef<number>(voxHoldMs);
@@ -1047,16 +1011,15 @@ export default function App() {
   const opusBitrateKbpsRef = useRef<8 | 12 | 16 | 20>(opusBitrateKbps);
   const lastVoiceActiveTimeRef = useRef<number>(0);
   const voxVoiceFramesRef = useRef<number>(0);
-  // Refs untuk Adaptive Noise Floor Calibration & Voice Pattern Verification (Hysteresis 175-200ms)
+  // Refs untuk Adaptive Noise Floor Calibration & Voice Pattern Verification
   const ambientNoiseFloorRef = useRef<number>(5);
   const noiseCalibrationSamplesRef = useRef<number[]>([]);
   const isInitialNoiseCalibratingRef = useRef<boolean>(true);
   const voiceOnsetStartTimeRef = useRef<number>(0);
   const lastVocalDipTimeRef = useRef<number>(0);
   const isVoxTriggeredTxRef = useRef<boolean>(false);
-  const isPriorityOverrideRef = useRef<boolean>(false);
   const rxCooldownUntilRef = useRef<number>(0);
-  // Antrean Pemutaran Audio Penerima Tanpa Putus + Adaptive Jitter Buffer (100ms - 200ms)
+  // Antrean Pemutaran Audio Penerima + Jitter Buffer Kontinu
   const rxAudioQueueRef = useRef<
     Array<{
       base64Data: string;
@@ -1069,23 +1032,16 @@ export default function App() {
   const isRxQueuePlayingRef = useRef<boolean>(false);
   const lastRxSegmentStartTsRef = useRef<number>(0);
   const lastPcmFlushTsRef = useRef<number>(0);
-  // Adaptive Jitter Buffer (100ms - 200ms) refs untuk menampung paket terlambat di kondisi internet buruk
   const isJitterBufferingRef = useRef<boolean>(false);
   const jitterBufferTimerRef = useRef<number | null>(null);
   const latePacketGraceTimerRef = useRef<number | null>(null);
   const lastRxPacketArrivalTsRef = useRef<number>(0);
   const estimatedRxJitterMsRef = useRef<number>(35);
-  const currentAdaptiveJitterDelayMsRef = useRef<number>(140);
+  const currentAdaptiveJitterDelayMsRef = useRef<number>(60);
   // Graceful Degradation Store-and-Forward Outbox Queue saat sinyal hilang sesaat
   const pendingOutboxQueueRef = useRef<
     Array<{ serialized: string; packet: MeshPacket; queuedAt: number }>
   >([]);
-  const [channelLockOwner, setChannelLockOwner] = useState<ChannelLockInfo | null>(null);
-  const channelLockOwnerRef = useRef<ChannelLockInfo | null>(null);
-  const localTxStartedAtRef = useRef<number>(0);
-  const abortDiscardRecordingRef = useRef<boolean>(false);
-  const txLockHeartbeatRef = useRef<number | null>(null);
-  const [collisionBlockedNotice, setCollisionBlockedNotice] = useState<string | null>(null);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const peerRef = useRef<Peer | null>(null);
   const directNodePeerRef = useRef<Peer | null>(null);
@@ -1457,32 +1413,43 @@ export default function App() {
   const remoteActiveTxRef = useRef<string | null>(null);
   const pttSegmentIntervalRef = useRef<number | null>(null);
   const isTransmittingRef = useRef<boolean>(false);
-  // Strict Half-Duplex: Receiver (RX) is forced OFF while PTT is open (from 1st click until 2nd click)
-  const isReceiverOffRef = useRef<boolean>(false);
+  const rxSpeakerClearTimersRef = useRef<Map<string, number>>(new Map());
+
+  // Helper terpusat untuk mengatur gain speaker RX:
+  // - Mode PTT (HT): gain = 0 saat tombol PTT ditahan (half-duplex bersih anti-echo),
+  //   langsung kembali ke gain normal saat tombol dilepas.
+  // - Mode Conference: RX speaker selalu terbuka penuh setiap saat.
+  const syncRxSpeakerGain = useCallback(
+    (forceMuted?: boolean) => {
+      const rxGainNode = rxMasterGainNodeRef.current;
+      const ctx = audioCtxRef.current;
+      if (!rxGainNode || !ctx) return;
+      const shouldMuteSpeaker =
+        forceMuted !== undefined
+          ? forceMuted
+          : commModeRef.current === 'PTT' && isTransmittingRef.current;
+      const targetGain = shouldMuteSpeaker
+        ? 0
+        : Math.max(0.4, Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65));
+      try {
+        rxGainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.008);
+      } catch {
+        rxGainNode.gain.value = targetGain;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     isTransmittingRef.current = isTransmitting;
-    isReceiverOffRef.current = commModeRef.current === 'PTT' ? isTransmitting : false;
-    if (commModeRef.current === 'CONFERENCE' && rxWorkletNodeRef.current) {
-      rxWorkletNodeRef.current.port.postMessage({ type: 'SET_MUTED', muted: false });
-    }
-  }, [isTransmitting, commMode]);
+    syncRxSpeakerGain();
+  }, [isTransmitting, commMode, syncRxSpeakerGain]);
 
   useEffect(() => {
-    if (rxWorkletGainRef.current && audioCtxRef.current) {
-      const calibratedGain = Math.max(0.4, Math.min(2.6, rxGainBoost * 0.65));
-      try {
-        rxWorkletGainRef.current.gain.setTargetAtTime(
-          calibratedGain,
-          audioCtxRef.current.currentTime,
-          0.015
-        );
-      } catch {
-        rxWorkletGainRef.current.gain.value = calibratedGain;
-      }
-    }
-  }, [rxGainBoost]);
+    syncRxSpeakerGain();
+  }, [rxGainBoost, syncRxSpeakerGain]);
 
-  // Periodically expire finished remote Conference speakers (after ~900ms silence) & PTT binary lock fallback
+  // Periodically expire finished remote Conference speakers (after ~900ms silence)
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now();
@@ -1503,144 +1470,70 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Ensure AudioWorklet Zero-Delay Playback Ring Mixer (20-40ms buffer, multi-peer overlapping)
-  const ensureRxWorkletMixerChain = useCallback(async (): Promise<AudioWorkletNode | null> => {
+  // Bangun rantai pemutar audio Web Audio API RX bersama (selalu terbuka, tidak pernah dikunci paket remote)
+  const ensureRxPlaybackGraph = useCallback((): GainNode | null => {
     const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
     if (!ctx) return null;
     audioCtxRef.current = ctx;
 
-    if (rxWorkletNodeRef.current) {
-      return rxWorkletNodeRef.current;
-    }
-    if (rxWorkletInitPromiseRef.current) {
-      return rxWorkletInitPromiseRef.current;
+    if (rxMasterGainNodeRef.current && rxMasterGainNodeRef.current.context === ctx) {
+      return rxMasterGainNodeRef.current;
     }
 
-    const initPromise = (async () => {
-      try {
-        const loaded = await ensureTacticalAudioWorkletModules(ctx);
-        if (!loaded || typeof AudioWorkletNode === 'undefined') {
-          return null;
-        }
+    try {
+      const rxGainNode = ctx.createGain();
+      const shouldMuteSpeaker =
+        commModeRef.current === 'PTT' && isTransmittingRef.current;
+      rxGainNode.gain.value = shouldMuteSpeaker
+        ? 0
+        : Math.max(0.4, Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65));
 
-        const rxNode = new AudioWorkletNode(ctx, WORKLET_RX_NAME, {
-          numberOfInputs: 0,
-          numberOfOutputs: 1,
-          outputChannelCount: [1],
-        });
+      const rumbleCutFilter = ctx.createBiquadFilter();
+      rumbleCutFilter.type = 'highpass';
+      rumbleCutFilter.frequency.value = 120;
+      rumbleCutFilter.Q.value = 0.707;
 
-        const rumbleCutFilter = ctx.createBiquadFilter();
-        rumbleCutFilter.type = 'highpass';
-        rumbleCutFilter.frequency.value = 120;
-        rumbleCutFilter.Q.value = 0.707;
+      const hissCutFilter = ctx.createBiquadFilter();
+      hissCutFilter.type = 'lowpass';
+      hissCutFilter.frequency.value = 6200;
+      hissCutFilter.Q.value = 0.707;
 
-        const hissCutFilter = ctx.createBiquadFilter();
-        hissCutFilter.type = 'lowpass';
-        hissCutFilter.frequency.value = 6200;
-        hissCutFilter.Q.value = 0.707;
+      const vocalClarityFilter = ctx.createBiquadFilter();
+      vocalClarityFilter.type = 'peaking';
+      vocalClarityFilter.frequency.value = 2200;
+      vocalClarityFilter.Q.value = 0.8;
+      vocalClarityFilter.gain.value = 2.0;
 
-        const vocalClarityFilter = ctx.createBiquadFilter();
-        vocalClarityFilter.type = 'peaking';
-        vocalClarityFilter.frequency.value = 2200;
-        vocalClarityFilter.Q.value = 0.8;
-        vocalClarityFilter.gain.value = 2.2;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -6.0;
+      limiter.knee.value = 12.0;
+      limiter.ratio.value = 4.0;
+      limiter.attack.value = 0.005;
+      limiter.release.value = 0.16;
 
-        const rxGainNode = ctx.createGain();
-        rxGainNode.gain.value = Math.max(
-          0.4,
-          Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65)
-        );
-        rxWorkletGainRef.current = rxGainNode;
+      rxGainNode.connect(rumbleCutFilter);
+      rumbleCutFilter.connect(hissCutFilter);
+      hissCutFilter.connect(vocalClarityFilter);
+      vocalClarityFilter.connect(limiter);
+      limiter.connect(ctx.destination);
 
-        const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -6.0;
-        limiter.knee.value = 12.0;
-        limiter.ratio.value = 4.0;
-        limiter.attack.value = 0.005;
-        limiter.release.value = 0.16;
-
-        rxNode.connect(rumbleCutFilter);
-        rumbleCutFilter.connect(hissCutFilter);
-        hissCutFilter.connect(vocalClarityFilter);
-        vocalClarityFilter.connect(rxGainNode);
-        rxGainNode.connect(limiter);
-        limiter.connect(ctx.destination);
-
-        rxWorkletNodeRef.current = rxNode;
-        return rxNode;
-      } catch {
-        return null;
-      } finally {
-        rxWorkletInitPromiseRef.current = null;
-      }
-    })();
-
-    rxWorkletInitPromiseRef.current = initPromise;
-    return initPromise;
-  }, []);
-
-  // Helper to immediately mute & shut off Receiver (strict Half-Duplex PTT only; never called in CONFERENCE mode!)
-  const muteAndDisableReceiver = useCallback(() => {
-    isReceiverOffRef.current = true;
-    rxAudioQueueRef.current = [];
-    isRxQueuePlayingRef.current = false;
-    isJitterBufferingRef.current = false;
-    directFallbackNextTimeMapRef.current.clear();
-    if (rxWorkletNodeRef.current) {
-      try {
-        rxWorkletNodeRef.current.port.postMessage({ type: 'SET_MUTED', muted: true });
-      } catch {
-        // Ignore worklet mute error
-      }
-    }
-    if (jitterBufferTimerRef.current) {
-      window.clearTimeout(jitterBufferTimerRef.current);
-      jitterBufferTimerRef.current = null;
-    }
-    if (latePacketGraceTimerRef.current) {
-      window.clearTimeout(latePacketGraceTimerRef.current);
-      latePacketGraceTimerRef.current = null;
-    }
-    if (activeWebAudioRxStopRef.current) {
-      try {
-        activeWebAudioRxStopRef.current();
-      } catch {
-        // Ignore Web Audio RX stop error
-      }
-      activeWebAudioRxStopRef.current = null;
-    }
-    if (activeAudioElementRef.current) {
-      try {
-        activeAudioElementRef.current.muted = true;
-        activeAudioElementRef.current.volume = 0.0;
-        activeAudioElementRef.current.pause();
-      } catch {
-        // Ignore audio element cleanup error
-      }
-      activeAudioElementRef.current = null;
+      rxMasterGainNodeRef.current = rxGainNode;
+      return rxGainNode;
+    } catch {
+      return null;
     }
   }, []);
 
-  // Helper to force-stop microphone recording (AudioWorklet, MediaRecorder & PCM fallback) & re-enable Receiver
-  const forceStopLocalRecording = useCallback((discardClip = false) => {
-    if (discardClip) {
-      abortDiscardRecordingRef.current = true;
-    }
+  // Helper to force-stop microphone recording & restore RX speaker gain immediately
+  const forceStopLocalRecording = useCallback(() => {
     setIsTransmitting(false);
     isTransmittingRef.current = false;
-    isReceiverOffRef.current = false;
     isVoxTriggeredTxRef.current = false;
     setConferenceGateActive(false);
     voxVoiceFramesRef.current = 0;
     voiceOnsetStartTimeRef.current = 0;
     setMicLevel(0);
-    if (rxWorkletNodeRef.current) {
-      try {
-        rxWorkletNodeRef.current.port.postMessage({ type: 'SET_MUTED', muted: false });
-      } catch {
-        // Ignore
-      }
-    }
+    syncRxSpeakerGain(false);
     if (txWorkletNodeRef.current) {
       try {
         txWorkletNodeRef.current.port.postMessage({ type: 'SET_ACTIVE', active: false });
@@ -1651,10 +1544,6 @@ export default function App() {
     if (pttSegmentIntervalRef.current) {
       window.clearInterval(pttSegmentIntervalRef.current);
       pttSegmentIntervalRef.current = null;
-    }
-    if (txLockHeartbeatRef.current) {
-      window.clearInterval(txLockHeartbeatRef.current);
-      txLockHeartbeatRef.current = null;
     }
     if (animFrameRef.current) {
       window.clearInterval(animFrameRef.current);
@@ -1680,133 +1569,31 @@ export default function App() {
       pcmProcessorRef.current = null;
       pcmZeroGainRef.current = null;
     }
-    // Physically mute hardware mic track while in RX / Channel Lockout mode
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getAudioTracks().forEach((track) => {
         track.enabled = false;
       });
     }
-    rxCooldownUntilRef.current = Date.now() + 650;
-  }, [setMicLevel]);
+    rxCooldownUntilRef.current = Date.now() + 350;
+  }, [setMicLevel, syncRxSpeakerGain]);
 
-  // Play incoming Base64 voice clip using an Adaptive Jitter Buffer (100ms - 200ms) + Seamless Gapless RX Queue
-  // so consecutive segments NEVER stutter or cut off even under high packet loss & poor internet!
+  // Play incoming Base64 voice clip (fallback WebRTC/MQTT): jalur RX selalu terbuka & bebas kunci
   const playIncomingAudioBase64 = useCallback(
     (
       base64Data: string,
       senderCallsign: string,
-      senderDeviceId?: string,
-      isPriorityPreempt = false
+      senderDeviceId?: string
     ) => {
       if (!soundEnabled) return;
-      // STRICT ANTI-ECHO: While PTT/VOX is open (TX active / Receiver OFF), NEVER play any speaker audio!
-      if (isTransmittingRef.current || isReceiverOffRef.current) return;
-      // Prevent self-echo if own packet ever loops back from a relay broker
       if (senderDeviceId && senderDeviceId === myDeviceId) return;
 
       const now = Date.now();
-      rxCooldownUntilRef.current = now + 3400;
-      voxVoiceFramesRef.current = 0;
-      voiceOnsetStartTimeRef.current = 0;
-      setVoxInputLevel(0);
-
-      // Hitung estimasi Jitter Jaringan (EWMA RFC 3550) & tentukan Adaptive Jitter Buffer (100ms - 200ms)
-      if (lastRxPacketArrivalTsRef.current > 0) {
-        const interArrivalMs = now - lastRxPacketArrivalTsRef.current;
-        if (interArrivalMs > 15 && interArrivalMs < 2800) {
-          const expectedInterval = 950;
-          const deviation = Math.min(250, Math.abs(interArrivalMs - expectedInterval));
-          estimatedRxJitterMsRef.current =
-            estimatedRxJitterMsRef.current * 0.75 + deviation * 0.25;
-        }
-      }
-      lastRxPacketArrivalTsRef.current = now;
-      // Kunci rentang Adaptive Jitter Buffer secara presisi di antara 100ms hingga 200ms
-      const adaptiveJitterBufferMs = Math.max(
-        100,
-        Math.min(200, Math.round(115 + estimatedRxJitterMsRef.current * 0.45))
-      );
-      currentAdaptiveJitterDelayMsRef.current = adaptiveJitterBufferMs;
-
-      const previousLockSenderId = channelLockOwnerRef.current?.senderId;
-      const previousSpeakerCallsign = remoteActiveTxRef.current;
-      // Hanya lakukan preempt/flush antrean jika OVERRIDE mengambil alih dari pembicara LAIN.
-      // Jika segmen ke-2, ke-3, dst. berasal dari pembicara OVERRIDE yang SAMA, JANGAN memotong antrean!
-      const isPreemptingDifferentSpeaker =
-        isPriorityPreempt &&
-        Boolean(
-          (previousLockSenderId &&
-            senderDeviceId &&
-            previousLockSenderId !== senderDeviceId) ||
-            (previousSpeakerCallsign && previousSpeakerCallsign !== senderCallsign)
-        );
-
-      if (senderDeviceId) {
-        const lockObj: ChannelLockInfo = {
-          senderId: senderDeviceId,
-          callsign: senderCallsign,
-          startedAt:
-            previousLockSenderId === senderDeviceId
-              ? channelLockOwnerRef.current?.startedAt || now
-              : now,
-          updatedAt: now,
-          isPriorityOverride:
-            isPriorityPreempt || channelLockOwnerRef.current?.isPriorityOverride,
-        };
-        channelLockOwnerRef.current = lockObj;
-        setChannelLockOwner(lockObj);
-      }
       remoteActiveTxRef.current = senderCallsign;
 
-      // ISOLASI TOTAL SPEAKER-KE-MIKROFON (ANTI-ECHO GATE SAAT PLAYBACK PENERIMA):
-      // Matikan track mikrofon & kunci gain input mikrofon ke 0.0 selama speaker memutar suara masuk
-      // agar suara dari speaker tidak pernah bocor atau terpantul masuk kembali ke mikrofon perangkat yang sama!
-      if (voxPreAmpGainRef.current && audioCtxRef.current) {
-        try {
-          voxPreAmpGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
-        } catch {
-          voxPreAmpGainRef.current.gain.value = 0;
-        }
-      }
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getAudioTracks().forEach((track) => {
-          track.enabled = false;
-        });
+      if (rxAudioQueueRef.current.length >= 10) {
+        rxAudioQueueRef.current.splice(0, rxAudioQueueRef.current.length - 6);
       }
 
-      // If Priority Override preempts a DIFFERENT speaker, clear old queue and stop previous speaker immediately
-      if (isPreemptingDifferentSpeaker) {
-        rxAudioQueueRef.current = [];
-        isJitterBufferingRef.current = false;
-        if (jitterBufferTimerRef.current) {
-          window.clearTimeout(jitterBufferTimerRef.current);
-          jitterBufferTimerRef.current = null;
-        }
-        if (latePacketGraceTimerRef.current) {
-          window.clearTimeout(latePacketGraceTimerRef.current);
-          latePacketGraceTimerRef.current = null;
-        }
-        if (activeWebAudioRxStopRef.current) {
-          try {
-            activeWebAudioRxStopRef.current();
-          } catch {
-            // Ignore
-          }
-          activeWebAudioRxStopRef.current = null;
-        }
-        if (activeAudioElementRef.current) {
-          try {
-            activeAudioElementRef.current.pause();
-          } catch {
-            // Ignore
-          }
-          activeAudioElementRef.current = null;
-        }
-        isRxQueuePlayingRef.current = false;
-      }
-
-      // Pre-decode the incoming Opus/WAV segment into a Web Audio API AudioBuffer immediately upon arrival
-      // while the segment rests inside the 100ms-200ms Adaptive Jitter Buffer so playback transitions with 0ms gap!
       const preDecodeCtx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
       if (preDecodeCtx) {
         audioCtxRef.current = preDecodeCtx;
@@ -1815,12 +1602,6 @@ export default function App() {
         ? preDecodeBase64AudioToBuffer(preDecodeCtx, base64Data)
         : undefined;
 
-      // Anti-backlog protection: prevent stale audio segments from piling up if extreme network bursts occur
-      if (rxAudioQueueRef.current.length >= 10) {
-        rxAudioQueueRef.current.splice(0, rxAudioQueueRef.current.length - 6);
-      }
-
-      // Enqueue the decrypted & pre-decoding audio segment so ongoing speech flows seamlessly without gaps!
       rxAudioQueueRef.current.push({
         base64Data,
         senderCallsign,
@@ -1829,68 +1610,23 @@ export default function App() {
         decodedBufferPromise,
       });
 
-      const finalizeQueueAndRestoreVox = (lastSpeaker: string) => {
+      const finalizeQueue = (lastSpeaker: string) => {
         isRxQueuePlayingRef.current = false;
         isJitterBufferingRef.current = false;
         activeWebAudioRxStopRef.current = null;
-        // 800ms Acoustic Tail Guard so speaker room reflection completely decays before mic re-opens
-        rxCooldownUntilRef.current = Date.now() + 800;
-
-        if (
-          !remoteActiveTxRef.current ||
-          remoteActiveTxRef.current === lastSpeaker
-        ) {
+        if (!remoteActiveTxRef.current || remoteActiveTxRef.current === lastSpeaker) {
           remoteActiveTxRef.current = null;
-          channelLockOwnerRef.current = null;
-          setChannelLockOwner(null);
           setIncomingSpeaker((curr) => (curr === lastSpeaker ? null : curr));
         }
-
-        if (!isTransmittingRef.current && !isReceiverOffRef.current) {
-          playTacticalTone('end');
-        }
-
-        window.setTimeout(() => {
-          if (
-            !isTransmittingRef.current &&
-            !remoteActiveTxRef.current &&
-            !channelLockOwnerRef.current &&
-            !isRxQueuePlayingRef.current
-          ) {
-            if (voxPreAmpGainRef.current && audioCtxRef.current) {
-              try {
-                voxPreAmpGainRef.current.gain.setValueAtTime(
-                  1.65,
-                  audioCtxRef.current.currentTime
-                );
-              } catch {
-                voxPreAmpGainRef.current.gain.value = 1.65;
-              }
-            }
-            if (voxEnabledRef.current && mediaStreamRef.current) {
-              mediaStreamRef.current.getAudioTracks().forEach((track) => {
-                track.enabled = true;
-              });
-            }
-          }
-        }, 780);
       };
 
       const playNextSegmentInQueue = () => {
-        if (isTransmittingRef.current || isReceiverOffRef.current) {
-          rxAudioQueueRef.current = [];
-          isRxQueuePlayingRef.current = false;
-          isJitterBufferingRef.current = false;
-          return;
-        }
-
         const nextItem = rxAudioQueueRef.current.shift();
         if (!nextItem) {
-          finalizeQueueAndRestoreVox(senderCallsign);
+          finalizeQueue(senderCallsign);
           return;
         }
 
-        // Ensure any remaining item in the queue has already started pre-decoding in the background
         const upcomingItem = rxAudioQueueRef.current[0];
         if (upcomingItem && !upcomingItem.decodedBufferPromise) {
           const ctxForUpcoming = getOrCreateCompatibleAudioContext(audioCtxRef.current);
@@ -1905,9 +1641,7 @@ export default function App() {
 
         setIncomingSpeaker(nextItem.senderCallsign);
         lastRxSegmentStartTsRef.current = Date.now();
-        rxCooldownUntilRef.current = Date.now() + 2800;
 
-        // Smooth adaptive catch-up rate if multiple segments arrived in a burst so latency never accumulates
         const remainingQueueDepth = rxAudioQueueRef.current.length;
         const adaptivePlaybackRate =
           remainingQueueDepth >= 4 ? 1.06 : remainingQueueDepth >= 2 ? 1.03 : 1.0;
@@ -1918,37 +1652,28 @@ export default function App() {
           segmentEndedHandled = true;
           activeWebAudioRxStopRef.current = null;
           if (rxAudioQueueRef.current.length > 0) {
-            // Immediately play next pre-decoded queued segment with zero gap and no extra beep!
             playNextSegmentInQueue();
           } else {
-            // BANTALAN PENAMPUNG PAKET TERLAMBAT (LATE-PACKET JITTER CUSHION):
-            // Selama pengirim masih menahan tombol PTT (remoteActiveTxRef / channelLockOwnerRef aktif),
-            // tahan sesi RX hingga 650ms agar segmen ke-2, ke-3, dst. tidak pernah terputus!
             if (latePacketGraceTimerRef.current) {
               window.clearTimeout(latePacketGraceTimerRef.current);
             }
-            const isSenderStillTransmitting = Boolean(
-              remoteActiveTxRef.current || channelLockOwnerRef.current
-            );
-            const graceWaitMs = isSenderStillTransmitting ? 650 : 220;
             latePacketGraceTimerRef.current = window.setTimeout(() => {
               latePacketGraceTimerRef.current = null;
               if (rxAudioQueueRef.current.length > 0) {
                 playNextSegmentInQueue();
               } else {
-                finalizeQueueAndRestoreVox(nextItem.senderCallsign);
+                finalizeQueue(nextItem.senderCallsign);
               }
-            }, graceWaitMs);
+            }, 180);
           }
         };
 
+        const effectiveSpeakerGain =
+          commModeRef.current === 'PTT' && isTransmittingRef.current
+            ? 0
+            : rxGainBoostRef.current || 2.2;
+
         const playViaHtmlAudioWithGainFallback = () => {
-          if (isTransmittingRef.current || isReceiverOffRef.current) {
-            rxAudioQueueRef.current = [];
-            isRxQueuePlayingRef.current = false;
-            isJitterBufferingRef.current = false;
-            return;
-          }
           try {
             if (!reusableRxAudioRef.current) {
               const el = new Audio();
@@ -1959,24 +1684,19 @@ export default function App() {
             const audio = reusableRxAudioRef.current;
             audio.pause();
             audio.src = nextItem.base64Data;
-            audio.muted = false;
-            audio.volume = 1.0;
+            audio.muted = effectiveSpeakerGain === 0;
+            audio.volume = effectiveSpeakerGain === 0 ? 0 : 1.0;
             audio.playbackRate = adaptivePlaybackRate;
 
             const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
             if (ctx) {
               audioCtxRef.current = ctx;
-              ensureHtmlAudioElementGainBooster(
-                ctx,
-                audio,
-                rxGainBoostRef.current || 2.2
-              );
+              ensureHtmlAudioElementGainBooster(ctx, audio, effectiveSpeakerGain);
             }
 
             activeAudioElementRef.current = audio;
             audio.onended = onSegmentEnded;
             audio.onerror = onSegmentEnded;
-
             const playPromise = audio.play();
             if (playPromise !== undefined) {
               playPromise.catch(onSegmentEnded);
@@ -1987,12 +1707,6 @@ export default function App() {
         };
 
         (async () => {
-          if (isTransmittingRef.current || isReceiverOffRef.current) {
-            rxAudioQueueRef.current = [];
-            isRxQueuePlayingRef.current = false;
-            isJitterBufferingRef.current = false;
-            return;
-          }
           const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
           if (!ctx) {
             playViaHtmlAudioWithGainFallback();
@@ -2006,7 +1720,7 @@ export default function App() {
             ctx,
             nextItem.base64Data,
             onSegmentEnded,
-            rxGainBoostRef.current || 2.2,
+            effectiveSpeakerGain,
             preDecodedBuf,
             adaptivePlaybackRate
           );
@@ -2018,7 +1732,6 @@ export default function App() {
         })();
       };
 
-      // Jika sedang dalam masa tunggu paket terlambat (latePacketGraceTimerRef), segera lanjutkan pemutaran!
       if (latePacketGraceTimerRef.current) {
         window.clearTimeout(latePacketGraceTimerRef.current);
         latePacketGraceTimerRef.current = null;
@@ -2026,8 +1739,6 @@ export default function App() {
         return;
       }
 
-      // Jika antrean pemutar atau Adaptive Jitter Buffer sudah berjalan, biarkan mengalir mulus
-      // Namun jika segmen sebelumnya macet > 3000ms di browser HP, paksa lanjut ke segmen berikutnya agar suara tidak pernah hilang!
       if (isRxQueuePlayingRef.current || isJitterBufferingRef.current) {
         if (
           !isJitterBufferingRef.current &&
@@ -2039,13 +1750,10 @@ export default function App() {
         return;
       }
 
-      // ADAPTIVE JITTER BUFFER (100ms - 200ms) SEBELUM PEMUTARAN SUARA DIMULAI:
-      // Menahan paket pertama selama 100ms-200ms sebagai bantalan penampung (cushion)
-      // sambil mendekode AudioBuffer di latar belakang agar aliran suara mulus tanpa putus-putus!
+      // 60ms continuous jitter cushion before playback
       isRxQueuePlayingRef.current = true;
       isJitterBufferingRef.current = true;
       setIncomingSpeaker(senderCallsign);
-      playTacticalTone('rx');
 
       if (jitterBufferTimerRef.current) {
         window.clearTimeout(jitterBufferTimerRef.current);
@@ -2054,9 +1762,9 @@ export default function App() {
         jitterBufferTimerRef.current = null;
         isJitterBufferingRef.current = false;
         playNextSegmentInQueue();
-      }, adaptiveJitterBufferMs);
+      }, 60);
     },
-    [soundEnabled, myDeviceId, setVoxInputLevel, playTacticalTone]
+    [soundEnabled, myDeviceId]
   );
 
   const isDuplicateOrStaleAudioFrame = useCallback(
@@ -2089,64 +1797,40 @@ export default function App() {
     []
   );
 
-  // ZERO-DELAY BINARY PCM PLAYBACK (0x01):
-  // - Mode CONFERENCE: memutar multi-peer secara tumpang-tindih (overlapping playback) melalui AudioWorklet Ring Mixer (buffer 60-180ms adaptive) tanpa mengunci mic lokal.
-  // - Mode PTT: patuh half-duplex & anti-collision lock, pemutaran instan tanpa menunggu decode Base64/MediaRecorder.
+  // PEMUTARAN AUDIO RX DENGAN JITTER BUFFER KONTINU 60ms (0.06 detik):
+  // - Jalur RX / Speaker SELALU terbuka setiap saat (tidak pernah terkunci paket remote)
+  // - Pada mode PTT (HT): speaker dikecilkan (gain = 0) selama tombol PTT ditahan; kembali terbuka saat dilepas
+  // - Penjadwalan nextStartTime kontinu: jika nextStartTime < audioCtx.currentTime, reset ke currentTime + 0.06
   const handleIncomingBinaryAudioFrame = useCallback(
     (frame: BinaryAudioFramePayload) => {
       if (!soundEnabled) return;
-      if (frame.senderId === myDeviceId) return;
+      if (!frame.senderId || frame.senderId === myDeviceId) return;
       if (frame.channel !== channel) return;
       if (isDuplicateOrStaleAudioFrame(frame.senderId, frame.seq, 'RX')) {
         return;
       }
 
-      const isConference = commModeRef.current === 'CONFERENCE' || frame.isConferenceMode;
       const now = Date.now();
-
-      if (!isConference) {
-        if (frame.isPriorityOverride && isTransmittingRef.current && !isPriorityOverrideRef.current) {
-          forceStopLocalRecording(true);
-        }
-        if (isTransmittingRef.current || isReceiverOffRef.current) {
-          return;
-        }
-        const existingLock = channelLockOwnerRef.current;
-        if (
-          !frame.isPriorityOverride &&
-          existingLock &&
-          existingLock.senderId !== frame.senderId &&
-          now - existingLock.updatedAt < 12000
-        ) {
-          return;
-        }
-
-        const prevSender = channelLockOwnerRef.current?.senderId;
-        const lockObj: ChannelLockInfo = {
-          senderId: frame.senderId,
-          callsign: frame.callsign || 'UNIT',
-          startedAt:
-            prevSender === frame.senderId
-              ? channelLockOwnerRef.current?.startedAt || now
-              : now,
-          updatedAt: now,
-          isPriorityOverride: frame.isPriorityOverride,
-        };
-        channelLockOwnerRef.current = lockObj;
-        remoteActiveTxRef.current = frame.callsign || 'UNIT';
-        if (prevSender !== frame.senderId) {
-          setChannelLockOwner(lockObj);
-          setIncomingSpeaker(frame.callsign || 'UNIT');
-        }
-        rxCooldownUntilRef.current = now + 950;
-      } else {
-        // CONFERENCE FULL-DUPLEX: catat pembicara aktif tanpa mengunci atau memutus suara lain!
-        const label = frame.callsign || 'UNIT';
-        const hadSpeaker = conferenceSpeakerTimestampsRef.current.has(label);
-        conferenceSpeakerTimestampsRef.current.set(label, now);
+      const speakerLabel = frame.callsign || 'UNIT';
+      if (commModeRef.current === 'CONFERENCE' || frame.isConferenceMode) {
+        const hadSpeaker = conferenceSpeakerTimestampsRef.current.has(speakerLabel);
+        conferenceSpeakerTimestampsRef.current.set(speakerLabel, now);
         if (!hadSpeaker) {
           setConferenceActiveSpeakers(Array.from(conferenceSpeakerTimestampsRef.current.keys()));
         }
+      } else {
+        remoteActiveTxRef.current = speakerLabel;
+        setIncomingSpeaker((prev) => (prev === speakerLabel ? prev : speakerLabel));
+        const prevTimer = rxSpeakerClearTimersRef.current.get(frame.senderId);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const clearTimer = window.setTimeout(() => {
+          rxSpeakerClearTimersRef.current.delete(frame.senderId);
+          if (remoteActiveTxRef.current === speakerLabel) {
+            remoteActiveTxRef.current = null;
+          }
+          setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
+        }, 700);
+        rxSpeakerClearTimersRef.current.set(frame.senderId, clearTimer);
       }
 
       const targetRxKbps = opusBitrateKbpsRef.current || 20;
@@ -2160,138 +1844,50 @@ export default function App() {
         setLiveRxKbps(0);
       }, 700);
 
-      const rxNode = rxWorkletNodeRef.current;
-      if (rxNode) {
-        const ctx = audioCtxRef.current;
-        if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
-          ctx.resume().catch(() => {});
-        }
-        rxNode.port.postMessage(
-          {
-            type: 'PUSH_PCM_FRAME',
-            senderId: frame.senderId,
-            pcmBuffer: frame.pcmBuffer,
-            sampleRate: frame.sampleRate,
-            seq: frame.seq,
-          },
-          [frame.pcmBuffer]
-        );
-        return;
-      }
-
-      // Async init AudioWorklet mixer and play current frame immediately via jitter-buffered direct PCM fallback
-      void ensureRxWorkletMixerChain();
       try {
         const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
         if (!ctx) return;
         audioCtxRef.current = ctx;
+        if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+          ctx.resume().catch(() => {});
+        }
+
+        const rxBus = ensureRxPlaybackGraph();
+        syncRxSpeakerGain();
+
         const int16 = new Int16Array(frame.pcmBuffer);
         if (int16.length === 0) return;
-        const audioBuf = ctx.createBuffer(1, int16.length, frame.sampleRate);
+        const audioBuf = ctx.createBuffer(1, int16.length, frame.sampleRate || 16000);
         const out = audioBuf.getChannelData(0);
         for (let i = 0; i < int16.length; i++) {
           out[i] = int16[i] / 32768;
         }
+
+        // Jitter Buffer Kontinu 60ms (0.06 detik) agar paket tersambung mulus tanpa celah maupun menumpuk terlambat
+        const JITTER_BUFFER_SEC = 0.06;
+        let nextStartTime = rxNextStartTimeMapRef.current.get(frame.senderId) || 0;
+        if (nextStartTime < ctx.currentTime || nextStartTime > ctx.currentTime + 0.35) {
+          nextStartTime = ctx.currentTime + JITTER_BUFFER_SEC;
+        }
+
         const src = ctx.createBufferSource();
         src.buffer = audioBuf;
-        const gain = ctx.createGain();
-        const targetGain = Math.max(
-          0.4,
-          Math.min(2.6, (rxGainBoostRef.current || 2.2) * 0.65)
-        );
-        const prevNext =
-          directFallbackNextTimeMapRef.current.get(frame.senderId) || ctx.currentTime + 0.05;
-        const scheduledAt = Math.min(
-          Math.max(ctx.currentTime + 0.004, prevNext),
-          ctx.currentTime + 0.14
-        );
-        gain.gain.setValueAtTime(0.01, scheduledAt);
-        gain.gain.linearRampToValueAtTime(targetGain, scheduledAt + 0.003);
-        gain.gain.setValueAtTime(
-          targetGain,
-          scheduledAt + Math.max(0.004, audioBuf.duration - 0.003)
-        );
-        gain.gain.linearRampToValueAtTime(0.01, scheduledAt + audioBuf.duration);
+        src.connect(rxBus || ctx.destination);
+        src.start(nextStartTime);
 
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(scheduledAt);
-        directFallbackNextTimeMapRef.current.set(
-          frame.senderId,
-          scheduledAt + audioBuf.duration
-        );
+        rxNextStartTimeMapRef.current.set(frame.senderId, nextStartTime + audioBuf.duration);
       } catch {
-        // Ignore fallback audio error
+        // Ignore audio scheduling error
       }
     },
     [
       soundEnabled,
       myDeviceId,
       channel,
-      forceStopLocalRecording,
-      ensureRxWorkletMixerChain,
+      ensureRxPlaybackGraph,
+      syncRxSpeakerGain,
       isDuplicateOrStaleAudioFrame,
     ]
-  );
-
-  // Helper to check if an incoming transmission packet collides with an already-active channel lock holder
-  const isCollidingTransmissionPacket = useCallback(
-    (pkt: MeshPacket): boolean => {
-      if (commModeRef.current === 'CONFERENCE') return false;
-      if (pkt.channel !== channel) return false;
-      // PRIORITY OVERRIDE packets NEVER get blocked — they always preempt any active speaker!
-      if (
-        pkt.type === 'PRIORITY_OVERRIDE' ||
-        pkt.type === 'PRIORITY_OVERRIDE_END' ||
-        pkt.isPriorityOverride
-      ) {
-        return false;
-      }
-
-      const isTxPacket =
-        pkt.type === 'TX_START' ||
-        pkt.type === 'PTT_START' ||
-        pkt.type === 'CHANNEL_LOCK' ||
-        pkt.type === 'VOICE_CLIP';
-      if (!isTxPacket) return false;
-
-      const pktStartTs = pkt.lockStartedAt || pkt.timestamp || Date.now();
-
-      // 1. If THIS device has Priority Override active or started transmitting first, block colliding non-override packets
-      if (isPriorityOverrideRef.current) {
-        return true;
-      }
-      if (isTransmittingRef.current) {
-        const myStartTs = localTxStartedAtRef.current || 0;
-        const iStartedFirst =
-          myStartTs < pktStartTs ||
-          (myStartTs === pktStartTs && myDeviceId < pkt.senderId);
-        if (iStartedFirst) {
-          return true;
-        }
-      }
-
-      // 2. If ANOTHER client already holds the Channel Lock on this channel, reject any 2nd client's TX packets
-      const existingLock = channelLockOwnerRef.current;
-      if (
-        existingLock &&
-        existingLock.senderId !== pkt.senderId &&
-        Date.now() - existingLock.updatedAt < 12000
-      ) {
-        if (existingLock.isPriorityOverride) {
-          return true;
-        }
-        const ownerStartedFirst =
-          existingLock.startedAt <= pktStartTs ||
-          existingLock.senderId < pkt.senderId;
-        if (ownerStartedFirst) {
-          return true;
-        }
-      }
-
-      return false;
-    },
-    [channel, myDeviceId]
   );
 
   // Helper untuk memancarkan ulang paket yang tertahan di Store-and-Forward Outbox saat sinyal pulih (Graceful Degradation)
@@ -2361,7 +1957,6 @@ export default function App() {
 
       const binaryPacket = encodeBinaryAudioFrame({
         channel,
-        isPriorityOverride: isPriorityOverrideRef.current,
         isConferenceMode: commModeRef.current === 'CONFERENCE',
         sampleRate: frameSampleRate,
         seq: txBinarySeqRef.current,
@@ -2554,9 +2149,7 @@ export default function App() {
         !anyNetworkDelivered &&
         (fullPacket.type === 'VOICE_CLIP' ||
           fullPacket.type === 'CHAT_MSG' ||
-          fullPacket.type === 'COMM_MODE_SYNC' ||
-          fullPacket.type === 'CHANNEL_LOCK' ||
-          fullPacket.type === 'PRIORITY_OVERRIDE')
+          fullPacket.type === 'COMM_MODE_SYNC')
       ) {
         if (pendingOutboxQueueRef.current.length >= 16) {
           pendingOutboxQueueRef.current.shift();
@@ -2638,14 +2231,7 @@ export default function App() {
           if (decoded.kind === 'AUDIO') {
             const audioFrame = decoded.audio;
             binaryAudioHandlerRef.current(audioFrame);
-            const canRelay =
-              (localIp === '192.168.43.1' || role === 'MASTER') &&
-              (commModeRef.current === 'CONFERENCE' ||
-                audioFrame.isConferenceMode ||
-                audioFrame.isPriorityOverride ||
-                !channelLockOwnerRef.current ||
-                channelLockOwnerRef.current.senderId === audioFrame.senderId);
-            if (canRelay) {
+            if (localIp === '192.168.43.1' || role === 'MASTER') {
               peerConnectionsRef.current.forEach((otherConn, peerKey) => {
                 if (peerKey !== conn.peer && otherConn.open) {
                   try {
@@ -2674,9 +2260,7 @@ export default function App() {
               if (!incoming.peerNodeId && conn.peer) {
                 incoming.peerNodeId = conn.peer;
               }
-              const isBlockedCollision = isCollidingTransmissionPacket(incoming);
               packetHandlerRef.current(incoming);
-              if (isBlockedCollision) return;
               if (
                 incoming.type !== 'ANNOUNCE' &&
                 incoming.type !== 'PEER_LIST_SYNC' &&
@@ -2713,12 +2297,9 @@ export default function App() {
         if (!incoming.peerNodeId && conn.peer) {
           incoming.peerNodeId = conn.peer;
         }
-        // ANTI-COLLISION RELAY FILTER: Check collision BEFORE relaying so a 2nd colliding client never interrupts active channel speaker
-        const isBlockedCollision = isCollidingTransmissionPacket(incoming);
         packetHandlerRef.current(incoming);
-        if (isBlockedCollision) return;
 
-        // If this device is Master, relay non-colliding voice/control packets to other connected WebRTC & Offline LAN clients
+        // If this device is Master, relay voice/control packets to other connected WebRTC & Offline LAN clients
         if (
           incoming.type !== 'ANNOUNCE' &&
           incoming.type !== 'PEER_LIST_SYNC' &&
@@ -2757,7 +2338,7 @@ export default function App() {
       conn.on('close', handleDisconnect);
       conn.on('error', handleDisconnect);
     },
-    [localIp, role, isCollidingTransmissionPacket]
+    [localIp, role]
   );
 
   // Prepare a fresh Offline Hotspot WebRTC Offer on HP MASTER (0% internet required, iceServers: [])
@@ -2813,13 +2394,7 @@ export default function App() {
             if (decoded.kind === 'AUDIO') {
               const audioFrame = decoded.audio;
               binaryAudioHandlerRef.current(audioFrame);
-              const canRelay =
-                (localIp === '192.168.43.1' || role === 'MASTER') &&
-                (commModeRef.current === 'CONFERENCE' ||
-                  audioFrame.isConferenceMode ||
-                  audioFrame.isPriorityOverride ||
-                  !channelLockOwnerRef.current ||
-                  channelLockOwnerRef.current.senderId === audioFrame.senderId);
+              const canRelay = localIp === '192.168.43.1' || role === 'MASTER';
               if (canRelay && !isDuplicateOrStaleAudioFrame(audioFrame.senderId, audioFrame.seq, 'RELAY')) {
                 const relayedPeers = new Set<string>();
                 offlineRtcAudioChannelsRef.current.forEach((otherDc, otherKey) => {
@@ -2858,9 +2433,7 @@ export default function App() {
             if (decoded.kind === 'CONTROL') {
               const incoming = JSON.parse(decoded.jsonText) as MeshPacket;
               if (!incoming) return;
-              const isBlockedCollision = isCollidingTransmissionPacket(incoming);
               packetHandlerRef.current(incoming);
-              if (isBlockedCollision) return;
               if (
                 incoming.type !== 'PEER_LIST_SYNC' &&
                 (localIp === '192.168.43.1' || role === 'MASTER')
@@ -2890,12 +2463,9 @@ export default function App() {
 
           const incoming = JSON.parse(String(ev.data)) as MeshPacket;
           if (!incoming) return;
-          // ANTI-COLLISION RELAY FILTER: Do not relay colliding TX/VOICE packets from a 2nd client while channel is locked
-          const isBlockedCollision = isCollidingTransmissionPacket(incoming);
           packetHandlerRef.current(incoming);
-          if (isBlockedCollision) return;
 
-          // Master Star-Mesh Relay: forward ANNOUNCE, voice & floor control to all other Offline Hotspot & WebRTC clients
+          // Master Star-Mesh Relay: forward ANNOUNCE, voice & status to all other Offline Hotspot & WebRTC clients
           if (
             incoming.type !== 'PEER_LIST_SYNC' &&
             (localIp === '192.168.43.1' || role === 'MASTER')
@@ -3013,11 +2583,9 @@ export default function App() {
           const next = prev.filter((m) => m.id !== pkt.senderId);
           return next.length === prev.length ? prev : next;
         });
-        if (channelLockOwnerRef.current?.senderId === pkt.senderId) {
-          channelLockOwnerRef.current = null;
-          setChannelLockOwner(null);
+        if (remoteActiveTxRef.current === pkt.callsign) {
           remoteActiveTxRef.current = null;
-          setIncomingSpeaker(null);
+          setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
         }
         return;
       }
@@ -3219,314 +2787,43 @@ export default function App() {
         return;
       }
 
-      // CHANNEL LOCKOUT / ANTI-COLLISION HANDLER OVER WEBSOCKET, WEBRTC & MESH
-      if (pkt.type === 'CHANNEL_BUSY') {
+      if (pkt.type === 'TX_START' || pkt.type === 'PTT_START') {
         if (commModeRef.current === 'CONFERENCE') return;
-        // Another peer already holds the channel lock -> if we were transmitting and started later, abort immediately!
-        const ownerId = pkt.lockOwnerId || pkt.senderId;
-        const ownerCallsign = pkt.lockOwnerCallsign || pkt.callsign;
-        const ownerStartTs = pkt.lockStartedAt || pkt.timestamp;
-        if (ownerId !== myDeviceId) {
-          if (isTransmittingRef.current) {
-            const myStartTs = localTxStartedAtRef.current || Date.now();
-            if (ownerStartTs <= myStartTs) {
-              forceStopLocalRecording(true);
-              setCollisionBlockedNotice(
-                `ANTI-COLLISION: SALURAN DIKUNCI OLEH ${ownerCallsign}`
-              );
-              window.setTimeout(() => setCollisionBlockedNotice(null), 2200);
-            }
+        const speakerLabel = pkt.callsign;
+        const isNewSpeaker = remoteActiveTxRef.current !== speakerLabel;
+        remoteActiveTxRef.current = speakerLabel;
+        setIncomingSpeaker(speakerLabel);
+
+        const prevTimer = rxSpeakerClearTimersRef.current.get(pkt.senderId);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const clearTimer = window.setTimeout(() => {
+          rxSpeakerClearTimersRef.current.delete(pkt.senderId);
+          if (remoteActiveTxRef.current === speakerLabel) {
+            remoteActiveTxRef.current = null;
           }
-          const lockObj: ChannelLockInfo = {
-            senderId: ownerId,
-            callsign: ownerCallsign,
-            startedAt: ownerStartTs,
-            updatedAt: Date.now(),
-          };
-          channelLockOwnerRef.current = lockObj;
-          setChannelLockOwner(lockObj);
-          remoteActiveTxRef.current = ownerCallsign;
-          setIncomingSpeaker(ownerCallsign);
-        }
-        return;
-      }
+          setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
+        }, 3500);
+        rxSpeakerClearTimersRef.current.set(pkt.senderId, clearTimer);
 
-      if (pkt.type === 'PRIORITY_OVERRIDE') {
-        const now = Date.now();
-        const existingLock = channelLockOwnerRef.current;
-        const isSameOverrideSpeaker =
-          existingLock &&
-          existingLock.senderId === pkt.senderId &&
-          existingLock.isPriorityOverride;
-
-        // TOMBOL OVERRIDE DARI REKAN: Hentikan transmisi lokal seketika tanpa syarat!
-        if (isPriorityOverrideRef.current) {
-          isPriorityOverrideRef.current = false;
-          setIsPriorityOverride(false);
-        }
-        if (isTransmittingRef.current) {
-          forceStopLocalRecording(true);
-        }
-
-        // Jika sebelumnya sedang memutar suara dari pembicara LAIN, hentikan suara pembicara lama seketika
-        if (existingLock && existingLock.senderId !== pkt.senderId) {
-          rxAudioQueueRef.current = [];
-          isJitterBufferingRef.current = false;
-          if (jitterBufferTimerRef.current) {
-            window.clearTimeout(jitterBufferTimerRef.current);
-            jitterBufferTimerRef.current = null;
-          }
-          if (activeWebAudioRxStopRef.current) {
-            try {
-              activeWebAudioRxStopRef.current();
-            } catch {
-              // Ignore
-            }
-            activeWebAudioRxStopRef.current = null;
-          }
-          if (activeAudioElementRef.current) {
-            try {
-              activeAudioElementRef.current.pause();
-            } catch {
-              // Ignore
-            }
-            activeAudioElementRef.current = null;
-          }
-          isRxQueuePlayingRef.current = false;
-        }
-
-        const lockObj: ChannelLockInfo = {
-          senderId: pkt.senderId,
-          callsign: pkt.callsign,
-          startedAt: isSameOverrideSpeaker
-            ? existingLock.startedAt
-            : pkt.lockStartedAt || now,
-          updatedAt: now,
-          isPriorityOverride: true,
-        };
-        channelLockOwnerRef.current = lockObj;
-        remoteActiveTxRef.current = pkt.callsign;
-
-        // Hanya tampilkan notifikasi & bunyikan beep saat OVERRIDE baru pertama kali diambil alih,
-        // BUKAN setiap heartbeat 1.8 detik agar aliran suara OVERRIDE tidak terputus-putus!
-        if (!isSameOverrideSpeaker) {
-          setChannelLockOwner(lockObj);
-          setIncomingSpeaker(pkt.callsign);
-          setCollisionBlockedNotice(
-            `PRIORITAS OVERRIDE: TRANSMISI DIAMBIL ALIH OLEH ${pkt.callsign}`
-          );
-          window.setTimeout(() => setCollisionBlockedNotice(null), 2600);
+        if (isNewSpeaker) {
           playTacticalTone('rx');
         }
-        return;
-      }
-
-      if (pkt.type === 'PRIORITY_OVERRIDE_END') {
-        if (
-          channelLockOwnerRef.current &&
-          channelLockOwnerRef.current.senderId === pkt.senderId
-        ) {
-          channelLockOwnerRef.current = null;
-          setChannelLockOwner(null);
-          remoteActiveTxRef.current = null;
-          setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
-        }
-        return;
-      }
-
-      if (
-        pkt.type === 'TX_START' ||
-        pkt.type === 'PTT_START' ||
-        pkt.type === 'CHANNEL_LOCK'
-      ) {
+      } else if (pkt.type === 'TX_STOP' || pkt.type === 'PTT_END') {
         if (commModeRef.current === 'CONFERENCE') return;
-        const now = Date.now();
-        const incomingStartTs = pkt.lockStartedAt || pkt.timestamp || now;
-        const existingLock = channelLockOwnerRef.current;
-
-        // 0. Jika paket masuk memiliki flag PRIORITY OVERRIDE, langsung hentikan transmisi lokal seketika!
-        if (pkt.isPriorityOverride) {
-          if (isPriorityOverrideRef.current) {
-            isPriorityOverrideRef.current = false;
-            setIsPriorityOverride(false);
-          }
-          if (isTransmittingRef.current) {
-            forceStopLocalRecording(true);
-            setCollisionBlockedNotice(
-              `PRIORITAS OVERRIDE: TRANSMISI DIHENTIKAN OLEH ${pkt.callsign}`
-            );
-            window.setTimeout(() => setCollisionBlockedNotice(null), 2500);
-          }
-        } else {
-          // Jika perangkat kita sedang mengaktifkan OVERRIDE, tolak semua perebutan saluran dari klien biasa
-          if (isPriorityOverrideRef.current) {
-            broadcastMeshPacket({
-              type: 'PRIORITY_OVERRIDE',
-              isPriorityOverride: true,
-              lockOwnerId: myDeviceId,
-              lockOwnerCallsign: myCallsign,
-              lockStartedAt: localTxStartedAtRef.current || now,
-            });
-            return;
-          }
-
-          // 1. Check if ANOTHER peer already holds the Channel Lock (First-Speaker-Wins or Priority Override)
-          if (
-            existingLock &&
-            existingLock.senderId !== pkt.senderId &&
-            now - existingLock.updatedAt < 12000
-          ) {
-            const existingStartedFirst =
-              existingLock.isPriorityOverride ||
-              existingLock.startedAt <= incomingStartTs ||
-              existingLock.senderId < pkt.senderId;
-            if (existingStartedFirst) {
-              broadcastMeshPacket({
-                type: 'CHANNEL_BUSY',
-                lockOwnerId: existingLock.senderId,
-                lockOwnerCallsign: existingLock.callsign,
-                lockStartedAt: existingLock.startedAt,
-                isPriorityOverride: existingLock.isPriorityOverride,
-              });
-              return;
-            }
-          }
-
-          // 2. Check if THIS device is currently transmitting (Simultaneous TX Race Condition)
-          if (isTransmittingRef.current) {
-            const myStartTs = localTxStartedAtRef.current || now;
-            const iStartedFirst =
-              myStartTs < incomingStartTs ||
-              (myStartTs === incomingStartTs && myDeviceId < pkt.senderId);
-
-            if (iStartedFirst) {
-              broadcastMeshPacket({
-                type: 'CHANNEL_BUSY',
-                lockOwnerId: myDeviceId,
-                lockOwnerCallsign: myCallsign,
-                lockStartedAt: myStartTs,
-              });
-              return;
-            } else {
-              forceStopLocalRecording(true);
-              setCollisionBlockedNotice(
-                `ANTI-COLLISION: ${pkt.callsign} LEBIH DULU MENGUNCI SALURAN`
-              );
-              window.setTimeout(() => setCollisionBlockedNotice(null), 2200);
-            }
-          }
-        }
-
-        // 3. Grant / Refresh Channel Lockout for the active transmitting peer
-        const isNewLockOwner =
-          !existingLock || existingLock.senderId !== pkt.senderId;
-        const lockObj: ChannelLockInfo = {
-          senderId: pkt.senderId,
-          callsign: pkt.callsign,
-          startedAt:
-            existingLock?.senderId === pkt.senderId
-              ? existingLock.startedAt
-              : incomingStartTs,
-          updatedAt: now,
-          isPriorityOverride:
-            pkt.isPriorityOverride || existingLock?.isPriorityOverride,
-        };
-        channelLockOwnerRef.current = lockObj;
-        setChannelLockOwner(lockObj);
-        remoteActiveTxRef.current = pkt.callsign;
-        setIncomingSpeaker(pkt.callsign);
-
-        // Immediately lock out local VOX & mute hardware mic track + pre-amp so nearby/same device speaker never feedbacks!
-        voxVoiceFramesRef.current = 0;
-        voiceOnsetStartTimeRef.current = 0;
-        setVoxInputLevel(0);
-        rxCooldownUntilRef.current = now + 2800;
-        if (voxPreAmpGainRef.current && audioCtxRef.current) {
-          try {
-            voxPreAmpGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
-          } catch {
-            voxPreAmpGainRef.current.gain.value = 0;
-          }
-        }
-        if (mediaStreamRef.current) {
-          mediaStreamRef.current.getAudioTracks().forEach((track) => {
-            track.enabled = false;
-          });
-        }
-
-        if (isNewLockOwner && pkt.type !== 'CHANNEL_LOCK') {
-          playTacticalTone('rx');
-        }
-      } else if (
-        pkt.type === 'TX_STOP' ||
-        pkt.type === 'PTT_END' ||
-        pkt.type === 'CHANNEL_UNLOCK'
-      ) {
-        if (commModeRef.current === 'CONFERENCE') return;
-        // Ignore unlock packets from peers who do not hold the current channel lock
-        if (
-          channelLockOwnerRef.current &&
-          channelLockOwnerRef.current.senderId !== pkt.senderId
-        ) {
-          return;
+        const prevTimer = rxSpeakerClearTimersRef.current.get(pkt.senderId);
+        if (prevTimer) {
+          window.clearTimeout(prevTimer);
+          rxSpeakerClearTimersRef.current.delete(pkt.senderId);
         }
         if (remoteActiveTxRef.current === pkt.callsign) {
           remoteActiveTxRef.current = null;
         }
-        // Keep 650ms anti-feedback guard so nearby phones' VOX won't trigger on speaker decay
-        rxCooldownUntilRef.current = Date.now() + 650;
-        if (!isRxQueuePlayingRef.current) {
-          channelLockOwnerRef.current = null;
-          setChannelLockOwner(null);
-          setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
-          window.setTimeout(() => {
-            if (
-              voxEnabledRef.current &&
-              !isTransmittingRef.current &&
-              !remoteActiveTxRef.current &&
-              !channelLockOwnerRef.current &&
-              !isRxQueuePlayingRef.current &&
-              mediaStreamRef.current
-            ) {
-              mediaStreamRef.current.getAudioTracks().forEach((track) => {
-                track.enabled = true;
-              });
-            }
-          }, 580);
-        }
+        setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
       } else if (
         pkt.type === 'VOICE_CLIP' &&
         (pkt.encryptedAudio || pkt.audioBase64)
       ) {
-        // 0. If incoming VOICE_CLIP has Priority Override, immediately abort any local transmission so priority speaker is heard!
-        if (
-          commModeRef.current !== 'CONFERENCE' &&
-          pkt.isPriorityOverride &&
-          isTransmittingRef.current &&
-          !isPriorityOverrideRef.current
-        ) {
-          forceStopLocalRecording(true);
-        }
-        // 1. STRICT ANTI-ECHO: While local PTT/VOX is open in Half-Duplex PTT mode, drop incoming voice playback
-        if (
-          commModeRef.current !== 'CONFERENCE' &&
-          (isTransmittingRef.current || isReceiverOffRef.current)
-        ) {
-          return;
-        }
-        // 2. STRICT ANTI-COLLISION: If another client holds the Channel Lock (only in PTT mode)
-        const existingLock = channelLockOwnerRef.current;
-        if (
-          commModeRef.current !== 'CONFERENCE' &&
-          !pkt.isPriorityOverride &&
-          existingLock &&
-          existingLock.senderId !== pkt.senderId &&
-          Date.now() - existingLock.updatedAt < 12000
-        ) {
-          return;
-        }
-
-        // 3. REAL-TIME END-TO-END AES-256-GCM DECRYPTION (Web Crypto API crypto.subtle.decrypt — 100% lokal)
+        // Jalur RX selalu terbuka setiap saat tanpa penguncian saluran dari pihak mana pun
         if (pkt.encryptedAudio && pkt.audioCiphertext && pkt.aesIv) {
           decryptAudioPayloadAesGcm(
             pkt.audioCiphertext,
@@ -3534,7 +2831,6 @@ export default function App() {
             activePasscodeRef.current || PASSCODE_HARIAN
           ).then((decryptedBase64) => {
             if (!decryptedBase64) return;
-            if (isTransmittingRef.current || isReceiverOffRef.current) return;
             setE2eDecryptedRxCount((c) => c + 1);
             const approxRxKbps = Math.max(
               8,
@@ -3548,23 +2844,13 @@ export default function App() {
             if (rxKbpsResetTimerRef.current) window.clearTimeout(rxKbpsResetTimerRef.current);
             rxKbpsResetTimerRef.current = window.setTimeout(() => setLiveRxKbps(0), 1400);
             setLastAesIvPreview(`RX-GCM IV:${pkt.aesIv?.slice(0, 8)}…`);
-            playIncomingAudioBase64(
-              decryptedBase64,
-              pkt.callsign,
-              pkt.senderId,
-              Boolean(pkt.isPriorityOverride)
-            );
+            playIncomingAudioBase64(decryptedBase64, pkt.callsign, pkt.senderId);
           });
         } else if (pkt.audioBase64) {
           setLiveRxKbps(opusBitrateKbpsRef.current);
           if (rxKbpsResetTimerRef.current) window.clearTimeout(rxKbpsResetTimerRef.current);
           rxKbpsResetTimerRef.current = window.setTimeout(() => setLiveRxKbps(0), 1400);
-          playIncomingAudioBase64(
-            pkt.audioBase64,
-            pkt.callsign,
-            pkt.senderId,
-            Boolean(pkt.isPriorityOverride)
-          );
+          playIncomingAudioBase64(pkt.audioBase64, pkt.callsign, pkt.senderId);
         }
       } else if (pkt.type === 'PING') {
         broadcastMeshPacket({ type: 'PONG' });
@@ -3582,7 +2868,6 @@ export default function App() {
       role,
       pingMs,
       myCallsign,
-      forceStopLocalRecording,
       playIncomingAudioBase64,
       playTacticalTone,
       broadcastMeshPacket,
@@ -3699,9 +2984,10 @@ export default function App() {
       setOfflineSignalingMessage('OFFLINE LAN • AUTO P2P (UDP BROADCAST MESH)');
       setPingMs(12);
       setPingDelta(1);
-      void ensureRxWorkletMixerChain();
+      ensureRxPlaybackGraph();
+      syncRxSpeakerGain();
 
-      // Ambil IP Wi-Fi lokal secara pasif untuk informasi tampilan saja (bukan syarat koneksi)
+      // Ambil IP Wi-Fi lokal untuk filter anti-pantul & informasi tampilan pasif
       (async () => {
         try {
           const nativeLanIp =
@@ -3709,6 +2995,7 @@ export default function App() {
           const detectedIp = nativeLanIp || (await detectLocalHotspotIpWebRTC());
           if (!isCancelled && detectedIp) {
             detectedLanIpRef.current = detectedIp;
+            udpMeshService.registerSelfIp(detectedIp);
             setLocalIp((prev) => (prev === detectedIp ? prev : detectedIp));
           }
         } catch {
@@ -3757,6 +3044,12 @@ export default function App() {
         onAudioPacket: (event) => {
           if (isCancelled) return;
           if (event.channelNumber !== channelRef.current) return;
+          if (
+            event.senderId === myDeviceId ||
+            (detectedLanIpRef.current && event.senderIp === detectedLanIpRef.current)
+          ) {
+            return;
+          }
 
           udpRxSeqRef.current = (udpRxSeqRef.current + 1) >>> 0;
           memberLastSeenMapRef.current.set(event.senderId, Date.now());
@@ -3767,18 +3060,17 @@ export default function App() {
           }
           const silenceTimer = window.setTimeout(() => {
             rxSilenceTimers.delete(event.senderId);
-            if (channelLockOwnerRef.current?.senderId === event.senderId) {
-              channelLockOwnerRef.current = null;
-              setChannelLockOwner(null);
+            if (remoteActiveTxRef.current === event.senderCallsign) {
               remoteActiveTxRef.current = null;
-              setIncomingSpeaker(null);
             }
+            setIncomingSpeaker((curr) =>
+              curr === event.senderCallsign ? null : curr
+            );
           }, 800);
           rxSilenceTimers.set(event.senderId, silenceTimer);
 
           binaryAudioHandlerRef.current({
             channel: event.channelNumber,
-            isPriorityOverride: false,
             isConferenceMode: commModeRef.current === 'CONFERENCE',
             sampleRate: 16000,
             seq: udpRxSeqRef.current,
@@ -4097,15 +3389,6 @@ export default function App() {
       flushPendingOutboxPackets();
 
       const now = Date.now();
-      if (
-        channelLockOwnerRef.current &&
-        now - channelLockOwnerRef.current.updatedAt > 14000
-      ) {
-        channelLockOwnerRef.current = null;
-        setChannelLockOwner(null);
-        remoteActiveTxRef.current = null;
-        setIncomingSpeaker(null);
-      }
       const anyOfflineDcOpen = Array.from(offlineRtcChannelsRef.current.values()).some(
         (dc) => dc.readyState === 'open'
       );
@@ -4165,7 +3448,6 @@ export default function App() {
     offlineReconnectNonce,
     discoveredMasterIp,
     manualMasterIp,
-    isCollidingTransmissionPacket,
     flushPendingOutboxPackets,
   ]);
 
@@ -4193,23 +3475,11 @@ export default function App() {
   const isMasterDevice = role === 'MASTER';
   const permanentRoleLabel = isMasterDevice ? 'HP MASTER' : 'CLIENT';
 
-  // Reset channel lock state when switching channels
+  // Reset visual speaker indicator when switching channels
   useEffect(() => {
-    channelLockOwnerRef.current = null;
-    setChannelLockOwner(null);
     remoteActiveTxRef.current = null;
     setIncomingSpeaker(null);
   }, [channel]);
-
-  // UNIVERSAL CHANNEL LOCKOUT / ANTI-COLLISION (BYPASSED WHEN LOCAL PRIORITY OVERRIDE IS ACTIVE):
-  const activeLockSpeaker = isPriorityOverride
-    ? null
-    : incomingSpeaker ||
-      (channelLockOwner && channelLockOwner.senderId !== myDeviceId
-        ? channelLockOwner.callsign
-        : null);
-  const isPttLocked =
-    commMode !== 'CONFERENCE' && Boolean(activeLockSpeaker) && !isPriorityOverride;
 
   // Initialize Web Audio API Graph (AudioContext -> MediaStreamSource -> Vocal Bandpass Filter -> AnalyserNode)
   // Compatible with Safari (iOS), Chrome (Android), and HarmonyOS, with multi-tier getUserMedia fallbacks
@@ -4357,7 +3627,8 @@ export default function App() {
     if (ctx) {
       audioCtxRef.current = ctx;
       await unlockMobileAudioSession(ctx, reusableRxAudioRef.current);
-      void ensureRxWorkletMixerChain();
+      ensureRxPlaybackGraph();
+      syncRxSpeakerGain();
       if (keepAliveEnabledRef.current) {
         if (!keepAliveSessionRef.current) {
           keepAliveSessionRef.current = createSilentKeepAliveController();
@@ -4372,7 +3643,7 @@ export default function App() {
       setMicErrorNotice(null);
       playTacticalTone('start');
     }
-  }, [ensureWebAudioVoxGraph, ensureRxWorkletMixerChain, playTacticalTone]);
+  }, [ensureWebAudioVoxGraph, ensureRxPlaybackGraph, syncRxSpeakerGain, playTacticalTone]);
 
   // Monitor perubahan status izin mikrofon (Permissions API) & pergantian perangkat audio (TWS Bluetooth)
   // Saat izin diberikan oleh pengguna di Safari/Chrome, sistem otomatis mengaktifkan Web Audio VOX & Keep-Alive!
@@ -4693,28 +3964,17 @@ export default function App() {
   // Helper untuk mengenkripsi (AES-256-GCM via Web Crypto API) & mengirim Blob rekaman suara ke jaringan
   const dispatchRecordedVoiceBlob = useCallback(
     (blob: Blob) => {
-      // PERBAIKAN KRITIS: Selama PTT masih aktif mentransmisikan suara (isTransmittingRef.current === true),
-      // JANGAN PERNAH mematikan track mikrofon! Mematikan track di sini menyebabkan suara hilang setelah 1 detik!
       if (mediaStreamRef.current) {
         if (isTransmittingRef.current) {
           mediaStreamRef.current.getAudioTracks().forEach((track) => {
             if (!track.enabled) track.enabled = true;
           });
         } else {
-          const keepOpenForVox =
-            voxEnabledRef.current &&
-            !remoteActiveTxRef.current &&
-            !channelLockOwnerRef.current;
+          const keepOpenForVox = voxEnabledRef.current;
           mediaStreamRef.current.getAudioTracks().forEach((track) => {
             track.enabled = keepOpenForVox;
           });
         }
-      }
-
-      // If this recording was aborted due to Anti-Collision, discard the audio clip so it never collides!
-      if (abortDiscardRecordingRef.current) {
-        abortDiscardRecordingRef.current = false;
-        return;
       }
 
       if (blob.size > 200) {
@@ -4743,10 +4003,6 @@ export default function App() {
                 aesIv: encrypted.ivBase64,
                 cipherAlgo: 'AES-256-GCM',
                 mimeType: blob.type || 'audio/wav',
-                lockOwnerId: myDeviceId,
-                lockOwnerCallsign: myCallsign,
-                lockStartedAt: localTxStartedAtRef.current,
-                isPriorityOverride: isPriorityOverrideRef.current,
               });
             } else {
               // Fallback hanya jika environment tidak mendukung SubtleCrypto
@@ -4754,17 +4010,11 @@ export default function App() {
                 type: 'VOICE_CLIP',
                 audioBase64: base64Audio,
                 mimeType: blob.type || 'audio/wav',
-                lockOwnerId: myDeviceId,
-                lockOwnerCallsign: myCallsign,
-                lockStartedAt: localTxStartedAtRef.current,
-                isPriorityOverride: isPriorityOverrideRef.current,
               });
             }
 
-            // Only if user explicitly enabled Echo Test Mode in Settings (and PTT is already closed / RX ON)
             if (
               !isTransmittingRef.current &&
-              !isReceiverOffRef.current &&
               echoTestMode &&
               membersRef.current.length === 0
             ) {
@@ -4777,7 +4027,7 @@ export default function App() {
         reader.readAsDataURL(blob);
       }
     },
-    [broadcastMeshPacket, myDeviceId, myCallsign, echoTestMode, playIncomingAudioBase64]
+    [broadcastMeshPacket, myCallsign, echoTestMode, playIncomingAudioBase64]
   );
 
   const conferenceGateActiveRef = useRef<boolean>(false);
@@ -4816,119 +4066,25 @@ export default function App() {
     [chatInput, myCallsign, myDeviceId, channel, broadcastMeshPacket]
   );
 
-  // onStartTransmit (Dipanggil oleh PTT, VOX PTT, Mute/Unmute Conference, atau OVERRIDE)
+  // onStartTransmit (Dipanggil oleh tombol PTT Press & Hold, VOX PTT, atau Toggle Mic Conference)
   const onStartTransmit = useCallback(
-    async (triggerSource: 'VOX' | 'MANUAL' | 'OVERRIDE' = 'MANUAL') => {
+    async (triggerSource: 'VOX' | 'MANUAL' = 'MANUAL') => {
       if (isTransmittingRef.current) return;
 
       const isConference = commModeRef.current === 'CONFERENCE';
-      const isOverrideMode =
-        triggerSource === 'OVERRIDE' || isPriorityOverrideRef.current;
-
-      // 0. CHANNEL LOCKOUT / ANTI-COLLISION CHECK (Hanya berlaku di mode PTT Half-Duplex & non-Override):
-      const now = Date.now();
-      const existingLock = channelLockOwnerRef.current;
-      const isChannelLockedByOther =
-        !isConference &&
-        !isOverrideMode &&
-        (Boolean(remoteActiveTxRef.current) ||
-          Boolean(
-            existingLock &&
-              existingLock.senderId !== myDeviceId &&
-              now - existingLock.updatedAt < 12000
-          ) ||
-          Boolean(isRxQueuePlayingRef.current) ||
-          Boolean(
-            activeAudioElementRef.current &&
-              !activeAudioElementRef.current.paused &&
-              !activeAudioElementRef.current.ended
-          ) ||
-          Boolean(activeWebAudioRxStopRef.current) ||
-          (triggerSource === 'VOX' && now < rxCooldownUntilRef.current));
-
-      if (!isConference && !isOverrideMode && (isChannelLockedByOther || isPttLocked)) {
-        voxVoiceFramesRef.current = 0;
-        setVoxInputLevel(0);
-        if (triggerSource === 'MANUAL') {
-          const holder =
-            existingLock?.callsign || remoteActiveTxRef.current || 'REKAN';
-          setCollisionBlockedNotice(
-            `ANTI-COLLISION: SALURAN SEDANG DIGUNAKAN OLEH ${holder}`
-          );
-          window.setTimeout(() => setCollisionBlockedNotice(null), 2000);
-        }
-        return;
-      }
-
-      // 1. Half-Duplex PTT: Matikan Receiver SEBELUM TX. Full-Duplex Conference: pertahankan Receiver AKTIF!
-      if (!isConference) {
-        muteAndDisableReceiver();
-      } else {
-        isReceiverOffRef.current = false;
-        void ensureRxWorkletMixerChain().then((node) => {
-          if (node) {
-            try {
-              node.port.postMessage({ type: 'SET_MUTED', muted: false });
-            } catch {
-              // Ignore
-            }
-          }
-        });
-      }
-
       const txStartTs = Date.now();
-      localTxStartedAtRef.current = txStartTs;
-      abortDiscardRecordingRef.current = false;
-      channelLockOwnerRef.current = null;
-      setChannelLockOwner(null);
-      remoteActiveTxRef.current = null;
-      setIncomingSpeaker(null);
       setIsTransmitting(true);
       isTransmittingRef.current = true;
       isVoxTriggeredTxRef.current = !isConference && triggerSource === 'VOX';
       lastVoiceActiveTimeRef.current = txStartTs;
       conferenceVoiceHangUntilRef.current = 0;
 
-      // 2. Penguncian saluran hanya dijalankan di mode PTT Half-Duplex (di mode CONFERENCE bebas saling bicara)
+      // Jalur RX selalu terbuka setiap saat; di mode PTT (HT), gain speaker dikecilkan ke 0 selama tombol ditahan (half-duplex bersih)
+      ensureRxPlaybackGraph();
+      syncRxSpeakerGain(!isConference);
+
       if (!isConference) {
-        if (isOverrideMode) {
-          broadcastMeshPacket({
-            type: 'PRIORITY_OVERRIDE',
-            isPriorityOverride: true,
-            lockOwnerId: myDeviceId,
-            lockOwnerCallsign: myCallsign,
-            lockStartedAt: txStartTs,
-          });
-        }
-
-        broadcastMeshPacket({
-          type: 'CHANNEL_LOCK',
-          lockOwnerId: myDeviceId,
-          lockOwnerCallsign: myCallsign,
-          lockStartedAt: txStartTs,
-          isPriorityOverride: isOverrideMode,
-        });
-        broadcastMeshPacket({
-          type: 'TX_START',
-          lockOwnerId: myDeviceId,
-          lockOwnerCallsign: myCallsign,
-          lockStartedAt: txStartTs,
-          isPriorityOverride: isOverrideMode,
-        });
-
-        if (txLockHeartbeatRef.current) {
-          window.clearInterval(txLockHeartbeatRef.current);
-        }
-        txLockHeartbeatRef.current = window.setInterval(() => {
-          if (!isTransmittingRef.current || commModeRef.current === 'CONFERENCE') return;
-          broadcastMeshPacket({
-            type: isPriorityOverrideRef.current ? 'PRIORITY_OVERRIDE' : 'CHANNEL_LOCK',
-            lockOwnerId: myDeviceId,
-            lockOwnerCallsign: myCallsign,
-            lockStartedAt: localTxStartedAtRef.current,
-            isPriorityOverride: isPriorityOverrideRef.current,
-          });
-        }, 1800);
+        broadcastMeshPacket({ type: 'TX_START' });
       }
 
       try {
@@ -4974,9 +4130,8 @@ export default function App() {
           }
 
           // ===================================================================
-          // MESIN AUDIOWORKLET ULTRA-RENDAH LATENSI (NEAR-ZERO LATENCY 20ms BINARY)
-          // Memotong suara per 20ms (320 sampel @ 16kHz) & mengirim frame biner 0x01 murni
-          // tanpa antrean MediaRecorder/Base64 + VOX Activity Gate otomatis saat CONFERENCE!
+          // MESIN AUDIOWORKLET STABIL 16kHz MONO 40ms (640 SAMPEL PER FRAME)
+          // Mengurangi beban jembatan AndroidUDP agar suara bersih, mulus, dan stabil di Wi-Fi
           // ===================================================================
           let startedWorkletTx = false;
           if (micSourceRef.current) {
@@ -4999,7 +4154,11 @@ export default function App() {
 
                 txNode.port.onmessage = (ev) => {
                   const payload = ev.data;
-                  if (!payload || payload.type !== 'AUDIO_FRAME_20MS' || !isTransmittingRef.current) {
+                  if (
+                    !payload ||
+                    (payload.type !== 'AUDIO_FRAME_40MS' && payload.type !== 'AUDIO_FRAME_20MS') ||
+                    !isTransmittingRef.current
+                  ) {
                     return;
                   }
                   const rms = Number(payload.rms || 0);
@@ -5017,7 +4176,7 @@ export default function App() {
                     // VOX Activity Gate: hanya kirim paket data saat suara melewati ambang (+520ms ekor ucapan)
                     const gateThreshold = Math.max(8, Math.round(voxThresholdRef.current * 0.65));
                     const nowMs = Date.now();
-                    if (voiceEnergy >= gateThreshold || isPriorityOverrideRef.current) {
+                    if (voiceEnergy >= gateThreshold) {
                       conferenceVoiceHangUntilRef.current = nowMs + 520;
                       if (!conferenceGateActiveRef.current) {
                         conferenceGateActiveRef.current = true;
@@ -5050,7 +4209,7 @@ export default function App() {
             }
           }
 
-          // Fallback ScriptProcessor 20ms Binary PCM (jika AudioWorkletNode tidak tersedia di WebView lama)
+          // Fallback ScriptProcessor 40ms Binary PCM (640 sampel @ 16kHz Mono) jika AudioWorkletNode tidak tersedia
           let startedFallbackPcm = startedWorkletTx;
           if (!startedWorkletTx && micSourceRef.current) {
             try {
@@ -5070,7 +4229,8 @@ export default function App() {
               const zeroGain = ctx.createGain();
               zeroGain.gain.value = 0;
 
-              const frameOut = new Float32Array(320);
+              const FRAME_SAMPLES_40MS = 640;
+              const frameOut = new Float32Array(FRAME_SAMPLES_40MS);
               let frameWrite = 0;
               let accSum = 0;
               let accPos = 0;
@@ -5092,16 +4252,16 @@ export default function App() {
                     const leftover = 1.0 - remaining;
                     accSum = sIn * leftover;
                     accPos = leftover;
-                    if (frameWrite >= 320) {
+                    if (frameWrite >= FRAME_SAMPLES_40MS) {
                       frameWrite = 0;
-                      const frameInt16 = new Int16Array(320);
+                      const frameInt16 = new Int16Array(FRAME_SAMPLES_40MS);
                       let sumSq = 0;
-                      for (let j = 0; j < 320; j++) {
+                      for (let j = 0; j < FRAME_SAMPLES_40MS; j++) {
                         const s = Math.max(-1, Math.min(1, frameOut[j]));
                         sumSq += s * s;
                         frameInt16[j] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
                       }
-                      const rms = Math.sqrt(sumSq / 320);
+                      const rms = Math.sqrt(sumSq / FRAME_SAMPLES_40MS);
                       const energy = Math.min(
                         100,
                         Math.round(Math.sqrt(Math.max(0, rms - 0.004)) * 125)
@@ -5227,21 +4387,18 @@ export default function App() {
       }
     },
     [
-      myDeviceId,
-      isPttLocked,
-      muteAndDisableReceiver,
-      ensureRxWorkletMixerChain,
+      ensureRxPlaybackGraph,
+      syncRxSpeakerGain,
       broadcastMeshPacket,
       broadcastBinaryAudioFrame,
       ensureWebAudioVoxGraph,
       dispatchRecordedVoiceBlob,
-      myCallsign,
       setMicLevel,
       setVoxInputLevel,
     ]
   );
 
-  // onStopTransmit (Menutup PTT / Mute Mikrofon Conference)
+  // onStopTransmit (Menutup PTT saat jari dilepas / Mute Mikrofon Conference)
   const onStopTransmit = useCallback(() => {
     if (!isTransmittingRef.current) return;
     setIsTransmitting(false);
@@ -5270,18 +4427,13 @@ export default function App() {
       pttSegmentIntervalRef.current = null;
     }
 
-    if (txLockHeartbeatRef.current) {
-      window.clearInterval(txLockHeartbeatRef.current);
-      txLockHeartbeatRef.current = null;
-    }
-
     if (animFrameRef.current) {
       window.clearInterval(animFrameRef.current);
       cancelAnimationFrame(animFrameRef.current);
       animFrameRef.current = null;
     }
 
-    // Jika mode CONFERENCE (di-mute) atau VOX PTT dimatikan, matikan track mikrofon hardware
+    // Begitu jari dilepas dari PTT (atau dimute di Conference), mikrofon langsung mati
     if (
       mediaStreamRef.current &&
       (commModeRef.current === 'CONFERENCE' || !voxEnabledRef.current)
@@ -5312,34 +4464,16 @@ export default function App() {
       pcmZeroGainRef.current = null;
     }
 
-    rxCooldownUntilRef.current = Date.now() + 550;
-    isReceiverOffRef.current = false;
+    rxCooldownUntilRef.current = Date.now() + 300;
+    // Speaker langsung kembali siap menerima suara saat tombol PTT dilepas
+    syncRxSpeakerGain(false);
 
     if (commModeRef.current !== 'CONFERENCE') {
       playTacticalTone('end');
-      broadcastMeshPacket({
-        type: 'TX_STOP',
-        lockOwnerId: myDeviceId,
-        lockOwnerCallsign: myCallsign,
-      });
-      broadcastMeshPacket({
-        type: 'CHANNEL_UNLOCK',
-        lockOwnerId: myDeviceId,
-        lockOwnerCallsign: myCallsign,
-      });
-    }
-    if (isPriorityOverrideRef.current) {
-      isPriorityOverrideRef.current = false;
-      setIsPriorityOverride(false);
-      broadcastMeshPacket({
-        type: 'PRIORITY_OVERRIDE_END',
-        lockOwnerId: myDeviceId,
-        lockOwnerCallsign: myCallsign,
-      });
+      broadcastMeshPacket({ type: 'TX_STOP' });
     }
   }, [
-    myDeviceId,
-    myCallsign,
+    syncRxSpeakerGain,
     playTacticalTone,
     broadcastMeshPacket,
     setMicLevel,
@@ -5347,56 +4481,6 @@ export default function App() {
 
   const handlePttStart = () => onStartTransmit('MANUAL');
   const handlePttEnd = () => onStopTransmit();
-
-  // Sakelar Kontrol OVERRIDE Prioritas (Menghentikan transmisi klien lain seketika & mengambil alih saluran)
-  const handleTogglePriorityOverride = useCallback(() => {
-    const next = !isPriorityOverrideRef.current;
-    isPriorityOverrideRef.current = next;
-    setIsPriorityOverride(next);
-
-    if (next) {
-      // Hentikan suara RX yang sedang masuk, ambil alih kunci saluran, dan pancarkan sinyal PRIORITY_OVERRIDE
-      // sehingga seluruh klien lain otomatis menghentikan transmisinya seketika!
-      muteAndDisableReceiver();
-      channelLockOwnerRef.current = null;
-      setChannelLockOwner(null);
-      remoteActiveTxRef.current = null;
-      setIncomingSpeaker(null);
-      setCollisionBlockedNotice(null);
-
-      if (!isTransmittingRef.current) {
-        // onStartTransmit('OVERRIDE') langsung memancarkan sinyal PRIORITY_OVERRIDE & membuka stream audio
-        onStartTransmit('OVERRIDE');
-      } else {
-        // Jika mikrofon lokal sudah sedang transmit, tingkatkan status menjadi PRIORITY_OVERRIDE tanpa memutus rekaman
-        broadcastMeshPacket({
-          type: 'PRIORITY_OVERRIDE',
-          isPriorityOverride: true,
-          lockOwnerId: myDeviceId,
-          lockOwnerCallsign: myCallsign,
-          lockStartedAt: localTxStartedAtRef.current || Date.now(),
-        });
-      }
-    } else {
-      if (isTransmittingRef.current) {
-        onStopTransmit();
-      } else {
-        broadcastMeshPacket({
-          type: 'PRIORITY_OVERRIDE_END',
-          isPriorityOverride: false,
-          lockOwnerId: myDeviceId,
-          lockOwnerCallsign: myCallsign,
-        });
-      }
-    }
-  }, [
-    muteAndDisableReceiver,
-    broadcastMeshPacket,
-    myDeviceId,
-    myCallsign,
-    onStartTransmit,
-    onStopTransmit,
-  ]);
 
   // Sakelar VOX On/Off (Toggle Switch Handler)
   const handleToggleVoxSwitch = useCallback(() => {
@@ -5416,7 +4500,6 @@ export default function App() {
           });
         }
       } else {
-        // Picu kalibrasi cepat ambient noise floor saat VOX diaktifkan
         isInitialNoiseCalibratingRef.current = true;
         noiseCalibrationSamplesRef.current = [];
       }
@@ -5437,7 +4520,6 @@ export default function App() {
 
   const handlePttPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (commModeRef.current === 'CONFERENCE') return;
-    if (isPttLocked && !isPriorityOverride) return;
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -5467,19 +4549,12 @@ export default function App() {
   };
 
   const handlePttToggle = () => {
-    if (commModeRef.current !== 'CONFERENCE' && isPttLocked && !isPriorityOverride) return;
     if (isTransmittingRef.current || isTransmitting) {
       onStopTransmit();
     } else {
       onStartTransmit('MANUAL');
     }
   };
-
-  // Stable refs for VOX monitor so the VOX interval NEVER restarts or loops when TX/RX state changes
-  const isPttLockedRef = useRef<boolean>(isPttLocked);
-  useEffect(() => {
-    isPttLockedRef.current = isPttLocked;
-  }, [isPttLocked]);
 
   const onStartTransmitRef = useRef(onStartTransmit);
   useEffect(() => {
@@ -5501,30 +4576,14 @@ export default function App() {
     (nextMode: CommMode, broadcastChange = true) => {
       commModeRef.current = nextMode;
       setCommMode(nextMode);
-      channelLockOwnerRef.current = null;
-      setChannelLockOwner(null);
       remoteActiveTxRef.current = null;
       setIncomingSpeaker(null);
-      setCollisionBlockedNotice(null);
-      isReceiverOffRef.current = false;
+      ensureRxPlaybackGraph();
+      syncRxSpeakerGain(nextMode !== 'CONFERENCE' && isTransmittingRef.current);
 
       if (nextMode === 'CONFERENCE') {
         conferenceSpeakerTimestampsRef.current.clear();
         setConferenceActiveSpeakers([]);
-        void ensureRxWorkletMixerChain().then((node) => {
-          if (node) {
-            try {
-              node.port.postMessage({ type: 'SET_MUTED', muted: false });
-            } catch {
-              // Ignore
-            }
-          }
-        });
-        if (broadcastChange && !isTransmittingRef.current) {
-          window.setTimeout(() => {
-            onStartTransmitRef.current('MANUAL');
-          }, 40);
-        }
       } else {
         conferenceSpeakerTimestampsRef.current.clear();
         setConferenceActiveSpeakers([]);
@@ -5542,7 +4601,7 @@ export default function App() {
         });
       }
     },
-    [ensureRxWorkletMixerChain, broadcastMeshPacket]
+    [ensureRxPlaybackGraph, syncRxSpeakerGain, broadcastMeshPacket]
   );
 
   useEffect(() => {
@@ -5576,11 +4635,7 @@ export default function App() {
       const analyser = await ensureWebAudioVoxGraphRef.current();
       if (isCancelled || !analyser) return;
 
-      if (
-        mediaStreamRef.current &&
-        !remoteActiveTxRef.current &&
-        !channelLockOwnerRef.current
-      ) {
+      if (mediaStreamRef.current && voxEnabledRef.current) {
         mediaStreamRef.current.getAudioTracks().forEach((t) => {
           t.enabled = true;
         });
@@ -5600,46 +4655,7 @@ export default function App() {
         }
 
         const now = Date.now();
-        const isConference = commModeRef.current === 'CONFERENCE';
-        const activeLock = channelLockOwnerRef.current;
-        const isChannelLockedOrReceiving =
-          !isConference &&
-          (Boolean(remoteActiveTxRef.current) ||
-            Boolean(
-              activeLock &&
-                activeLock.senderId !== myDeviceId &&
-                now - activeLock.updatedAt < 12000
-            ) ||
-            Boolean(isRxQueuePlayingRef.current) ||
-            Boolean(
-              activeAudioElementRef.current &&
-                !activeAudioElementRef.current.paused &&
-                !activeAudioElementRef.current.ended
-            ) ||
-            Boolean(activeWebAudioRxStopRef.current) ||
-            now < rxCooldownUntilRef.current);
-
-        if (isChannelLockedOrReceiving && !isTransmittingRef.current) {
-          voxVoiceFramesRef.current = 0;
-          voiceOnsetStartTimeRef.current = 0;
-          setIsVocalPatternConfirmed(false);
-          setVoxInputLevel(0);
-          if (voxPreAmpGainRef.current && audioCtxRef.current) {
-            try {
-              voxPreAmpGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
-            } catch {
-              voxPreAmpGainRef.current.gain.value = 0;
-            }
-          }
-          if (mediaStreamRef.current) {
-            mediaStreamRef.current.getAudioTracks().forEach((t) => {
-              if (t.enabled) t.enabled = false;
-            });
-          }
-          return;
-        }
-
-        // Restore microphone pre-amp gain & track once RX playback and acoustic tail guard have completed
+        // Restore microphone pre-amp gain & track for VOX detection
         if (voxPreAmpGainRef.current && audioCtxRef.current) {
           if (voxPreAmpGainRef.current.gain.value < 1.0) {
             try {
@@ -5737,11 +4753,7 @@ export default function App() {
         }
 
         if (!isTransmittingRef.current) {
-          if (
-            voxEnabledRef.current &&
-            !isPttLockedRef.current &&
-            isVocalPatternValid
-          ) {
+          if (voxEnabledRef.current && isVocalPatternValid) {
             if (voiceOnsetStartTimeRef.current === 0) {
               voiceOnsetStartTimeRef.current = now;
             }
@@ -5777,11 +4789,7 @@ export default function App() {
           );
           if (voiceEnergy >= sustainThreshold) {
             lastVoiceActiveTimeRef.current = now;
-          } else if (
-            voxEnabledRef.current &&
-            isVoxTriggeredTxRef.current &&
-            !isPriorityOverrideRef.current
-          ) {
+          } else if (voxEnabledRef.current && isVoxTriggeredTxRef.current) {
             const silentMs = now - lastVoiceActiveTimeRef.current;
             if (silentMs >= voxHoldMsRef.current) {
               onStopTransmitRef.current();
@@ -5874,12 +4882,7 @@ export default function App() {
     const h = canvas.height; // 84px (Ultra-Compact Micro PiP)
     const meterSnap = liveAudioMeterStore.getSnapshot();
     const isTx = isTransmittingRef.current;
-    const rxSpeaker =
-      remoteActiveTxRef.current ||
-      (channelLockOwnerRef.current &&
-      channelLockOwnerRef.current.senderId !== myDeviceId
-        ? channelLockOwnerRef.current.callsign
-        : null);
+    const rxSpeaker = remoteActiveTxRef.current || null;
     const isVox = voxEnabledRef.current;
     const thr = voxThresholdRef.current;
     const liveLevel = Math.min(
@@ -6247,11 +5250,27 @@ export default function App() {
     }
     setIsNativeBgServiceActive(false);
 
-    // 1. Hentikan transmisi aktif, bungkam receiver & bersihkan cache antrean audio / jitter buffer
-    forceStopLocalRecording(true);
-    muteAndDisableReceiver();
+    // 1. Hentikan transmisi aktif & bersihkan antrean audio / jitter buffer
+    forceStopLocalRecording();
     rxAudioQueueRef.current = [];
     isRxQueuePlayingRef.current = false;
+    if (activeWebAudioRxStopRef.current) {
+      try {
+        activeWebAudioRxStopRef.current();
+      } catch {
+        // Ignore
+      }
+      activeWebAudioRxStopRef.current = null;
+    }
+    if (activeAudioElementRef.current) {
+      try {
+        activeAudioElementRef.current.pause();
+        activeAudioElementRef.current.src = '';
+      } catch {
+        // Ignore
+      }
+      activeAudioElementRef.current = null;
+    }
     pendingOutboxQueueRef.current = [];
     if (jitterBufferTimerRef.current) {
       window.clearTimeout(jitterBufferTimerRef.current);
@@ -6278,7 +5297,9 @@ export default function App() {
     setConferenceGateActive(false);
     conferenceSpeakerTimestampsRef.current.clear();
     setConferenceActiveSpeakers([]);
-    directFallbackNextTimeMapRef.current.clear();
+    rxNextStartTimeMapRef.current.clear();
+    rxSpeakerClearTimersRef.current.forEach((t) => window.clearTimeout(t));
+    rxSpeakerClearTimersRef.current.clear();
     setUnreadChatCount(0);
     setIsTransmitting(false);
     setVoxInputLevel(0);
@@ -6286,15 +5307,13 @@ export default function App() {
     try {
       txWorkletNodeRef.current?.disconnect();
       txWorkletSinkGainRef.current?.disconnect();
-      rxWorkletNodeRef.current?.disconnect();
-      rxWorkletGainRef.current?.disconnect();
+      rxMasterGainNodeRef.current?.disconnect();
     } catch {
-      // Ignore worklet cleanup error
+      // Ignore audio node cleanup error
     }
     txWorkletNodeRef.current = null;
     txWorkletSinkGainRef.current = null;
-    rxWorkletNodeRef.current = null;
-    rxWorkletGainRef.current = null;
+    rxMasterGainNodeRef.current = null;
 
     // 2. Hentikan seluruh MediaStreamTrack mikrofon (MediaStreamTrack.stop()) & kamera scanner
     if (mediaStreamRef.current) {
@@ -6482,8 +5501,6 @@ export default function App() {
     setMembers([]);
     membersRef.current = [];
     seenPacketIdsRef.current.clear();
-    channelLockOwnerRef.current = null;
-    setChannelLockOwner(null);
     remoteActiveTxRef.current = null;
     setIncomingSpeaker(null);
     setActiveBottomModal(null);
@@ -6500,7 +5517,7 @@ export default function App() {
     setIsMinimizedMode(false);
     isMinimizedModeRef.current = false;
     activePasscodeRef.current = PASSCODE_HARIAN;
-  }, [forceStopLocalRecording, muteAndDisableReceiver, broadcastMeshPacket, setVoxInputLevel]);
+  }, [forceStopLocalRecording, broadcastMeshPacket, setVoxInputLevel]);
 
   const handleSetupConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -7580,7 +6597,7 @@ export default function App() {
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     isTransmitting
                       ? 'bg-[#00E5FF]'
-                      : activeLockSpeaker
+                      : incomingSpeaker
                       ? 'bg-[#60a5fa]'
                       : 'bg-[#2563EB]'
                   }`}
@@ -7786,46 +6803,23 @@ export default function App() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !talkAll;
-                  setTalkAll(next);
-                  if (next) {
-                    setMembers((prev) => prev.map((m) => ({ ...m, isTargeted: true })));
-                  }
-                }}
-                className={`min-h-[40px] px-2.5 rounded-xl border-2 text-[12px] sm:text-[13px] font-extrabold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                  talkAll
-                    ? 'bg-[#1d4ed8] border-[#00E5FF] text-white'
-                    : 'bg-[#071529] border-[#2563EB]/55 text-sky-200'
-                }`}
-              >
-                <Radio className="w-4 h-4 text-[#00E5FF] shrink-0" />
-                <span>Siaran Semua</span>
-              </button>
-
-              <button
-                type="button"
-                role="switch"
-                aria-checked={isPriorityOverride}
-                onClick={handleTogglePriorityOverride}
-                title="Ambil Alih Suara: hentikan pembicara lain dan ambil giliran bicara"
-                className={`min-h-[40px] px-2.5 rounded-xl border-2 text-[12px] sm:text-[13px] font-extrabold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                  isPriorityOverride
-                    ? 'bg-[#2563EB] border-[#00E5FF] text-white'
-                    : 'bg-[#071529] border-[#2563EB]/55 text-sky-100'
-                }`}
-              >
-                <Zap
-                  className={`w-4 h-4 shrink-0 ${
-                    isPriorityOverride ? 'text-[#00E5FF] fill-[#00E5FF]' : 'text-[#00E5FF]'
-                  }`}
-                />
-                <span>Ambil Alih</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !talkAll;
+                setTalkAll(next);
+                if (next) {
+                  setMembers((prev) => prev.map((m) => ({ ...m, isTargeted: true })));
+                }
+              }}
+              className="w-full min-h-[42px] px-3 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] border-2 border-[#00E5FF] text-white text-[12px] sm:text-[13px] font-extrabold tracking-wide flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+            >
+              <Radio className="w-4 h-4 text-[#00E5FF] shrink-0" />
+              <span>SIARAN SEMUA (TALK ALL)</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0A192F]/80 border border-[#00E5FF]/70 text-[#00E5FF] font-extrabold">
+                {talkAll ? 'AKTIF' : 'PILIHAN'}
+              </span>
+            </button>
           </section>
 
           {/* ZONA 3: DAFTAR ANGGOTA AKTIF (GRID 4 KOLOM x 5 BARIS = 20 USER) */}
@@ -7865,7 +6859,7 @@ export default function App() {
                   const isSpeakingNow =
                     (commMode === 'CONFERENCE' &&
                       conferenceActiveSpeakers.includes(member.callsign)) ||
-                    activeLockSpeaker === member.callsign ||
+                    incomingSpeaker === member.callsign ||
                     member.isTalking;
                   const isTargetedOrSelected =
                     selectedMemberId === member.id || member.isTargeted;
@@ -7912,13 +6906,12 @@ export default function App() {
                 isTransmitting={isTransmitting}
                 voxEnabled={voxEnabled}
                 hasActiveLockSpeaker={
-                  Boolean(activeLockSpeaker) || conferenceActiveSpeakers.length > 0
+                  Boolean(incomingSpeaker) || conferenceActiveSpeakers.length > 0
                 }
               />
 
               <button
                 type="button"
-                disabled={commMode === 'PTT' && isPttLocked}
                 onPointerDown={commMode === 'PTT' ? handlePttPointerDown : undefined}
                 onPointerUp={commMode === 'PTT' ? handlePttPointerUp : undefined}
                 onPointerCancel={commMode === 'PTT' ? handlePttPointerUp : undefined}
@@ -7928,7 +6921,7 @@ export default function App() {
                   if (commMode !== 'PTT' || e.repeat) return;
                   if (e.key === ' ' || e.key === 'Enter') {
                     e.preventDefault();
-                    if (!isPttLocked && !isTransmittingRef.current) {
+                    if (!isTransmittingRef.current) {
                       handlePttStart();
                     }
                   }
@@ -7942,19 +6935,15 @@ export default function App() {
                     }
                   }
                 }}
-                className={`w-[126px] h-[126px] sm:w-[144px] sm:h-[144px] rounded-full border-[3px] flex items-center justify-center select-none touch-none ${
-                  commMode === 'PTT' && isPttLocked
-                    ? 'bg-[#1a1318] border-red-500/85 opacity-85 cursor-not-allowed'
-                    : isTransmitting
-                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_20px_rgba(0,229,255,0.45)] cursor-pointer'
-                    : 'ptt-ring-outer border-[#2563EB] cursor-pointer'
+                className={`w-[126px] h-[126px] sm:w-[144px] sm:h-[144px] rounded-full border-[3px] flex items-center justify-center select-none touch-none cursor-pointer ${
+                  isTransmitting
+                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_20px_rgba(0,229,255,0.45)]'
+                    : 'ptt-ring-outer border-[#2563EB]'
                 }`}
               >
                 <div
                   className={`w-[104px] h-[104px] sm:w-[120px] sm:h-[120px] rounded-full border-2 flex flex-col items-center justify-center px-2 text-center gap-1 ${
-                    commMode === 'PTT' && isPttLocked
-                      ? 'bg-[#2a0c14] border-red-400/80'
-                      : isTransmitting
+                    isTransmitting
                       ? 'bg-gradient-to-b from-[#2563EB] to-[#0A192F] border-[#00E5FF]'
                       : 'bg-gradient-to-b from-[#1d4ed8] to-[#0A192F] border-[#00E5FF]/70'
                   }`}
@@ -7968,11 +6957,7 @@ export default function App() {
                   ) : (
                     <Mic
                       className={`w-7 h-7 sm:w-8 sm:h-8 ${
-                        isPttLocked
-                          ? 'text-red-300'
-                          : isTransmitting
-                          ? 'text-[#00E5FF]'
-                          : 'text-[#00E5FF]/90'
+                        isTransmitting ? 'text-[#00E5FF]' : 'text-[#00E5FF]/90'
                       }`}
                     />
                   )}
@@ -7982,8 +6967,6 @@ export default function App() {
                       ? isTransmitting
                         ? 'MIC HIDUP'
                         : 'MIC MATI'
-                      : isPttLocked
-                      ? 'SEDANG DIPAKAI'
                       : isTransmitting
                       ? 'SEDANG BICARA'
                       : 'TAHAN UNTUK BICARA'}
@@ -8002,24 +6985,22 @@ export default function App() {
                 isTransmitting={isTransmitting}
                 voxEnabled={voxEnabled}
                 hasActiveLockSpeaker={
-                  Boolean(activeLockSpeaker) || conferenceActiveSpeakers.length > 0
+                  Boolean(incomingSpeaker) || conferenceActiveSpeakers.length > 0
                 }
               />
             </div>
 
             <p className="text-xs font-semibold text-sky-100 text-center px-3 leading-snug">
-              {collisionBlockedNotice
-                ? collisionBlockedNotice
-                : commMode === 'CONFERENCE'
+              {commMode === 'CONFERENCE'
                 ? conferenceActiveSpeakers.length > 0
                   ? `Sedang bicara: ${conferenceActiveSpeakers.join(', ')}`
                   : isTransmitting
                   ? 'Mikrofon hidup · Ketuk tombol untuk matikan mic'
                   : 'Ketuk tombol di atas untuk mulai ngobrol bareng'
-                : isPttLocked
-                ? `${activeLockSpeaker} sedang berbicara`
                 : isTransmitting
                 ? 'Lepas tombol untuk berhenti berbicara'
+                : incomingSpeaker
+                ? `${incomingSpeaker} sedang berbicara · Tahan tombol jika ingin membalas`
                 : 'Tekan & tahan tombol untuk berbicara'}
             </p>
           </section>
@@ -8975,8 +7956,6 @@ export default function App() {
                           <VoxThresholdSliderRow
                             voxThreshold={voxThreshold}
                             onChangeThreshold={setVoxThreshold}
-                            isPttLocked={isPttLocked}
-                            activeLockSpeaker={activeLockSpeaker}
                             voxEnabled={voxEnabled}
                           />
                         </div>

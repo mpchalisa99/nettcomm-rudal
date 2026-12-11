@@ -7,7 +7,7 @@
  *
  * Format Paket Biner:
  *  - `0x01` + UTF-8 JSON `{ id, deviceId, callsign, channel, speaking, timestamp }` (Heartbeat setiap 1.500 ms)
- *  - `0x02` + `channelNumber` (1 byte) + `...audioBytes` (PCM16 20ms dari AudioWorkletNode)
+ *  - `0x02` + `channelNumber` (1 byte) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono dari AudioWorkletNode)
  *  - `0x03` + UTF-8 JSON `{ id, deviceId, callsign, channel, text, msgId, timestamp }` (Pop-up Chat)
  */
 
@@ -195,7 +195,26 @@ class UdpMeshService {
     if (!this.config) return;
     this.config.myId = myId;
     this.config.myCallsign = myCallsign;
+    this.refreshSelfIp();
     this.sendHeartbeat();
+  }
+
+  registerSelfIp(ip?: string | null): void {
+    const clean = (ip || '').trim();
+    if (clean) {
+      this.selfIps.add(clean);
+    }
+  }
+
+  private refreshSelfIp(): void {
+    try {
+      const localIp = window.AndroidUDP?.getLocalIpAddress?.();
+      if (localIp && typeof localIp === 'string' && localIp.trim()) {
+        this.selfIps.add(localIp.trim());
+      }
+    } catch {
+      // Ignore native optional method error
+    }
   }
 
   sendHeartbeat(): void {
@@ -303,12 +322,8 @@ class UdpMeshService {
           .toUpperCase()
           .slice(0, 14);
 
-        // Filter agar paket dari IP/ID sendiri tidak menggandakan diri ke Grid 20 User
-        if (
-          !remoteDeviceId ||
-          remoteDeviceId === this.config.myId ||
-          (senderIp && this.selfIps.has(senderIp) && remoteCallsign === this.config.myCallsign)
-        ) {
+        // Filter ketat: abaikan paket dari ID atau IP sendiri agar tidak memantul/menggandakan diri
+        if (!remoteDeviceId || remoteDeviceId === this.config.myId) {
           if (senderIp) this.selfIps.add(senderIp);
           return;
         }
@@ -356,7 +371,12 @@ class UdpMeshService {
       return;
     }
 
-    // Tolak audio / chat dari IP diri sendiri
+    // Pastikan daftar IP sendiri selalu ter-refresh sebelum menyaring paket suara/chat
+    if (senderIp) {
+      this.refreshSelfIp();
+    }
+
+    // Filter ketat: tolak audio / chat yang berasal dari IP perangkat sendiri
     if (senderIp && this.selfIps.has(senderIp)) {
       return;
     }
@@ -412,11 +432,17 @@ class UdpMeshService {
         }
       }
 
+      const resolvedSenderId = peer?.id || `udp-${senderIp || 'peer'}`;
+      if (resolvedSenderId === this.config.myId) {
+        if (senderIp) this.selfIps.add(senderIp);
+        return;
+      }
+
       this.config.onAudioPacket({
         channelNumber,
         pcmBuffer: pcmCopy.buffer,
         senderIp,
-        senderId: peer?.id || `udp-${senderIp || 'peer'}`,
+        senderId: resolvedSenderId,
         senderCallsign: peer?.callsign || `UNIT-${senderIp.split('.').pop() || 'P2P'}`,
       });
       return;

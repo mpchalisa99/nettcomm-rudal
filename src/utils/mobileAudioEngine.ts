@@ -213,18 +213,14 @@ export async function enforceHardwareEchoCancellationOnStream(
  * and Auto Gain Control for Safari (iOS), Chrome (Android), and HarmonyOS
  */
 export async function requestMicrophoneWithFallbacks(): Promise<MicAcquisitionResult> {
-  // Tier 1: Explicit WebRTC Hardware AEC/NS/AGC + Native Hardware Rate for clean echo cancellation
+  // Tier 1: Explicit WebRTC Hardware AEC/NS/AGC + 16 kHz Mono for clean echo cancellation & lightweight frames
   const tier1Constraints: MediaStreamConstraints = {
     audio: {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
-      channelCount: { ideal: 1 },
-      // @ts-expect-error WebRTC/Chromium explicit hardware echo cancellation parameters
-      googEchoCancellation: true,
-      googAutoGainControl: true,
-      googNoiseSuppression: true,
-      googHighpassFilter: true,
+      channelCount: 1,
+      sampleRate: 16000,
     },
     video: false,
   };

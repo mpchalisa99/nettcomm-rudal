@@ -1,14 +1,14 @@
 // Ultra-Low-Latency AudioWorklet Processors for DUAL-COMM DISKOMLEKAU
-// 1. TacticalTxCaptureProcessor: Anti-aliased DC-blocked capture (20ms PCM16 @ 16kHz/24kHz)
+// 1. TacticalTxCaptureProcessor: Anti-aliased DC-blocked capture (40ms PCM16 = 640 samples @ 16kHz Mono)
 // 2. TacticalRxRingMixerProcessor: Multi-peer Adaptive Jitter-Buffered Ring Mixer (60ms prefill, 180ms max, smooth PLC)
 
 const TX_TARGET_SAMPLE_RATE = 16000;
-const TX_FRAME_SAMPLES_20MS = 320; // 20ms at 16,000 Hz = 320 Int16 samples (640 bytes)
+const TX_FRAME_SAMPLES_40MS = 640; // 40ms at 16,000 Hz Mono = 640 Int16 samples (1,280 bytes)
 
 class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.frameBuffer = new Float32Array(TX_FRAME_SAMPLES_20MS);
+    this.frameBuffer = new Float32Array(TX_FRAME_SAMPLES_40MS);
     this.frameWriteIndex = 0;
     this.accSum = 0;
     this.accPos = 0;
@@ -38,7 +38,7 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
         const nextRate = data.sampleRate === 24000 ? 24000 : 16000;
         if (nextRate !== this.targetRate) {
           this.targetRate = nextRate;
-          const frameSamples = Math.round((nextRate * 20) / 1000);
+          const frameSamples = Math.round((nextRate * 40) / 1000);
           this.frameBuffer = new Float32Array(frameSamples);
           this.frameWriteIndex = 0;
           this.accSum = 0;
@@ -66,7 +66,7 @@ class TacticalTxCaptureProcessor extends AudioWorkletProcessor {
     const rms = Math.sqrt(sumSq / len);
     this.port.postMessage(
       {
-        type: 'AUDIO_FRAME_20MS',
+        type: 'AUDIO_FRAME_40MS',
         pcmBuffer: pcm16.buffer,
         sampleRate: this.targetRate,
         rms,
