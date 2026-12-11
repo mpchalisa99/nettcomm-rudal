@@ -1,4 +1,5 @@
 import tacticalBridgeCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.kt?raw';
+import androidUdpBridgeCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/AndroidUdpBridge.kt?raw';
 import foregroundServiceCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.kt?raw';
 import mainActivityCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/MainActivity.kt?raw';
 import androidManifestCode from '../../capacitor-android-native/AndroidManifest.xml?raw';
@@ -16,6 +17,12 @@ export const CAPACITOR_NATIVE_FILES: CapacitorNativeSourceFile[] = [
     title: 'TacticalAndroidBridge.kt',
     targetPath: 'android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.kt',
     code: tacticalBridgeCode,
+  },
+  {
+    id: 'udpBridge',
+    title: 'AndroidUdpBridge.kt',
+    targetPath: 'android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/AndroidUdpBridge.kt',
+    code: androidUdpBridgeCode,
   },
   {
     id: 'service',

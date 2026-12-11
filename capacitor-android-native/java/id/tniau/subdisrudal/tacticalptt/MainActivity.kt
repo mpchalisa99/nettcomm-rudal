@@ -22,6 +22,7 @@ import com.getcapacitor.BridgeWebChromeClient
 class MainActivity : BridgeActivity() {
 
     private lateinit var tacticalBridge: TacticalAndroidBridge
+    private lateinit var androidUdpBridge: AndroidUdpBridge
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,10 +56,24 @@ class MainActivity : BridgeActivity() {
             }
         }
 
-        // Daftarkan JavascriptInterface `window.AndroidBridge` pada WebView Capacitor
+        androidUdpBridge = AndroidUdpBridge(applicationContext) { b64, senderIp ->
+            runOnUiThread {
+                try {
+                    bridge?.webView?.evaluateJavascript(
+                        buildOnUdpPacketJsCall(b64, senderIp),
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+        androidUdpBridge.start()
+
+        // Daftarkan JavascriptInterface `window.AndroidBridge` & `window.AndroidUDP` pada WebView Capacitor
         bridge?.let { capBridge ->
             val webView = capBridge.webView
             webView.addJavascriptInterface(tacticalBridge, "AndroidBridge")
+            webView.addJavascriptInterface(androidUdpBridge, "AndroidUDP")
             webView.settings.mediaPlaybackRequiresUserGesture = false
             webView.webChromeClient = object : BridgeWebChromeClient(capBridge) {
                 override fun onPermissionRequest(request: PermissionRequest) {
@@ -88,6 +103,9 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onDestroy() {
+        if (::androidUdpBridge.isInitialized) {
+            androidUdpBridge.stop()
+        }
         if (::tacticalBridge.isInitialized) {
             tacticalBridge.releaseWifiDirect()
             tacticalBridge.stopLocalMasterServer()
