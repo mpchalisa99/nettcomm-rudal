@@ -156,8 +156,8 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    this.prebufferMs = 60; // 3 x 20ms frames pre-fill absorbs Wi-Fi Hotspot jitter cleanly
-    this.maxBufferMs = 180; // Soft ceiling before trimming stale bursts
+    this.prebufferMs = 50; // optimized 50ms pre-fill for ultra-low latency & zero stutter
+    this.maxBufferMs = 150; // 150ms ceiling
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -191,7 +191,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
       const outRate = sampleRate || 48000;
-      const cap = Math.max(8192, Math.ceil(outRate * 0.5)); // 500ms ring capacity
+      const cap = Math.max(8192, Math.ceil(outRate * 0.5));
       slot = {
         ring: new Float32Array(cap),
         cap,
@@ -201,7 +201,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
         lastActiveMs: currentTime * 1000,
         firstPendingMs: currentTime * 1000,
         isPrimed: false,
-        fadeInRemaining: 192,
+        fadeInRemaining: 128,
         prevInSample: 0,
         lastOutSample: 0,
         plcTailRemaining: 0,
@@ -220,13 +220,11 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     const slot = this.getOrCreateSlot(senderId);
     const nowMs = currentTime * 1000;
 
-    // Sequence guard: drop duplicate or stale out-of-order frames
     if (seq !== undefined) {
       if (slot.hasSeq) {
         if (seq === slot.lastSeq) return;
-        // Handle normal wrap-around or stream reset (> 2.5s idle or large jump)
         const diff = slot.lastSeq - seq;
-        if (diff > 0 && diff < 2500 && nowMs - slot.lastActiveMs < 2500) {
+        if (diff > 0 && diff < 2000 && nowMs - slot.lastActiveMs < 2000) {
           return;
         }
       }
@@ -234,26 +232,25 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
       slot.lastSeq = seq;
     }
 
-    const maxOccupancySamples = Math.max(1280, Math.round((outRate * this.maxBufferMs) / 1000));
-    const targetTrimSamples = Math.max(640, Math.round((outRate * 75) / 1000));
+    const maxOccupancySamples = Math.max(960, Math.round((outRate * this.maxBufferMs) / 1000));
+    const targetTrimSamples = Math.max(480, Math.round((outRate * 40) / 1000));
 
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
 
-    // Adaptive Overflow Protection: only trim if burst exceeded 180ms, and crossfade softly
     if (slot.count + outCount > maxOccupancySamples) {
       const dropCount = Math.max(0, slot.count - targetTrimSamples);
       if (dropCount > 0) {
         slot.readIdx = (slot.readIdx + dropCount) % slot.cap;
         slot.count -= dropCount;
-        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 128);
+        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 64);
       }
       if (slot.count + outCount > slot.cap) {
         slot.readIdx = 0;
         slot.writeIdx = 0;
         slot.count = 0;
         slot.isPrimed = false;
-        slot.fadeInRemaining = 192;
+        slot.fadeInRemaining = 128;
       }
     }
 
@@ -261,16 +258,16 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
       slot.firstPendingMs = nowMs;
     }
 
-    // Smooth slow AGC envelope per peer (no 50Hz per-frame gain jumps!)
+    // AGC smooth calculation
     let maxAbs = 0;
     for (let i = 0; i < pcm16.length; i++) {
       const a = Math.abs(pcm16[i]);
       if (a > maxAbs) maxAbs = a;
     }
     const peakNorm = maxAbs / 32768;
-    const targetAgc = peakNorm > 0.015 && peakNorm < 0.42 ? Math.min(1.42, 0.52 / peakNorm) : 1.0;
+    const targetAgc = peakNorm > 0.01 && peakNorm < 0.5 ? Math.min(1.8, 0.65 / peakNorm) : 1.0;
     const prevAgc = slot.agcGain;
-    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.14;
+    const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.2;
     slot.agcGain = nextAgc;
 
     if (ratio === 1) {
@@ -281,11 +278,10 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
         slot.count++;
       }
     } else {
-      // C0-continuous cross-frame interpolation using prevInSample as index -1
       const N = pcm16.length;
       const prevIn = slot.prevInSample;
       for (let i = 0; i < outCount; i++) {
-        const p = i / ratio - 1.0; // strictly in [-1, N - 1)
+        const p = i / ratio - 1.0;
         const idx0 = Math.floor(p);
         const frac = p - idx0;
         const s0 = idx0 < 0 ? prevIn : pcm16[idx0] / 32768;
@@ -301,7 +297,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
     slot.lastActiveMs = nowMs;
 
-    const prebufferSamples = Math.max(480, Math.round((outRate * this.prebufferMs) / 1000));
+    const prebufferSamples = Math.max(320, Math.round((outRate * this.prebufferMs) / 1000));
     if (!slot.isPrimed && slot.count >= prebufferSamples) {
       slot.isPrimed = true;
       slot.plcTailRemaining = 0;
@@ -328,8 +324,7 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
     let activePeerCount = 0;
 
     for (const [peerId, slot] of this.peerRings.entries()) {
-      // If a short 1-2 frame burst stops before reaching 60ms prebuffer, flush it after 75ms
-      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 75) {
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 50) {
         slot.isPrimed = true;
       }
 
@@ -341,48 +336,45 @@ class TacticalRxRingMixerProcessor extends AudioWorkletProcessor {
           slot.readIdx = (slot.readIdx + 1) % slot.cap;
           slot.count--;
           if (slot.fadeInRemaining > 0) {
-            const ramp = (193 - slot.fadeInRemaining) / 192;
+            const ramp = (129 - slot.fadeInRemaining) / 128;
             sample *= ramp;
             slot.fadeInRemaining--;
           }
           slot.lastOutSample = sample;
           outChannel[i] += sample;
         }
-        // If frame ran empty mid-block, smoothly decay PLC tail instead of hard zero step
         if (toRead < len) {
           for (let i = toRead; i < len; i++) {
-            slot.lastOutSample *= 0.94;
+            slot.lastOutSample *= 0.92;
             outChannel[i] += slot.lastOutSample;
           }
           slot.isPrimed = false;
           slot.firstPendingMs = nowMs;
-          slot.fadeInRemaining = 192;
-          slot.plcTailRemaining = Math.round(outRate * 0.006);
+          slot.fadeInRemaining = 128;
+          slot.plcTailRemaining = Math.round(outRate * 0.005);
         }
       } else if (slot.plcTailRemaining > 0) {
         activePeerCount++;
         const tailN = Math.min(len, slot.plcTailRemaining);
         for (let i = 0; i < tailN; i++) {
-          slot.lastOutSample *= 0.94;
+          slot.lastOutSample *= 0.92;
           outChannel[i] += slot.lastOutSample;
         }
         slot.plcTailRemaining -= tailN;
-      } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
+      } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 3500) {
         this.peerRings.delete(peerId);
       }
     }
 
-    // Soft-clipping protection when multiple peers speak simultaneously in Conference mode
     if (activePeerCount > 1) {
       const scale = 1 / Math.sqrt(activePeerCount);
       for (let i = 0; i < len; i++) {
-        outChannel[i] = Math.tanh(outChannel[i] * scale * 1.15);
+        outChannel[i] = Math.tanh(outChannel[i] * scale * 1.2);
       }
     } else if (activePeerCount === 1) {
       for (let i = 0; i < len; i++) {
         const s = outChannel[i];
-        if (s > 0.98) outChannel[i] = Math.tanh(s);
-        else if (s < -0.98) outChannel[i] = Math.tanh(s);
+        if (s > 0.98 || s < -0.98) outChannel[i] = Math.tanh(s);
       }
     }
 

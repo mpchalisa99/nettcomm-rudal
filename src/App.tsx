@@ -7852,15 +7852,15 @@ export default function App() {
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-11 h-11 sm:w-14 sm:h-14 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(0,229,255,0.4)]"
+              className="w-14 h-14 sm:w-18 sm:h-18 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(0,229,255,0.5)]"
             />
-            <h1 className="flex-1 text-center font-tactical text-[18px] sm:text-[23px] leading-tight font-extrabold tracking-[0.05em] text-white cyan-glow-text truncate px-1">
+            <h1 className="flex-1 text-center font-tactical text-[17px] sm:text-[22px] leading-tight font-extrabold tracking-[0.05em] text-white cyan-glow-text truncate px-1">
               TACTICAL NET-COMM SUBDISRUDAL
             </h1>
             <img
               src="/logo-petir.png"
               alt="Logo Petir Komlek"
-              className="w-11 h-11 sm:w-14 sm:h-14 object-contain shrink-0 bg-transparent drop-shadow-[0_0_8px_rgba(0,229,255,0.4)]"
+              className="w-14 h-14 sm:w-18 sm:h-18 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(0,229,255,0.5)]"
             />
           </div>
 
@@ -8412,13 +8412,13 @@ export default function App() {
                 type="button"
                 disabled={isPttLocked}
                 onClick={isPttLocked ? undefined : handlePttToggle}
-                className={`relative w-[124px] h-[124px] sm:w-[144px] sm:h-[144px] rounded-full border-[4px] flex items-center justify-center select-none ${
+                className={`relative w-[104px] h-[104px] sm:w-[122px] sm:h-[122px] rounded-full border-[3px] flex items-center justify-center select-none ${
                   isPttLocked
                     ? 'bg-[#1a1318] border-red-500/85 opacity-85 cursor-not-allowed'
                     : commMode === 'CONFERENCE' && isTransmitting
-                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_22px_rgba(0,229,255,0.55)] cursor-pointer'
+                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_18px_rgba(0,229,255,0.45)] cursor-pointer'
                     : isTransmitting
-                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_22px_rgba(0,229,255,0.55)] cursor-pointer'
+                    ? 'ptt-ring-active border-[#00E5FF] shadow-[0_0_18px_rgba(0,229,255,0.45)] cursor-pointer'
                     : 'ptt-ring-outer border-[#2563EB] cursor-pointer'
                 }`}
               >
@@ -8426,7 +8426,7 @@ export default function App() {
                 <div className="absolute inset-0 pointer-events-none">
                   {curvedChars.map((char, index) => {
                     const total = curvedChars.length;
-                    const spreadDeg = 126;
+                    const spreadDeg = 120;
                     const startAngle = -spreadDeg / 2;
                     const angle = startAngle + (index / (total - 1)) * spreadDeg;
                     return (
@@ -8435,7 +8435,7 @@ export default function App() {
                         style={{
                           transform: `rotate(${angle}deg)`,
                         }}
-                        className="absolute left-1/2 top-1 -ml-[3.5px] h-[56px] sm:h-[66px] origin-bottom font-tactical text-[8px] sm:text-[9px] font-extrabold text-[#0A162B] tracking-wider"
+                        className="absolute left-1/2 top-0.5 -ml-[3px] h-[46px] sm:h-[54px] origin-bottom font-tactical text-[7.5px] sm:text-[8.5px] font-extrabold text-[#0A162B] tracking-wider"
                       >
                         {char}
                       </span>
@@ -8445,7 +8445,7 @@ export default function App() {
 
                 {/* Lingkaran Dalam Tombol Utama */}
                 <div
-                  className={`w-[90px] h-[90px] sm:w-[106px] sm:h-[106px] rounded-full border-2 flex flex-col items-center justify-center px-2 text-center ${
+                  className={`w-[78px] h-[78px] sm:w-[92px] sm:h-[92px] rounded-full border-2 flex flex-col items-center justify-center px-1.5 text-center ${
                     isPttLocked
                       ? 'bg-[#2a0c14] border-red-400/80'
                       : commMode === 'CONFERENCE' && isTransmitting
