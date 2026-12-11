@@ -18,7 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Android Foreground Service Anti-Putus untuk TACTICAL NET-COMM SUBDISRUDAL.
+ * Android Foreground Service Anti-Putus untuk DUAL-COMM DISKOMLEKAU.
  * Menjaga mikrofon, sensor VOX, WebSocket LAN, dan koneksi WebRTC tetap aktif
  * saat layar HP dikunci atau aplikasi masuk mode MINI / latar belakang.
  */
@@ -112,7 +112,7 @@ class ForegroundPTTService : Service() {
 
         val modeLabel = if (mode == "OFFLINE_HOTSPOT") "OFFLINE HOTSPOT LAN" else "ONLINE INTERNET"
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("TACTICAL NET-COMM • $callsign [$role]")
+            .setContentTitle("DUAL-COMM DISKOMLEKAU • $callsign [$role]")
             .setContentText("$modeLabel aktif — Mic/VOX & WebRTC standby")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)

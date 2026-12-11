@@ -33,7 +33,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Native JavascriptInterface (`window.AndroidBridge`) untuk TACTICAL NET-COMM SUBDISRUDAL.
+ * Native JavascriptInterface (`window.AndroidBridge`) untuk DUAL-COMM DISKOMLEKAU.
  *
  * Fitur Offline Hotspot (0% Internet):
  * - MASTER: menyalakan Local WebSocket Signaling Server (TCP port 8080) &

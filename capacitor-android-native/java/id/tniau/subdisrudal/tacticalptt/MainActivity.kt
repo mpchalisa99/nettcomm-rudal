@@ -15,7 +15,7 @@ import com.getcapacitor.BridgeActivity
 import com.getcapacitor.BridgeWebChromeClient
 
 /**
- * MainActivity Capacitor untuk TACTICAL NET-COMM SUBDISRUDAL.
+ * MainActivity Capacitor untuk DUAL-COMM DISKOMLEKAU.
  * Mendaftarkan `window.AndroidBridge`, mengatur safe-area agar UI tidak bertabrakan dengan
  * status bar / navigation bar Android, serta memberi izin Audio/Kamera ke WebView.
  */

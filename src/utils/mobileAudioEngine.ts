@@ -1041,7 +1041,7 @@ export function createSilentKeepAliveController(): SilentKeepAliveSession {
       if (typeof MediaMetadata !== 'undefined') {
         navigator.mediaSession.metadata = new MediaMetadata({
           title: `CH ${chStr} • ${statusStr}`,
-          artist: `${unitStr} • TACTICAL NET-COMM SUBDISRUDAL`,
+          artist: `${unitStr} • DUAL-COMM DISKOMLEKAU`,
           album: 'Radio PTT & VOX Active Stream (Anti-Suspend)',
           artwork: [
             {

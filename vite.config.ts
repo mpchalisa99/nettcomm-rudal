@@ -14,10 +14,10 @@ export default defineConfig(() => {
         includeAssets: ['app-icon.png', 'icon-192.png', 'icon-512.png', 'logo-swabuana.png', 'logo-petir.png', 'tactical-audio-worklet.js'],
         manifest: {
           id: '/',
-          name: 'TACTICAL NET-COMM SUBDISRUDAL',
-          short_name: 'TacticalPTT',
+          name: 'DUAL-COMM DISKOMLEKAU',
+          short_name: 'DualComm',
           description:
-            'Aplikasi Android Push-to-Talk (PTT) Walkie Talkie Taktikal SUBDISRUDAL via Cloud Mesh & WiFi Hotspot.',
+            'Aplikasi Android Push-to-Talk (PTT) Walkie Talkie Taktikal DISKOMLEKAU via Cloud Mesh & WiFi Hotspot.',
           theme_color: '#041938',
           background_color: '#021024',
           display: 'fullscreen',

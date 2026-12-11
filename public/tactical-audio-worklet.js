@@ -1,4 +1,4 @@
-// Ultra-Low-Latency AudioWorklet Processors for TACTICAL NET-COMM SUBDISRUDAL
+// Ultra-Low-Latency AudioWorklet Processors for DUAL-COMM DISKOMLEKAU
 // 1. TacticalTxCaptureProcessor: Anti-aliased DC-blocked capture (20ms PCM16 @ 16kHz/24kHz)
 // 2. TacticalRxRingMixerProcessor: Multi-peer Adaptive Jitter-Buffered Ring Mixer (60ms prefill, 180ms max, smooth PLC)
 

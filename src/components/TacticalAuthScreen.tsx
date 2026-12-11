@@ -122,9 +122,9 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
             />
             <div className="flex-1 text-center min-w-0">
               <h1 className="font-tactical text-[18px] sm:text-[21px] font-extrabold tracking-wider text-white cyan-glow-text leading-tight">
-                TACTICAL NET-COMM
+                DUAL-COMM
                 <span className="block text-[14px] sm:text-[16px] text-sky-200 tracking-[0.14em]">
-                  SUBDISRUDAL
+                  DISKOMLEKAU
                 </span>
               </h1>
             </div>

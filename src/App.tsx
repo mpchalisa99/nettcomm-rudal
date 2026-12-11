@@ -6988,8 +6988,8 @@ export default function App() {
         : qrDisplayMode === 'offlineFast'
         ? shareOfflineLanUrl
         : sharePairUrl;
-    const shareTitle = `TACTICAL NET-COMM SUBDISRUDAL - CH ${String(channel).padStart(2, '0')}`;
-    const shareText = `Gabung ke Jaringan Walkie-Talkie TACTICAL NET-COMM SUBDISRUDAL (${
+    const shareTitle = `DUAL-COMM DISKOMLEKAU - CH ${String(channel).padStart(2, '0')}`;
+    const shareText = `Gabung ke Jaringan Walkie-Talkie DUAL-COMM DISKOMLEKAU (${
       myCallsign || 'MASTER'
     } - CHANNEL ${String(channel).padStart(2, '0')}):`;
     if (navigator.share) {
@@ -7854,8 +7854,8 @@ export default function App() {
               alt="Logo Swa Bhuwana Paksa"
               className="w-14 h-14 sm:w-18 sm:h-18 object-contain shrink-0 bg-transparent drop-shadow-[0_0_10px_rgba(0,229,255,0.5)]"
             />
-            <h1 className="flex-1 text-center font-tactical text-[17px] sm:text-[22px] leading-tight font-extrabold tracking-[0.05em] text-white cyan-glow-text truncate px-1">
-              TACTICAL NET-COMM SUBDISRUDAL
+            <h1 className="flex-1 text-center font-tactical text-[17px] sm:text-[22px] leading-tight font-extrabold tracking-[0.06em] text-white cyan-glow-text truncate px-1">
+              DUAL-COMM DISKOMLEKAU
             </h1>
             <img
               src="/logo-petir.png"
