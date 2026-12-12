@@ -7,19 +7,67 @@
  *
  * Format Paket Biner:
  *  - `0x01` + UTF-8 JSON `{ id, deviceId, callsign, channel, speaking, timestamp }` (Heartbeat setiap 1.500 ms)
- *  - `0x02` + `channelNumber` (1 byte) + `seqNum` (2 byte uint16) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono dari AudioWorkletNode)
+ *  - `0x02` + `channelNumber` (1 byte) + `seqNum` (2 byte uint16) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono)
  *  - `0x03` + UTF-8 JSON `{ id, deviceId, callsign, channel, text, msgId, timestamp }` (Pop-up Chat)
  *  - `0x04` + UTF-8 JSON `{ id, senderId, callsign, channel, action, timestamp }` (Kontrol PTT_START / PTT_STOP)
+ *  - `0x05` + `channelNumber` (1B) + `seqH/L` (2B) + `hasPrev` (1B) + `curMulaw` (640B) + `[prevMulaw (640B)]` (G.711 u-law + Piggyback FEC)
  */
 
 export const UDP_HEADER_HEARTBEAT = 0x01;
 export const UDP_HEADER_AUDIO = 0x02;
 export const UDP_HEADER_CHAT = 0x03;
 export const UDP_HEADER_CONTROL = 0x04;
+export const UDP_HEADER_AUDIO_FEC = 0x05;
 
 export const UDP_HEARTBEAT_INTERVAL_MS = 1500;
 export const UDP_PEER_TIMEOUT_MS = 4500;
 export const UDP_MAX_GRID_USERS = 20;
+
+const MULAW_BIAS = 0x84;
+const MULAW_CLIP = 32635;
+const MULAW_SEG_END = [0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff, 0x3fff, 0x7fff];
+
+const MULAW_DECODE_TABLE = new Int16Array(256);
+for (let i = 0; i < 256; i++) {
+  const uval = ~i & 0xff;
+  const sign = uval & 0x80;
+  const exp = (uval & 0x70) >> 4;
+  const mant = uval & 0x0f;
+  const t = (((mant << 3) + MULAW_BIAS) << exp) - MULAW_BIAS;
+  MULAW_DECODE_TABLE[i] = sign !== 0 ? -t : t;
+}
+
+function encodePcm16ToMulaw(pcmBuffer: ArrayBuffer): Uint8Array {
+  const pcm16 = new Int16Array(pcmBuffer);
+  const out = new Uint8Array(pcm16.length);
+  for (let i = 0; i < pcm16.length; i++) {
+    let sample = pcm16[i];
+    let sign = 0;
+    if (sample < 0) {
+      sample = -sample;
+      sign = 0x80;
+    }
+    if (sample > MULAW_CLIP) sample = MULAW_CLIP;
+    sample += MULAW_BIAS;
+    let seg = 0;
+    while (seg < 8 && sample > MULAW_SEG_END[seg]) seg++;
+    if (seg >= 8) {
+      out[i] = (0x7f ^ sign) & 0xff;
+    } else {
+      const mant = (sample >> (seg + 3)) & 0x0f;
+      out[i] = (((seg << 4) | mant) ^ sign ^ 0xff) & 0xff;
+    }
+  }
+  return out;
+}
+
+function decodeMulawToPcm16Buffer(mulawBytes: Uint8Array): ArrayBuffer {
+  const pcm16 = new Int16Array(mulawBytes.length);
+  for (let i = 0; i < mulawBytes.length; i++) {
+    pcm16[i] = MULAW_DECODE_TABLE[mulawBytes[i]];
+  }
+  return pcm16.buffer;
+}
 
 export interface AndroidUdpNativeBridge {
   sendBroadcast: (base64Data: string) => void;
@@ -131,6 +179,8 @@ class UdpMeshService {
   private seenChatIds = new Set<string>();
   private seenControlIds = new Set<string>();
   private txAudioSeq = 0;
+  private prevMulawTx: { seq: number; channel: number; bytes: Uint8Array; ts: number } | null = null;
+  private lastRxSeqByPeer = new Map<string, number>();
 
   start(config: UdpMeshStartConfig): void {
     this.stop();
@@ -140,6 +190,8 @@ class UdpMeshService {
     this.peerIdByIp.clear();
     this.seenChatIds.clear();
     this.seenControlIds.clear();
+    this.prevMulawTx = null;
+    this.lastRxSeqByPeer.clear();
 
     try {
       const localIp = window.AndroidUDP?.getLocalIpAddress?.();
@@ -205,7 +257,13 @@ class UdpMeshService {
     }
     this.peersById.clear();
     this.peerIdByIp.clear();
+    this.lastRxSeqByPeer.clear();
+    this.prevMulawTx = null;
     this.config = null;
+  }
+
+  resetAudioTxState(): void {
+    this.prevMulawTx = null;
   }
 
   updateIdentity(myId: string, myCallsign: string): void {
@@ -252,21 +310,49 @@ class UdpMeshService {
   }
 
   /**
-   * Bungkus paket audio biner dari AudioWorkletNode dengan header `[0x02, channelNumber, seqH, seqL, ...audioBytes]`,
-   * ubah ke Base64, lalu kirim lewat `window.AndroidUDP.sendBroadcast()`.
+   * Kompresi G.711 u-law + Piggyback FEC 1-frame (`0x05`) agar tahan packet loss Wi-Fi UDP tanpa fragmentasi MTU (< 1.3 KB).
    */
-  sendAudio(channelNumber: number, pcmBuffer: ArrayBuffer): void {
+  sendAudio(channelNumber: number, pcmBuffer: ArrayBuffer, externalSeq?: number): void {
     if (!this.isRunning || !this.config) return;
-    const audioBytes = new Uint8Array(pcmBuffer);
-    if (audioBytes.byteLength === 0) return;
-    const seqNum = this.txAudioSeq & 0xffff;
-    this.txAudioSeq = (this.txAudioSeq + 1) & 0xffff;
-    const packet = new Uint8Array(4 + audioBytes.byteLength);
-    packet[0] = UDP_HEADER_AUDIO;
-    packet[1] = Math.max(1, Math.min(255, channelNumber));
+    if (pcmBuffer.byteLength < 2) return;
+    const ch = Math.max(1, Math.min(255, channelNumber));
+    const seqNum =
+      externalSeq !== undefined
+        ? externalSeq & 0xffff
+        : this.txAudioSeq & 0xffff;
+    this.txAudioSeq = (seqNum + 1) & 0xffff;
+
+    const curMulaw = encodePcm16ToMulaw(pcmBuffer);
+    if (curMulaw.length === 0) return;
+
+    const now = Date.now();
+    const prev = this.prevMulawTx;
+    const canPiggyback =
+      Boolean(prev) &&
+      prev!.channel === ch &&
+      prev!.bytes.length === curMulaw.length &&
+      now - prev!.ts <= 250 &&
+      ((seqNum - prev!.seq + 65536) & 0xffff) === 1;
+
+    const totalLen = 5 + curMulaw.length + (canPiggyback ? prev!.bytes.length : 0);
+    const packet = new Uint8Array(totalLen);
+    packet[0] = UDP_HEADER_AUDIO_FEC;
+    packet[1] = ch;
     packet[2] = (seqNum >> 8) & 0xff;
     packet[3] = seqNum & 0xff;
-    packet.set(audioBytes, 4);
+    packet[4] = canPiggyback ? 1 : 0;
+    packet.set(curMulaw, 5);
+    if (canPiggyback && prev) {
+      packet.set(prev.bytes, 5 + curMulaw.length);
+    }
+
+    this.prevMulawTx = {
+      seq: seqNum,
+      channel: ch,
+      bytes: curMulaw,
+      ts: now,
+    };
+
     this.dispatchBroadcast(bytesToBase64(packet));
   }
 
@@ -431,7 +517,64 @@ class UdpMeshService {
       return;
     }
 
-    // 2. AUDIO BINER ([0x02, channelNumber, seqH, seqL, ...audioBytes])
+    // 2A. AUDIO G.711 U-LAW + PIGGYBACK FEC ([0x05, ch, seqH, seqL, hasPrev, ...cur, ...prev])
+    if (header === UDP_HEADER_AUDIO_FEC) {
+      if (bytes.byteLength < 7) return;
+      const channelNumber = bytes[1];
+      const activeChannel = this.config.getChannel();
+      if (channelNumber !== activeChannel) return;
+
+      const curSeq = ((bytes[2] << 8) | bytes[3]) & 0xffff;
+      const hasPrev = bytes[4] === 1;
+      const payloadLen = bytes.byteLength - 5;
+      if (hasPrev && (payloadLen < 2 || payloadLen % 2 !== 0)) return;
+      const frameLen = hasPrev ? payloadLen >> 1 : payloadLen;
+      if (frameLen <= 0) return;
+
+      const senderInfo = this.resolveAudioSender(senderIp, channelNumber, now);
+      if (!senderInfo) return;
+      const { peer, resolvedSenderId } = senderInfo;
+      const callsign = peer?.callsign || `UNIT-${senderIp.split('.').pop() || 'P2P'}`;
+
+      const lastSeq = this.lastRxSeqByPeer.get(resolvedSenderId);
+      if (hasPrev && lastSeq !== undefined) {
+        const prevSeq = (curSeq - 1 + 65536) & 0xffff;
+        const deltaPrev = (prevSeq - lastSeq + 65536) & 0xffff;
+        if (deltaPrev > 0 && deltaPrev < 32768) {
+          const prevMulaw = bytes.subarray(5 + frameLen, 5 + frameLen * 2);
+          this.config.onAudioPacket({
+            channelNumber,
+            seqNum: prevSeq,
+            pcmBuffer: decodeMulawToPcm16Buffer(prevMulaw),
+            senderIp,
+            senderId: resolvedSenderId,
+            senderCallsign: callsign,
+          });
+        }
+      }
+
+      if (lastSeq === undefined) {
+        this.lastRxSeqByPeer.set(resolvedSenderId, curSeq);
+      } else {
+        const curDelta = (curSeq - lastSeq + 65536) & 0xffff;
+        if (curDelta > 0 && curDelta < 32768) {
+          this.lastRxSeqByPeer.set(resolvedSenderId, curSeq);
+        }
+      }
+
+      const curMulaw = bytes.subarray(5, 5 + frameLen);
+      this.config.onAudioPacket({
+        channelNumber,
+        seqNum: curSeq,
+        pcmBuffer: decodeMulawToPcm16Buffer(curMulaw),
+        senderIp,
+        senderId: resolvedSenderId,
+        senderCallsign: callsign,
+      });
+      return;
+    }
+
+    // 2B. AUDIO BINER PCM16 ([0x02, channelNumber, seqH, seqL, ...audioBytes])
     if (header === UDP_HEADER_AUDIO) {
       if (bytes.byteLength < 6) return;
       const channelNumber = bytes[1];
@@ -445,48 +588,18 @@ class UdpMeshService {
       const pcmCopy = new Uint8Array(alignedLen);
       pcmCopy.set(bytes.subarray(4, 4 + alignedLen));
 
-      // Identifikasi user pengirim dari tabel IP -> Peer agar sorotan cyan di grid menyala
-      let mappedId = senderIp ? this.peerIdByIp.get(senderIp) : undefined;
-      if (!mappedId && senderIp) {
-        for (const p of this.peersById.values()) {
-          if (p.ip === senderIp) {
-            mappedId = p.id;
-            break;
-          }
-        }
-      }
+      const senderInfo = this.resolveAudioSender(senderIp, channelNumber, now);
+      if (!senderInfo) return;
+      const { peer, resolvedSenderId } = senderInfo;
 
-      let peer = mappedId ? this.peersById.get(mappedId) : undefined;
-      if (!peer && senderIp && this.peersById.size < UDP_MAX_GRID_USERS) {
-        const fallbackId = `udp-${senderIp}`;
-        const fallbackCallsign = `UNIT-${senderIp.split('.').pop() || 'LAN'}`;
-        peer = {
-          id: fallbackId,
-          deviceId: fallbackId,
-          callsign: fallbackCallsign,
-          ip: senderIp,
-          channel: channelNumber,
-          speaking: true,
-          speakingUntil: now + 700,
-          lastHeartbeatTs: now,
-        };
-        this.peersById.set(fallbackId, peer);
-        this.peerIdByIp.set(senderIp, fallbackId);
-        this.emitPeers();
-      } else if (peer) {
-        const wasSpeaking = peer.speaking;
-        peer.speaking = true;
-        peer.speakingUntil = now + 700;
-        peer.lastHeartbeatTs = now;
-        if (!wasSpeaking) {
-          this.emitPeers();
+      const lastSeq = this.lastRxSeqByPeer.get(resolvedSenderId);
+      if (lastSeq === undefined) {
+        this.lastRxSeqByPeer.set(resolvedSenderId, seqNum);
+      } else {
+        const curDelta = (seqNum - lastSeq + 65536) & 0xffff;
+        if (curDelta > 0 && curDelta < 32768) {
+          this.lastRxSeqByPeer.set(resolvedSenderId, seqNum);
         }
-      }
-
-      const resolvedSenderId = peer?.id || `udp-${senderIp || 'peer'}`;
-      if (resolvedSenderId === this.config.myId) {
-        if (senderIp) this.selfIps.add(senderIp);
-        return;
       }
 
       this.config.onAudioPacket({
@@ -625,6 +738,7 @@ class UdpMeshService {
     for (const [id, peer] of this.peersById.entries()) {
       if (now - peer.lastHeartbeatTs > UDP_PEER_TIMEOUT_MS) {
         this.peersById.delete(id);
+        this.lastRxSeqByPeer.delete(id);
         if (peer.ip && this.peerIdByIp.get(peer.ip) === id) {
           this.peerIdByIp.delete(peer.ip);
         }
@@ -638,6 +752,58 @@ class UdpMeshService {
     if (changed) {
       this.emitPeers();
     }
+  }
+
+  private resolveAudioSender(
+    senderIp: string,
+    channelNumber: number,
+    now: number
+  ): { peer?: UdpMeshPeer; resolvedSenderId: string } | null {
+    if (!this.config) return null;
+    let mappedId = senderIp ? this.peerIdByIp.get(senderIp) : undefined;
+    if (!mappedId && senderIp) {
+      for (const p of this.peersById.values()) {
+        if (p.ip === senderIp) {
+          mappedId = p.id;
+          break;
+        }
+      }
+    }
+
+    let peer = mappedId ? this.peersById.get(mappedId) : undefined;
+    if (!peer && senderIp && this.peersById.size < UDP_MAX_GRID_USERS) {
+      const fallbackId = `udp-${senderIp}`;
+      const fallbackCallsign = `UNIT-${senderIp.split('.').pop() || 'LAN'}`;
+      peer = {
+        id: fallbackId,
+        deviceId: fallbackId,
+        callsign: fallbackCallsign,
+        ip: senderIp,
+        channel: channelNumber,
+        speaking: true,
+        speakingUntil: now + 700,
+        lastHeartbeatTs: now,
+      };
+      this.peersById.set(fallbackId, peer);
+      this.peerIdByIp.set(senderIp, fallbackId);
+      this.emitPeers();
+    } else if (peer) {
+      const wasSpeaking = peer.speaking;
+      peer.speaking = true;
+      peer.speakingUntil = now + 700;
+      peer.lastHeartbeatTs = now;
+      if (!wasSpeaking) {
+        this.emitPeers();
+      }
+    }
+
+    const resolvedSenderId = peer?.id || `udp-${senderIp || 'peer'}`;
+    if (resolvedSenderId === this.config.myId) {
+      if (senderIp) this.selfIps.add(senderIp);
+      return null;
+    }
+
+    return { peer, resolvedSenderId };
   }
 
   private emitPeers(): void {

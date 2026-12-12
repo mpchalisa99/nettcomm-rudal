@@ -158,13 +158,13 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    // Target pre-buffer ~90 ms (80-100 ms range, ~3 frame cushion) before output starts
-    this.prebufferMs = 90;
-    // Overflow ceiling 220 ms -> trim/jump read pointer to newest 80 ms
-    this.maxBufferMs = 220;
-    this.trimTargetMs = 80;
-    // 10 ms smooth fade-out on packet loss / underrun
-    this.plcFadeMs = 10;
+    // Target pre-buffer awal ~80 ms (2 frame @ 40ms) saat mulai bicara baru (tetap realtime)
+    this.prebufferMs = 80;
+    // Overflow ceiling 320 ms -> trim/jump read pointer ke 100 ms terbaru agar lonjakan burst Wi-Fi terserap mulus
+    this.maxBufferMs = 320;
+    this.trimTargetMs = 100;
+    // 36 ms smooth exponential fade-out pada packet loss / micro-underrun agar bebas bunyi putus-putus
+    this.plcFadeMs = 36;
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -198,22 +198,22 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
       const outRate = sampleRate || 48000;
-      const cap = Math.max(16384, Math.ceil(outRate * 0.65));
+      const cap = Math.max(24576, Math.ceil(outRate * 0.8));
       slot = {
         ring: new Float32Array(cap),
         cap,
         readIdx: 0,
         writeIdx: 0,
         count: 0,
-        lastActiveMs: currentTime * 1000,
+        lastActiveMs: 0,
         firstPendingMs: currentTime * 1000,
         isPrimed: false,
         queuedFrames: 0,
-        fadeInRemaining: 128,
+        fadeInRemaining: 96,
         prevInSample: 0,
         lastOutSample: 0,
         plcTailRemaining: 0,
-        plcTotalSamples: Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000)),
+        plcTotalSamples: Math.max(256, Math.round((outRate * this.plcFadeMs) / 1000)),
         agcGain: 1.0,
         hasSeq: false,
         lastSeq: 0,
@@ -228,32 +228,37 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     const outRate = sampleRate || 48000;
     const slot = this.getOrCreateSlot(senderId);
     const nowMs = currentTime * 1000;
+    const isFreshUtterance = slot.lastActiveMs === 0 || nowMs - slot.lastActiveMs > 420;
 
-    // 16-bit sequence check (0..65535 wraparound safe): buang paket duplikat / telat datang
+    // 16-bit sequence check (0..65535 wraparound safe): buang duplikat & paket sangat usang (>12 frame tertinggal)
     if (seq !== undefined) {
       if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
         const delta = (seq - slot.lastSeq + 65536) % 65536;
-        if (delta === 0 || delta > 32768) {
+        if (delta === 0 || (delta > 32768 && 65536 - delta > 12)) {
           return;
         }
+        if (delta < 32768) {
+          slot.lastSeq = seq;
+        }
+      } else {
+        slot.hasSeq = true;
+        slot.lastSeq = seq;
       }
-      slot.hasSeq = true;
-      slot.lastSeq = seq;
     }
 
-    const maxOccupancySamples = Math.max(1600, Math.round((outRate * this.maxBufferMs) / 1000));
-    const targetTrimSamples = Math.max(640, Math.round((outRate * this.trimTargetMs) / 1000));
+    const maxOccupancySamples = Math.max(2400, Math.round((outRate * this.maxBufferMs) / 1000));
+    const targetTrimSamples = Math.max(960, Math.round((outRate * this.trimTargetMs) / 1000));
 
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
 
-    // Overflow Catch-Up (>220 ms): lompati penunjuk baca ke 80 ms terbaru agar latensi tidak menumpuk
+    // Overflow Catch-Up (>320 ms): lompati penunjuk baca ke 100 ms terbaru agar latensi tetap realtime
     if (slot.count + outCount > maxOccupancySamples) {
       const dropCount = Math.max(0, slot.count - targetTrimSamples);
       if (dropCount > 0) {
         slot.readIdx = (slot.readIdx + dropCount) % slot.cap;
         slot.count -= dropCount;
-        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96);
+        slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 64);
       }
       if (slot.count + outCount > slot.cap) {
         slot.readIdx = 0;
@@ -261,7 +266,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
         slot.count = 0;
         slot.queuedFrames = 0;
         slot.isPrimed = false;
-        slot.fadeInRemaining = 128;
+        slot.fadeInRemaining = 96;
       }
     }
 
@@ -277,7 +282,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
       if (a > maxAbs) maxAbs = a;
     }
     const peakNorm = maxAbs / 32768;
-    const targetAgc = peakNorm > 0.015 && peakNorm < 0.45 ? Math.min(1.5, 0.56 / peakNorm) : 1.0;
+    const targetAgc = peakNorm > 0.015 && peakNorm < 0.45 ? Math.min(1.5, 0.56 / pkSafe(peakNorm)) : 1.0;
     const prevAgc = slot.agcGain;
     const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.16;
     slot.agcGain = nextAgc;
@@ -310,11 +315,14 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     slot.lastActiveMs = nowMs;
     slot.queuedFrames += 1;
 
-    // Pre-buffer ~80-100ms (~3 frame) sebelum memutar audio ke speaker
+    // Saat awal bicara baru: pre-buffer ~80 ms (2 frame).
+    // Saat bicara sedang berlangsung (underrun sesaat): langsung lanjutkan pemutaran pada 1 frame berikutnya tanpa jeda 120 ms!
     const prebufferSamples = Math.max(640, Math.round((outRate * this.prebufferMs) / 1000));
-    if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) {
-      slot.isPrimed = true;
-      slot.plcTailRemaining = 0;
+    if (!slot.isPrimed) {
+      if (!isFreshUtterance || slot.count >= prebufferSamples || slot.queuedFrames >= 2) {
+        slot.isPrimed = true;
+        slot.plcTailRemaining = 0;
+      }
     }
   }
 
@@ -334,12 +342,12 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     outChannel.fill(0);
     const outRate = sampleRate || 48000;
     const nowMs = currentTime * 1000;
-    const plcTotal = Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000));
+    const plcTotal = Math.max(256, Math.round((outRate * this.plcFadeMs) / 1000));
     let activePeerCount = 0;
 
     for (const [peerId, slot] of this.peerRings.entries()) {
-      // Timeout pengaman 110ms bila pengirim berhenti bicara sebelum 3 frame terkumpul
-      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) {
+      // Timeout pengaman 70 ms bila pengirim berhenti bicara sebelum 2 frame terkumpul
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 70) {
         slot.isPrimed = true;
       }
 
@@ -351,7 +359,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
           slot.readIdx = (slot.readIdx + 1) % slot.cap;
           slot.count--;
           if (slot.fadeInRemaining > 0) {
-            const ramp = (129 - slot.fadeInRemaining) / 128;
+            const ramp = (97 - slot.fadeInRemaining) / 96;
             sample *= ramp;
             slot.fadeInRemaining--;
           }
@@ -359,32 +367,29 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
           outChannel[i] += sample;
         }
         if (toRead < len) {
-          // Underrun / paket hilang di udara: lakukan PLC fade-out halus 10 ms tanpa bunyi 'klik'
+          // Micro-underrun / paket telat: PLC exponential decay lembut tanpa memblokir 120 ms pada frame berikutnya
           slot.plcTotalSamples = plcTotal;
           slot.plcTailRemaining = plcTotal;
           for (let i = toRead; i < len; i++) {
-            const gain = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
-            const decayed = slot.lastOutSample * gain;
-            outChannel[i] += decayed;
+            slot.lastOutSample *= 0.992;
+            outChannel[i] += slot.lastOutSample;
             if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
           }
-          slot.lastOutSample = slot.lastOutSample * (slot.plcTailRemaining / plcTotal);
-          slot.isPrimed = false;
-          slot.queuedFrames = 0;
-          slot.firstPendingMs = nowMs;
-          slot.fadeInRemaining = 128;
+          slot.fadeInRemaining = 64;
         }
       } else if (slot.plcTailRemaining > 0) {
         activePeerCount++;
-        const total = slot.plcTotalSamples || plcTotal;
         const tailN = Math.min(len, slot.plcTailRemaining);
         for (let i = 0; i < tailN; i++) {
-          const gain = slot.plcTailRemaining / total;
-          outChannel[i] += slot.lastOutSample * gain;
+          slot.lastOutSample *= 0.992;
+          outChannel[i] += slot.lastOutSample;
           slot.plcTailRemaining--;
         }
         if (slot.plcTailRemaining <= 0) {
           slot.lastOutSample = 0;
+          slot.isPrimed = false;
+          slot.queuedFrames = 0;
+          slot.firstPendingMs = nowMs;
         }
       } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
         this.peerRings.delete(peerId);
@@ -409,6 +414,10 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
 
     return true;
   }
+}
+
+function pkSafe(v) {
+  return v > 0.001 ? v : 0.001;
 }
 
 registerProcessor('tactical-tx-capture-processor', TacticalTxCaptureProcessor);

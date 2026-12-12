@@ -99,8 +99,10 @@ export function getOrCreateCompatibleAudioContext(
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxClass) return null;
 
+      const isAndroid =
+        typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
       try {
-        ctx = new AudioCtxClass({ latencyHint: 'interactive' });
+        ctx = new AudioCtxClass({ latencyHint: isAndroid ? 'balanced' : 'interactive' });
       } catch {
         // Fallback for older iOS Safari / HarmonyOS WebViews that reject AudioContextOptions
         ctx = new AudioCtxClass();

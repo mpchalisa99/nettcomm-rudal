@@ -488,7 +488,7 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
       } = propsRef.current;
 
       if (barSide === 'left') {
-        // KIRI = Indikator Suara Masuk (RX) Real-Time dari AnalyserNode (Biru Muda #7DD3FC / #BAE6FD)
+        // KIRI = Indikator Suara Masuk (RX) Real-Time dari AnalyserNode (Orange HUD #FF8C00 / #F97316)
         const rxVal = snap.rxLevel > 3 ? snap.rxLevel : hasRxSpeaker ? 24 : 0;
         const isRxActive = rxVal > 3;
 
@@ -500,11 +500,11 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
             const weight = 0.55 + ((i % 4) * 0.18 + baseH / 24) * 0.5;
             const dynamicH = Math.max(6, Math.min(28, Math.round(6 + (rxVal / 100) * 22 * weight)));
             el.style.height = `${dynamicH}px`;
-            el.style.backgroundColor = rxVal > 45 ? '#BAE6FD' : '#7DD3FC';
-            el.style.boxShadow = '0 0 8px rgba(125, 211, 252, 0.78)';
+            el.style.backgroundColor = rxVal > 45 ? '#FF8C00' : '#F97316';
+            el.style.boxShadow = '0 0 8px rgba(249, 115, 22, 0.72)';
           } else {
             el.style.height = `${Math.max(5, Math.round(baseH * 0.58))}px`;
-            el.style.backgroundColor = 'rgba(125, 211, 252, 0.35)';
+            el.style.backgroundColor = 'rgba(100, 116, 139, 0.45)';
             el.style.boxShadow = 'none';
           }
         }
@@ -552,7 +552,7 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
           style={{
             height: `${Math.max(5, Math.round(h * 0.58))}px`,
             backgroundColor:
-              side === 'left' ? 'rgba(125, 211, 252, 0.35)' : 'rgba(56, 189, 248, 0.35)',
+              side === 'left' ? 'rgba(100, 116, 139, 0.45)' : 'rgba(56, 189, 248, 0.35)',
           }}
           className="w-[4px] rounded-full transition-all duration-75"
         />
@@ -1048,6 +1048,7 @@ export default function App() {
   const rxRingSetupPromiseRef = useRef<Promise<boolean> | null>(null);
   const rxMasterGainNodeRef = useRef<GainNode | null>(null);
   const rxAnalyserNodeRef = useRef<AnalyserNode | null>(null);
+  const lastAppliedRxGainRef = useRef<number>(-1);
   const rxNextStartTimeMapRef = useRef<Map<string, number>>(new Map());
   const txBinarySeqRef = useRef<number>(0);
   const conferenceVoiceHangUntilRef = useRef<number>(0);
@@ -1520,6 +1521,10 @@ export default function App() {
       const targetGain = shouldMuteSpeaker
         ? 0
         : Math.max(0.5, Math.min(3.5, rxGainBoostRef.current || 2.2));
+      if (Math.abs(targetGain - lastAppliedRxGainRef.current) < 0.001) {
+        return;
+      }
+      lastAppliedRxGainRef.current = targetGain;
       try {
         rxGainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.008);
       } catch {
@@ -1644,9 +1649,11 @@ export default function App() {
       const rxGainNode = ctx.createGain();
       const shouldMuteSpeaker =
         commModeRef.current === 'PTT' && isTransmittingRef.current;
-      rxGainNode.gain.value = shouldMuteSpeaker
+      const initialGain = shouldMuteSpeaker
         ? 0
         : Math.max(0.5, Math.min(3.5, rxGainBoostRef.current || 2.2));
+      rxGainNode.gain.value = initialGain;
+      lastAppliedRxGainRef.current = initialGain;
 
       const rumbleCutFilter = ctx.createBiquadFilter();
       rumbleCutFilter.type = 'highpass';
@@ -1705,6 +1712,7 @@ export default function App() {
     onlineTxInt16SampleCountRef.current = 0;
     onlineTxLastFlushTsRef.current = 0;
     onlineTxHasSpeechInSegmentRef.current = false;
+    udpMeshService.resetAudioTxState();
     if (pttStopRetryTimerRef.current) {
       window.clearTimeout(pttStopRetryTimerRef.current);
       pttStopRetryTimerRef.current = null;
@@ -2031,21 +2039,28 @@ export default function App() {
     (senderId: string, seq: number, scope: 'RX' | 'RELAY'): boolean => {
       const key = `${scope}:${senderId}`;
       const now = Date.now();
+      const seq16 = seq & 0xffff;
       let entry = seenBinaryAudioSeqRef.current.get(key);
-      if (!entry || now - entry.updatedAt > 2500 || Math.abs(seq - entry.maxSeq) > 2000) {
-        entry = { maxSeq: seq, recentSet: new Set([seq]), updatedAt: now };
+      if (!entry || now - entry.updatedAt > 2500) {
+        entry = { maxSeq: seq16, recentSet: new Set([seq16]), updatedAt: now };
         seenBinaryAudioSeqRef.current.set(key, entry);
         return false;
       }
-      if (entry.recentSet.has(seq)) {
+      const delta = (seq16 - entry.maxSeq + 65536) & 0xffff;
+      if (delta > 1200 && delta < 64336) {
+        entry = { maxSeq: seq16, recentSet: new Set([seq16]), updatedAt: now };
+        seenBinaryAudioSeqRef.current.set(key, entry);
+        return false;
+      }
+      if (entry.recentSet.has(seq16)) {
         return true;
       }
-      if (seq < entry.maxSeq && entry.maxSeq - seq > 48) {
+      if (delta > 32768 && 65536 - delta > 16) {
         return true;
       }
-      entry.recentSet.add(seq);
-      if (seq > entry.maxSeq) {
-        entry.maxSeq = seq;
+      entry.recentSet.add(seq16);
+      if (delta > 0 && delta < 32768) {
+        entry.maxSeq = seq16;
       }
       if (entry.recentSet.size > 64) {
         const oldest = entry.recentSet.values().next().value;
@@ -2254,9 +2269,9 @@ export default function App() {
         pcmBuffer,
       });
 
-      // 0. Zero-Master Offline LAN Auto P2P via AndroidUDP Broadcast ([0x02, channelNumber, ...pcmBytes])
+      // 0. Zero-Master Offline LAN Auto P2P via AndroidUDP Broadcast (sinkron seqNum dengan WebRTC)
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        udpMeshService.sendAudio(channel, pcmBuffer);
+        udpMeshService.sendAudio(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
       }
 
       // 1. Local BroadcastChannel
@@ -4464,6 +4479,11 @@ export default function App() {
       onlineTxLastFlushTsRef.current = txStartTs;
       onlineTxHasSpeechInSegmentRef.current = false;
 
+      if (!isConference) {
+        rxCooldownUntilRef.current = 0;
+        isRxPlayingAudioRef.current = false;
+      }
+
       // Jalur RX selalu terbuka setiap saat; di mode PTT (HT), gain speaker dikecilkan ke 0 selama bicara aktif (half-duplex bersih)
       ensureRxPlaybackGraph();
       syncRxSpeakerGain(!isConference);
@@ -4939,6 +4959,7 @@ export default function App() {
     }
 
     rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
+    udpMeshService.resetAudioTxState();
     // Speaker langsung kembali siap menerima suara saat tombol PTT dilepas
     syncRxSpeakerGain(false);
 
@@ -5113,10 +5134,11 @@ export default function App() {
 
         const now = Date.now();
         const inCooldown =
-          now < rxCooldownUntilRef.current ||
-          isRxPlayingAudioRef.current ||
-          Boolean(remoteActiveTxRef.current) ||
-          Boolean(pttLockOwnerIdRef.current);
+          !isTransmittingRef.current &&
+          (now < rxCooldownUntilRef.current ||
+            isRxPlayingAudioRef.current ||
+            Boolean(remoteActiveTxRef.current) ||
+            Boolean(pttLockOwnerIdRef.current));
 
         // Strict Half-Duplex: mute microphone pre-amp gain saat RX memutar suara / dalam masa cooldown 800 ms
         if (voxPreAmpGainRef.current && audioCtxRef.current) {
@@ -5844,6 +5866,7 @@ export default function App() {
     rxRingSetupPromiseRef.current = null;
     rxMasterGainNodeRef.current = null;
     rxAnalyserNodeRef.current = null;
+    lastAppliedRxGainRef.current = -1;
     liveAudioMeterStore.update({ rxLevel: 0, micLevel: 0, voxInputLevel: 0 }, true);
     if (rxPlaybackEndTimerRef.current) {
       window.clearTimeout(rxPlaybackEndTimerRef.current);
@@ -7264,13 +7287,16 @@ export default function App() {
               className="w-11 h-11 sm:w-12 sm:h-12 object-contain shrink-0"
             />
             <h1
-              style={{
-                color: '#0A2463',
-                WebkitTextStroke: '0.8px #FFFFFF',
-                paintOrder: 'stroke fill',
-                textShadow:
-                  '-0.8px -0.8px 0 #FFFFFF, 0.8px -0.8px 0 #FFFFFF, -0.8px 0.8px 0 #FFFFFF, 0.8px 0.8px 0 #FFFFFF',
-              }}
+              style={
+                connectionMode === 'ONLINE_INTERNET'
+                  ? {
+                      color: '#EF4444',
+                      textShadow: '0 0 12px rgba(239, 68, 68, 0.55)',
+                    }
+                  : {
+                      color: '#FFFFFF',
+                    }
+              }
               className="flex-1 text-center font-tactical text-[20px] sm:text-[22px] leading-none font-extrabold tracking-[0.04em] truncate"
             >
               DUAL-COMM DISKOMLEKAU

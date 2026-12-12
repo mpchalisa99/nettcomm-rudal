@@ -184,9 +184,11 @@ export function getOrCreateInteractiveAudioContext(
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxClass) return null;
 
+      const isAndroid =
+        typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
       try {
         ctx = new AudioCtxClass({
-          latencyHint: 'interactive',
+          latencyHint: isAndroid ? 'balanced' : 'interactive',
         });
       } catch {
         ctx = new AudioCtxClass();
@@ -334,10 +336,10 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     super();
     this.peerRings = new Map();
     this.muted = false;
-    this.prebufferMs = 90;
-    this.maxBufferMs = 220;
-    this.trimTargetMs = 80;
-    this.plcFadeMs = 10;
+    this.prebufferMs = 80;
+    this.maxBufferMs = 320;
+    this.trimTargetMs = 100;
+    this.plcFadeMs = 36;
     this.port.onmessage = (event) => {
       const data = event.data;
       if (!data) return;
@@ -354,8 +356,8 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     let slot = this.peerRings.get(senderId);
     if (!slot) {
       const outRate = sampleRate || 48000;
-      const cap = Math.max(16384, Math.ceil(outRate * 0.65));
-      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: currentTime * 1000, firstPendingMs: currentTime * 1000, isPrimed: false, queuedFrames: 0, fadeInRemaining: 128, prevInSample: 0, lastOutSample: 0, plcTailRemaining: 0, plcTotalSamples: Math.max(128, Math.round((outRate * 10) / 1000)), agcGain: 1.0, hasSeq: false, lastSeq: 0 };
+      const cap = Math.max(24576, Math.ceil(outRate * 0.8));
+      slot = { ring: new Float32Array(cap), cap, readIdx: 0, writeIdx: 0, count: 0, lastActiveMs: 0, firstPendingMs: currentTime * 1000, isPrimed: false, queuedFrames: 0, fadeInRemaining: 96, prevInSample: 0, lastOutSample: 0, plcTailRemaining: 0, plcTotalSamples: Math.max(256, Math.round((outRate * this.plcFadeMs) / 1000)), agcGain: 1.0, hasSeq: false, lastSeq: 0 };
       this.peerRings.set(senderId, slot);
     }
     return slot;
@@ -365,28 +367,31 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     const outRate = sampleRate || 48000;
     const slot = this.getOrCreateSlot(senderId);
     const nowMs = currentTime * 1000;
+    const isFreshUtterance = slot.lastActiveMs === 0 || nowMs - slot.lastActiveMs > 420;
     if (seq !== undefined) {
       if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
         const delta = (seq - slot.lastSeq + 65536) % 65536;
-        if (delta === 0 || delta > 32768) return;
+        if (delta === 0 || (delta > 32768 && 65536 - delta > 12)) return;
+        if (delta < 32768) slot.lastSeq = seq;
+      } else {
+        slot.hasSeq = true;
+        slot.lastSeq = seq;
       }
-      slot.hasSeq = true;
-      slot.lastSeq = seq;
     }
-    const maxOcc = Math.max(1600, Math.round((outRate * this.maxBufferMs) / 1000));
-    const trimTo = Math.max(640, Math.round((outRate * this.trimTargetMs) / 1000));
+    const maxOcc = Math.max(2400, Math.round((outRate * this.maxBufferMs) / 1000));
+    const trimTo = Math.max(960, Math.round((outRate * this.trimTargetMs) / 1000));
     const ratio = outRate / inRate;
     const outCount = ratio === 1 ? pcm16.length : Math.max(1, Math.round(pcm16.length * ratio));
     if (slot.count + outCount > maxOcc) {
       const drop = Math.max(0, slot.count - trimTo);
-      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96); }
-      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; slot.queuedFrames = 0; slot.isPrimed = false; slot.fadeInRemaining = 128; }
+      if (drop > 0) { slot.readIdx = (slot.readIdx + drop) % slot.cap; slot.count -= drop; slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 64); }
+      if (slot.count + outCount > slot.cap) { slot.readIdx = 0; slot.writeIdx = 0; slot.count = 0; slot.queuedFrames = 0; slot.isPrimed = false; slot.fadeInRemaining = 96; }
     }
     if (slot.count === 0) { slot.firstPendingMs = nowMs; slot.queuedFrames = 0; }
     let maxAbs = 0;
     for (let i = 0; i < pcm16.length; i++) { const a = Math.abs(pcm16[i]); if (a > maxAbs) maxAbs = a; }
     const pk = maxAbs / 32768;
-    const targetAgc = pk > 0.015 && pk < 0.45 ? Math.min(1.5, 0.56 / pk) : 1.0;
+    const targetAgc = pk > 0.015 && pk < 0.45 ? Math.min(1.5, 0.56 / pkSafe(pk)) : 1.0;
     const prevAgc = slot.agcGain;
     const nextAgc = prevAgc + (targetAgc - prevAgc) * 0.16;
     slot.agcGain = nextAgc;
@@ -417,7 +422,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     slot.lastActiveMs = nowMs;
     slot.queuedFrames += 1;
     const prebufferSamples = Math.max(640, Math.round((outRate * this.prebufferMs) / 1000));
-    if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) { slot.isPrimed = true; slot.plcTailRemaining = 0; }
+    if (!slot.isPrimed && (!isFreshUtterance || slot.count >= prebufferSamples || slot.queuedFrames >= 2)) { slot.isPrimed = true; slot.plcTailRemaining = 0; }
   }
   process(_inputs, outputs) {
     const output = outputs[0];
@@ -431,10 +436,10 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     out.fill(0);
     const outRate = sampleRate || 48000;
     const nowMs = currentTime * 1000;
-    const plcTotal = Math.max(128, Math.round((outRate * this.plcFadeMs) / 1000));
+    const plcTotal = Math.max(256, Math.round((outRate * this.plcFadeMs) / 1000));
     let activePeers = 0;
     for (const [peerId, slot] of this.peerRings.entries()) {
-      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) slot.isPrimed = true;
+      if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 70) slot.isPrimed = true;
       if (slot.isPrimed && slot.count > 0) {
         activePeers++;
         const n = Math.min(len, slot.count);
@@ -442,7 +447,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
           let s = slot.ring[slot.readIdx];
           slot.readIdx = (slot.readIdx + 1) % slot.cap;
           slot.count--;
-          if (slot.fadeInRemaining > 0) { s *= (129 - slot.fadeInRemaining) / 128; slot.fadeInRemaining--; }
+          if (slot.fadeInRemaining > 0) { s *= (97 - slot.fadeInRemaining) / 96; slot.fadeInRemaining--; }
           slot.lastOutSample = s;
           out[i] += s;
         }
@@ -450,22 +455,21 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
           slot.plcTotalSamples = plcTotal;
           slot.plcTailRemaining = plcTotal;
           for (let i = n; i < len; i++) {
-            const gain = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
-            out[i] += slot.lastOutSample * gain;
+            slot.lastOutSample *= 0.992;
+            out[i] += slot.lastOutSample;
             if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
           }
-          slot.lastOutSample = slot.lastOutSample * (slot.plcTailRemaining / plcTotal);
-          slot.isPrimed = false; slot.queuedFrames = 0; slot.firstPendingMs = nowMs; slot.fadeInRemaining = 128;
+          slot.fadeInRemaining = 64;
         }
       } else if (slot.plcTailRemaining > 0) {
         activePeers++;
-        const total = slot.plcTotalSamples || plcTotal;
         const tailN = Math.min(len, slot.plcTailRemaining);
         for (let i = 0; i < tailN; i++) {
-          out[i] += slot.lastOutSample * (slot.plcTailRemaining / total);
+          slot.lastOutSample *= 0.992;
+          out[i] += slot.lastOutSample;
           slot.plcTailRemaining--;
         }
-        if (slot.plcTailRemaining <= 0) slot.lastOutSample = 0;
+        if (slot.plcTailRemaining <= 0) { slot.lastOutSample = 0; slot.isPrimed = false; slot.queuedFrames = 0; slot.firstPendingMs = nowMs; }
       } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
         this.peerRings.delete(peerId);
       }
@@ -480,6 +484,7 @@ class JitterRingBufferProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
+function pkSafe(v) { return v > 0.001 ? v : 0.001; }
 function activePeerCountSafe(n) { return n > 1 ? n : 1; }
 registerProcessor('tactical-tx-capture-processor', TacticalTxCaptureProcessor);
 registerProcessor('tactical-rx-ring-mixer-processor', JitterRingBufferProcessor);
@@ -562,10 +567,10 @@ export function createRxJitterRingFallbackProcessor(
     }
 
     const peerRings = new Map<string, FallbackSlot>();
-    const prebufferSamples = Math.max(640, Math.round((outRate * 90) / 1000));
-    const maxOccupancySamples = Math.max(1600, Math.round((outRate * 220) / 1000));
-    const targetTrimSamples = Math.max(640, Math.round((outRate * 80) / 1000));
-    const plcTotal = Math.max(128, Math.round((outRate * 10) / 1000));
+    const prebufferSamples = Math.max(640, Math.round((outRate * 80) / 1000));
+    const maxOccupancySamples = Math.max(2400, Math.round((outRate * 320) / 1000));
+    const targetTrimSamples = Math.max(960, Math.round((outRate * 100) / 1000));
+    const plcTotal = Math.max(256, Math.round((outRate * 36) / 1000));
 
     processor.onaudioprocess = (ev) => {
       const out = ev.outputBuffer.getChannelData(0);
@@ -576,7 +581,7 @@ export function createRxJitterRingFallbackProcessor(
       const nowMs = Date.now();
       let activePeers = 0;
       for (const [peerId, slot] of peerRings.entries()) {
-        if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 110) {
+        if (!slot.isPrimed && slot.count > 0 && nowMs - slot.firstPendingMs >= 70) {
           slot.isPrimed = true;
         }
         if (slot.isPrimed && slot.count > 0) {
@@ -587,7 +592,7 @@ export function createRxJitterRingFallbackProcessor(
             slot.readIdx = (slot.readIdx + 1) % slot.cap;
             slot.count--;
             if (slot.fadeInRemaining > 0) {
-              s *= (129 - slot.fadeInRemaining) / 128;
+              s *= (97 - slot.fadeInRemaining) / 96;
               slot.fadeInRemaining--;
             }
             slot.lastOutSample = s;
@@ -597,25 +602,26 @@ export function createRxJitterRingFallbackProcessor(
             slot.plcTotalSamples = plcTotal;
             slot.plcTailRemaining = plcTotal;
             for (let i = n; i < len; i++) {
-              const g = slot.plcTailRemaining > 0 ? slot.plcTailRemaining / plcTotal : 0;
-              out[i] += slot.lastOutSample * g;
+              slot.lastOutSample *= 0.992;
+              out[i] += slot.lastOutSample;
               if (slot.plcTailRemaining > 0) slot.plcTailRemaining--;
             }
-            slot.lastOutSample *= slot.plcTailRemaining / plcTotal;
-            slot.isPrimed = false;
-            slot.queuedFrames = 0;
-            slot.firstPendingMs = nowMs;
-            slot.fadeInRemaining = 128;
+            slot.fadeInRemaining = 64;
           }
         } else if (slot.plcTailRemaining > 0) {
           activePeers++;
           const tailN = Math.min(len, slot.plcTailRemaining);
-          const total = slot.plcTotalSamples || plcTotal;
           for (let i = 0; i < tailN; i++) {
-            out[i] += slot.lastOutSample * (slot.plcTailRemaining / total);
+            slot.lastOutSample *= 0.992;
+            out[i] += slot.lastOutSample;
             slot.plcTailRemaining--;
           }
-          if (slot.plcTailRemaining <= 0) slot.lastOutSample = 0;
+          if (slot.plcTailRemaining <= 0) {
+            slot.lastOutSample = 0;
+            slot.isPrimed = false;
+            slot.queuedFrames = 0;
+            slot.firstPendingMs = nowMs;
+          }
         } else if (slot.count === 0 && nowMs - slot.lastActiveMs > 4500) {
           peerRings.delete(peerId);
         }
@@ -637,18 +643,18 @@ export function createRxJitterRingFallbackProcessor(
         const nowMs = Date.now();
         let slot = peerRings.get(senderId);
         if (!slot) {
-          const cap = Math.max(16384, Math.ceil(outRate * 0.65));
+          const cap = Math.max(24576, Math.ceil(outRate * 0.8));
           slot = {
             ring: new Float32Array(cap),
             cap,
             readIdx: 0,
             writeIdx: 0,
             count: 0,
-            lastActiveMs: nowMs,
+            lastActiveMs: 0,
             firstPendingMs: nowMs,
             isPrimed: false,
             queuedFrames: 0,
-            fadeInRemaining: 128,
+            fadeInRemaining: 96,
             prevInSample: 0,
             lastOutSample: 0,
             plcTailRemaining: 0,
@@ -658,15 +664,18 @@ export function createRxJitterRingFallbackProcessor(
           };
           peerRings.set(senderId, slot);
         }
+        const isFreshUtterance = slot.lastActiveMs === 0 || nowMs - slot.lastActiveMs > 420;
 
         if (seq !== undefined) {
           const seq16 = seq & 0xffff;
           if (slot.hasSeq && nowMs - slot.lastActiveMs < 2500) {
             const delta = (seq16 - slot.lastSeq + 65536) % 65536;
-            if (delta === 0 || delta > 32768) return;
+            if (delta === 0 || (delta > 32768 && 65536 - delta > 12)) return;
+            if (delta < 32768) slot.lastSeq = seq16;
+          } else {
+            slot.hasSeq = true;
+            slot.lastSeq = seq16;
           }
-          slot.hasSeq = true;
-          slot.lastSeq = seq16;
         }
 
         const ratio = outRate / (inRate || 16000);
@@ -676,7 +685,7 @@ export function createRxJitterRingFallbackProcessor(
           if (drop > 0) {
             slot.readIdx = (slot.readIdx + drop) % slot.cap;
             slot.count -= drop;
-            slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 96);
+            slot.fadeInRemaining = Math.max(slot.fadeInRemaining, 64);
           }
           if (slot.count + outCount > slot.cap) {
             slot.readIdx = 0;
@@ -684,7 +693,7 @@ export function createRxJitterRingFallbackProcessor(
             slot.count = 0;
             slot.queuedFrames = 0;
             slot.isPrimed = false;
-            slot.fadeInRemaining = 128;
+            slot.fadeInRemaining = 96;
           }
         }
 
@@ -717,7 +726,7 @@ export function createRxJitterRingFallbackProcessor(
         slot.prevInSample = pcm16[pcm16.length - 1] / 32768;
         slot.lastActiveMs = nowMs;
         slot.queuedFrames += 1;
-        if (!slot.isPrimed && (slot.count >= prebufferSamples || slot.queuedFrames >= 3)) {
+        if (!slot.isPrimed && (!isFreshUtterance || slot.count >= prebufferSamples || slot.queuedFrames >= 2)) {
           slot.isPrimed = true;
           slot.plcTailRemaining = 0;
         }
