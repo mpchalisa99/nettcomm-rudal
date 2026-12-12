@@ -41,7 +41,6 @@ import {
   MessageSquare,
   Send,
   Users,
-  MicOff,
   Repeat,
   CheckCircle2,
   ScanLine,
@@ -267,6 +266,7 @@ function extractInviteParamsFromUrl() {
 interface LiveAudioMeterSnapshot {
   voxInputLevel: number;
   micLevel: number;
+  rxLevel: number;
   isVocalPatternConfirmed: boolean;
   ambientNoiseFloor: number;
 }
@@ -275,6 +275,7 @@ class LiveAudioMeterStore {
   public current: LiveAudioMeterSnapshot = {
     voxInputLevel: 0,
     micLevel: 0,
+    rxLevel: 0,
     isVocalPatternConfirmed: false,
     ambientNoiseFloor: 4,
   };
@@ -295,6 +296,8 @@ class LiveAudioMeterStore {
       partial.voxInputLevel !== undefined ? partial.voxInputLevel : this.current.voxInputLevel;
     const nextMic =
       partial.micLevel !== undefined ? partial.micLevel : this.current.micLevel;
+    const nextRx =
+      partial.rxLevel !== undefined ? partial.rxLevel : this.current.rxLevel;
     const nextConfirmed =
       partial.isVocalPatternConfirmed !== undefined
         ? partial.isVocalPatternConfirmed
@@ -306,19 +309,28 @@ class LiveAudioMeterStore {
 
     const voxDiff = Math.abs(nextVox - this.current.voxInputLevel);
     const micDiff = Math.abs(nextMic - this.current.micLevel);
+    const rxDiff = Math.abs(nextRx - this.current.rxLevel);
     const confirmedChanged = nextConfirmed !== this.current.isVocalPatternConfirmed;
     const zeroTransition =
       (nextVox === 0 && this.current.voxInputLevel !== 0) ||
-      (nextMic === 0 && this.current.micLevel !== 0);
+      (nextMic === 0 && this.current.micLevel !== 0) ||
+      (nextRx === 0 && this.current.rxLevel !== 0);
 
     // Deadband filter: ignore tiny sub-2% fluctuations unless state transitioned to 0 or confirmed changed
-    if (!forceImmediate && !confirmedChanged && !zeroTransition && voxDiff < 2 && micDiff < 3) {
+    if (
+      !forceImmediate &&
+      !confirmedChanged &&
+      !zeroTransition &&
+      voxDiff < 2 &&
+      micDiff < 2 &&
+      rxDiff < 2
+    ) {
       return;
     }
 
     const now = Date.now();
-    // Throttle direct DOM indicator updates to ~95ms max cadence unless forced or confirmed changed
-    if (!forceImmediate && !confirmedChanged && !zeroTransition && now - this.lastEmitTs < 95) {
+    // Throttle direct DOM indicator updates to ~55ms max cadence for responsive real-time meters
+    if (!forceImmediate && !confirmedChanged && !zeroTransition && now - this.lastEmitTs < 55) {
       return;
     }
 
@@ -326,6 +338,7 @@ class LiveAudioMeterStore {
     this.current = {
       voxInputLevel: nextVox,
       micLevel: nextMic,
+      rxLevel: nextRx,
       isVocalPatternConfirmed: nextConfirmed,
       ambientNoiseFloor: nextFloor,
     };
@@ -448,39 +461,86 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
   const heights = side === 'left' ? LEFT_WAVE_HEIGHTS : RIGHT_WAVE_HEIGHTS;
   const barSpanRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const propsRef = useRef({
+    side,
     isTransmitting,
     voxEnabled,
+    hasActiveLockSpeaker,
     heights,
   });
   propsRef.current = {
+    side,
     isTransmitting,
     voxEnabled,
+    hasActiveLockSpeaker,
     heights,
   };
 
   useEffect(() => {
     const applyDirectWaveDom = (snap: LiveAudioMeterSnapshot) => {
-      const { isTransmitting: tx, voxEnabled: voxOn, heights: hList } = propsRef.current;
-      const activeLevel = Math.max(snap.micLevel, snap.voxInputLevel);
+      const {
+        side: barSide,
+        isTransmitting: tx,
+        voxEnabled: voxOn,
+        hasActiveLockSpeaker: hasRxSpeaker,
+        heights: hList,
+      } = propsRef.current;
+
+      if (barSide === 'left') {
+        // KIRI = Indikator Suara Masuk (RX) Real-Time dari AnalyserNode (Orange HUD #FF8C00 / #F97316)
+        const rxVal = snap.rxLevel > 3 ? snap.rxLevel : hasRxSpeaker ? 24 : 0;
+        const isRxActive = rxVal > 3;
+
+        for (let i = 0; i < hList.length; i++) {
+          const el = barSpanRefs.current[i];
+          if (!el) continue;
+          const baseH = hList[i];
+          if (isRxActive) {
+            const weight = 0.55 + ((i % 4) * 0.18 + baseH / 24) * 0.5;
+            const dynamicH = Math.max(6, Math.min(28, Math.round(6 + (rxVal / 100) * 22 * weight)));
+            el.style.height = `${dynamicH}px`;
+            el.style.backgroundColor = rxVal > 45 ? '#FF8C00' : '#F97316';
+            el.style.boxShadow = '0 0 8px rgba(249, 115, 22, 0.72)';
+          } else {
+            el.style.height = `${Math.max(5, Math.round(baseH * 0.58))}px`;
+            el.style.backgroundColor = 'rgba(100, 116, 139, 0.45)';
+            el.style.boxShadow = 'none';
+          }
+        }
+        return;
+      }
+
+      // KANAN = Indikator Suara Keluar (TX Mic) berwarna Cyan (#38BDF8 / #7DD3FC)
+      const activeTxLevel = Math.max(snap.micLevel, snap.voxInputLevel);
+      const isTxActive = tx || (voxOn && snap.voxInputLevel > 5);
 
       for (let i = 0; i < hList.length; i++) {
         const el = barSpanRefs.current[i];
         if (!el) continue;
-        const h = hList[i];
-        el.style.height = tx
-          ? `${Math.max(5, ((h * Math.max(25, activeLevel)) / 52) % 28)}px`
-          : voxOn && snap.voxInputLevel > 5
-          ? `${Math.max(5, ((h * snap.voxInputLevel) / 80) % 20)}px`
-          : `${Math.max(5, Math.round(h * 0.65))}px`;
+        const baseH = hList[i];
+        if (isTxActive) {
+          const level = tx ? Math.max(14, activeTxLevel) : snap.voxInputLevel;
+          const weight = 0.55 + (((hList.length - 1 - i) % 4) * 0.18 + baseH / 24) * 0.5;
+          const dynamicH = Math.max(6, Math.min(28, Math.round(6 + (level / 100) * 22 * weight)));
+          el.style.height = `${dynamicH}px`;
+          el.style.backgroundColor = level > 45 ? '#7DD3FC' : '#38BDF8';
+          el.style.boxShadow = '0 0 8px rgba(56, 189, 248, 0.75)';
+        } else {
+          el.style.height = `${Math.max(5, Math.round(baseH * 0.58))}px`;
+          el.style.backgroundColor = 'rgba(56, 189, 248, 0.35)';
+          el.style.boxShadow = 'none';
+        }
       }
     };
 
     applyDirectWaveDom(liveAudioMeterStore.getSnapshot());
     return liveAudioMeterStore.subscribe(applyDirectWaveDom);
-  }, [isTransmitting, voxEnabled, side]);
+  }, [isTransmitting, voxEnabled, hasActiveLockSpeaker, side]);
 
   return (
-    <div className="flex items-center gap-[3px]">
+    <div
+      className="flex items-center gap-[3px]"
+      aria-label={side === 'left' ? 'Indikator Audio Masuk (RX)' : 'Indikator Suara Mikrofon (TX)'}
+    >
       {heights.map((h, i) => (
         <span
           key={`${side}-${i}`}
@@ -488,13 +548,11 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
             barSpanRefs.current[i] = el;
           }}
           style={{
-            height: `${Math.max(5, Math.round(h * 0.65))}px`,
+            height: `${Math.max(5, Math.round(h * 0.58))}px`,
+            backgroundColor:
+              side === 'left' ? 'rgba(100, 116, 139, 0.45)' : 'rgba(56, 189, 248, 0.35)',
           }}
-          className={`w-[4px] rounded-full transition-all duration-100 ${
-            isTransmitting || hasActiveLockSpeaker
-              ? 'bg-[#7DD3FC] shadow-[0_0_8px_#38BDF8]'
-              : 'bg-[#38BDF8]/55'
-          }`}
+          className="w-[4px] rounded-full transition-all duration-75"
         />
       ))}
     </div>
@@ -986,6 +1044,7 @@ export default function App() {
   const rxRingFallbackRef = useRef<RxJitterRingFallbackHandle | null>(null);
   const rxRingSetupPromiseRef = useRef<Promise<boolean> | null>(null);
   const rxMasterGainNodeRef = useRef<GainNode | null>(null);
+  const rxAnalyserNodeRef = useRef<AnalyserNode | null>(null);
   const rxNextStartTimeMapRef = useRef<Map<string, number>>(new Map());
   const txBinarySeqRef = useRef<number>(0);
   const conferenceVoiceHangUntilRef = useRef<number>(0);
@@ -1605,13 +1664,19 @@ export default function App() {
       limiter.attack.value = 0.005;
       limiter.release.value = 0.16;
 
+      const rxAnalyser = ctx.createAnalyser();
+      rxAnalyser.fftSize = 256;
+      rxAnalyser.smoothingTimeConstant = 0.35;
+
       rxGainNode.connect(rumbleCutFilter);
       rumbleCutFilter.connect(hissCutFilter);
       hissCutFilter.connect(vocalClarityFilter);
       vocalClarityFilter.connect(limiter);
-      limiter.connect(ctx.destination);
+      limiter.connect(rxAnalyser);
+      rxAnalyser.connect(ctx.destination);
 
       rxMasterGainNodeRef.current = rxGainNode;
+      rxAnalyserNodeRef.current = rxAnalyser;
       void ensureRxRingPipeline(ctx, rxGainNode);
       return rxGainNode;
     } catch {
@@ -4309,8 +4374,8 @@ export default function App() {
             const currentAnalyser = micAnalyserRef.current || analyser;
             currentAnalyser.getByteFrequencyData(dataArray);
             const avg = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
-            setMicLevel(Math.min(100, Math.max(18, Math.round(avg * 1.45))));
-          }, 110);
+            setMicLevel(Math.min(100, Math.max(12, Math.round(avg * 1.65))));
+          }, 75);
 
           if (pttSegmentIntervalRef.current) {
             window.clearInterval(pttSegmentIntervalRef.current);
@@ -4752,9 +4817,6 @@ export default function App() {
     setMicLevel,
   ]);
 
-  const handlePttStart = () => onStartTransmit('MANUAL');
-  const handlePttEnd = () => onStopTransmit();
-
   // Sakelar VOX On/Off (Toggle Switch Handler)
   const handleToggleVoxSwitch = useCallback(() => {
     setVoxEnabled((prev) => {
@@ -4788,39 +4850,7 @@ export default function App() {
     voxVoiceFramesRef.current = 0;
   }, []);
 
-  // Toggle PTT Manual / Press-and-Hold PTT (atau Mute/Unmute Mikrofon saat mode Ngobrol Bareng)
-  const pttHoldActiveRef = useRef<boolean>(false);
-
-  const handlePttPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (commModeRef.current === 'CONFERENCE') return;
-    e.preventDefault();
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore pointer capture errors
-    }
-    pttHoldActiveRef.current = true;
-    if (!isTransmittingRef.current) {
-      handlePttStart();
-    }
-  };
-
-  const handlePttPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (commModeRef.current === 'CONFERENCE') return;
-    if (!pttHoldActiveRef.current) return;
-    pttHoldActiveRef.current = false;
-    try {
-      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore
-    }
-    if (isTransmittingRef.current) {
-      handlePttEnd();
-    }
-  };
-
+  // Toggle Mic Sekali Tekan (Tap-to-Toggle: tekan 1x buka mic, tekan lagi tutup mic)
   const handlePttToggle = () => {
     if (isTransmittingRef.current || isTransmitting) {
       onStopTransmit();
@@ -5137,6 +5167,57 @@ export default function App() {
     setVoxInputLevel,
     setIsVocalPatternConfirmed,
   ]);
+
+  // Pembacaan Level Audio Masuk (RX) Real-Time dari AnalyserNode pemutar suara (untuk Bar Equalizer Orange kiri PTT)
+  useEffect(() => {
+    if (!isPasscodeAuthenticated || !isSetupCompleted) return;
+    let timeData: Uint8Array<ArrayBuffer> | null = null;
+    let freqData: Uint8Array<ArrayBuffer> | null = null;
+
+    const timer = window.setInterval(() => {
+      const rxAnalyser = rxAnalyserNodeRef.current;
+      const ctx = audioCtxRef.current;
+      if (!rxAnalyser || !ctx || ctx.state !== 'running') {
+        if (liveAudioMeterStore.getSnapshot().rxLevel !== 0) {
+          liveAudioMeterStore.update({ rxLevel: 0 }, true);
+        }
+        return;
+      }
+
+      if (!timeData || timeData.length !== rxAnalyser.fftSize) {
+        timeData = new Uint8Array(new ArrayBuffer(rxAnalyser.fftSize));
+      }
+      if (!freqData || freqData.length !== rxAnalyser.frequencyBinCount) {
+        freqData = new Uint8Array(new ArrayBuffer(rxAnalyser.frequencyBinCount));
+      }
+
+      rxAnalyser.getByteTimeDomainData(timeData);
+      rxAnalyser.getByteFrequencyData(freqData);
+
+      let sumSq = 0;
+      for (let i = 0; i < timeData.length; i++) {
+        const norm = (timeData[i] - 128) / 128;
+        sumSq += norm * norm;
+      }
+      const rms = Math.sqrt(sumSq / timeData.length);
+      let freqSum = 0;
+      for (let i = 0; i < freqData.length; i++) {
+        freqSum += freqData[i];
+      }
+      const freqAvg = freqData.length > 0 ? freqSum / freqData.length : 0;
+      const rxScore =
+        rms < 0.004 && freqAvg < 2
+          ? 0
+          : Math.min(100, Math.round(Math.max(Math.sqrt(rms) * 145, freqAvg * 1.45)));
+
+      liveAudioMeterStore.update({ rxLevel: rxScore });
+    }, 55);
+
+    return () => {
+      window.clearInterval(timer);
+      liveAudioMeterStore.update({ rxLevel: 0 }, true);
+    };
+  }, [isPasscodeAuthenticated, isSetupCompleted]);
 
   // Toggle Native Browser/WebView FullScreen when clicking [FULL]
   const handleToggleFullScreen = async () => {
@@ -5597,6 +5678,7 @@ export default function App() {
       rxRingWorkletNodeRef.current?.disconnect();
       rxRingFallbackRef.current?.disconnect();
       rxMasterGainNodeRef.current?.disconnect();
+      rxAnalyserNodeRef.current?.disconnect();
     } catch {
       // Ignore audio node cleanup error
     }
@@ -5606,6 +5688,8 @@ export default function App() {
     rxRingFallbackRef.current = null;
     rxRingSetupPromiseRef.current = null;
     rxMasterGainNodeRef.current = null;
+    rxAnalyserNodeRef.current = null;
+    liveAudioMeterStore.update({ rxLevel: 0, micLevel: 0, voxInputLevel: 0 }, true);
     if (rxPlaybackEndTimerRef.current) {
       window.clearTimeout(rxPlaybackEndTimerRef.current);
       rxPlaybackEndTimerRef.current = null;
@@ -7016,35 +7100,47 @@ export default function App() {
         {/* KONTEN UTAMA PAS SATU LAYAR (100dvh ANTI-SCROLL) */}
         <div
           style={{ touchAction: 'none' }}
-          className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-2.5 pt-1.5 pb-1 flex flex-col justify-between gap-1.5 overflow-hidden"
+          className="flex-1 min-h-0 w-full max-w-[540px] mx-auto px-2.5 pt-1 pb-1 flex flex-col justify-between gap-1 overflow-hidden"
         >
-          {/* 1. HEADER: LOGO KIRI + DUAL-COMM DISKOMLEKAU + EMBLEM PETIR KANAN */}
-          <header className="shrink-0 flex items-center justify-between gap-2 px-0.5">
+          {/* 1. HEADER: LOGO SWA BHUWANA PAKSA (44-48px) + JUDUL DUAL-COMM DISKOMLEKAU + EMBLEM PETIR (44-48px) */}
+          <header className="shrink-0 flex items-center justify-between gap-1.5 px-0.5">
             <img
               src="/logo-swabuana.png"
               alt="Logo Swa Bhuwana Paksa"
-              className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0"
+              className="w-11 h-11 sm:w-12 sm:h-12 object-contain shrink-0"
             />
-            <h1 className="flex-1 text-center font-tactical text-[18px] sm:text-[21px] leading-none font-extrabold tracking-wide text-white truncate">
+            <h1
+              style={
+                connectionMode === 'ONLINE_INTERNET'
+                  ? {
+                      color: '#FF8C00',
+                      textShadow: '0 0 10px rgba(249, 115, 22, 0.45)',
+                    }
+                  : {
+                      color: '#FFFFFF',
+                    }
+              }
+              className="flex-1 text-center font-tactical text-[20px] sm:text-[22px] leading-none font-extrabold tracking-[0.04em] truncate transition-colors duration-200"
+            >
               DUAL-COMM DISKOMLEKAU
             </h1>
             <img
               src="/logo-petir.png"
               alt="Emblem Korps Elektronika"
-              className="w-7 h-7 sm:w-8 sm:h-8 object-contain shrink-0"
+              className="w-11 h-11 sm:w-12 sm:h-12 object-contain shrink-0"
             />
           </header>
 
           {/* 2. BAR STATUS KONEKSI */}
-          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1.5 space-y-1">
+          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1 space-y-0.5">
             <div className="flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-1.5 min-w-0">
                 {/* Bar Sinyal Cyan */}
-                <div className="px-1.5 py-1 rounded-md bg-[#061326] border border-[#38BDF8]/40 flex items-end gap-[2px] h-[24px] shrink-0">
-                  <span className="w-[3px] h-[5px] rounded-xs bg-[#38BDF8]" />
-                  <span className="w-[3px] h-[8px] rounded-xs bg-[#38BDF8]" />
-                  <span className="w-[3px] h-[11px] rounded-xs bg-[#38BDF8]" />
-                  <span className={`w-[3px] h-[14px] rounded-xs ${isHighLatency ? 'bg-slate-600' : 'bg-[#7DD3FC]'}`} />
+                <div className="px-1.5 py-1 rounded-md bg-[#061326] border border-[#38BDF8]/40 flex items-end gap-[2px] h-[22px] shrink-0">
+                  <span className="w-[3px] h-[4px] rounded-xs bg-[#38BDF8]" />
+                  <span className="w-[3px] h-[7px] rounded-xs bg-[#38BDF8]" />
+                  <span className="w-[3px] h-[10px] rounded-xs bg-[#38BDF8]" />
+                  <span className={`w-[3px] h-[13px] rounded-xs ${isHighLatency ? 'bg-slate-600' : 'bg-[#7DD3FC]'}`} />
                 </div>
 
                 <div className="font-telemetry text-[10.5px] font-bold text-white whitespace-nowrap">
@@ -7061,7 +7157,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleRefreshPing}
-                  className="px-2 h-[24px] rounded-md bg-[#091d3b] hover:bg-[#112c56] border border-[#38BDF8]/45 text-white font-tactical text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-2 py-1 rounded-md bg-[#091d3b] hover:bg-[#112c56] border border-[#38BDF8]/45 text-white font-tactical text-xs font-bold flex items-center gap-1 cursor-pointer leading-none"
                 >
                   <RefreshCw className={`w-3 h-3 text-[#38BDF8] ${isRefreshingPing ? 'opacity-60' : ''}`} />
                   <span>Ping</span>
@@ -7070,10 +7166,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleEmergencyClear}
-                  className="px-2 h-[24px] rounded-md bg-[#DC2626] hover:bg-[#B91C1C] border border-red-400/70 text-white font-tactical text-[11px] font-extrabold tracking-wide flex items-center gap-1 cursor-pointer"
+                  title="Bersihkan Sesi & Reset"
+                  className="px-2.5 py-1 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] border border-red-400/70 text-white font-tactical text-xs font-bold tracking-wide flex items-center gap-1 cursor-pointer leading-none shrink-0"
                 >
-                  <ShieldAlert className="w-3 h-3 text-white" />
-                  <span>CLEAR</span>
+                  <ShieldAlert className="w-3 h-3 text-white shrink-0" />
+                  <span>CLR</span>
                 </button>
               </div>
             </div>
@@ -7095,16 +7192,16 @@ export default function App() {
           </section>
 
           {/* 3. PANEL CHANNEL & KONTROL CEPAT (DIAL PUTAR - LAYAR DIGITAL - KEEP/BARCODE) */}
-          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1.5 flex items-center justify-between gap-2">
+          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1 flex items-center justify-between gap-2">
             {/* Rotary Dial - */}
             <button
               type="button"
               onClick={() => setChannel((c) => (c > 1 ? c - 1 : 99))}
               aria-label="Channel Sebelumnya"
-              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#061326] border-2 border-[#38BDF8]/55 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center relative shrink-0 cursor-pointer hover:border-[#7DD3FC]"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#061326] border-2 border-[#38BDF8]/55 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center relative shrink-0 cursor-pointer hover:border-[#7DD3FC]"
             >
-              <div className="w-7 h-7 rounded-full border border-[#38BDF8]/40 bg-[#0D1F3A] flex items-center justify-center relative">
-                <span className="w-[2px] h-3 bg-[#7DD3FC] rounded-full -rotate-45 origin-bottom -translate-y-0.5" />
+              <div className="w-6 h-6 rounded-full border border-[#38BDF8]/40 bg-[#0D1F3A] flex items-center justify-center relative">
+                <span className="w-[2px] h-2.5 bg-[#7DD3FC] rounded-full -rotate-45 origin-bottom -translate-y-0.5" />
               </div>
             </button>
 
@@ -7115,7 +7212,7 @@ export default function App() {
               title="Ketuk untuk melihat Grid 20 User Aktif"
               className="flex-1 min-w-0 tactical-panel-inset rounded-xl py-1 px-2 text-center cursor-pointer hover:border-[#38BDF8]"
             >
-              <div className="font-tactical text-[16px] sm:text-[18px] font-extrabold tracking-wider text-white leading-none">
+              <div className="font-tactical text-[15px] sm:text-[17px] font-extrabold tracking-wider text-white leading-none">
                 CHANNEL <span className="text-[#7DD3FC]">{String(channel).padStart(2, '0')}</span>
               </div>
               <div className="font-telemetry text-[9px] font-bold text-sky-200/90 truncate mt-0.5 leading-none">
@@ -7128,10 +7225,10 @@ export default function App() {
               type="button"
               onClick={() => setChannel((c) => (c < 99 ? c + 1 : 1))}
               aria-label="Channel Berikutnya"
-              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#061326] border-2 border-[#38BDF8]/55 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center relative shrink-0 cursor-pointer hover:border-[#7DD3FC]"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#061326] border-2 border-[#38BDF8]/55 shadow-[inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center relative shrink-0 cursor-pointer hover:border-[#7DD3FC]"
             >
-              <div className="w-7 h-7 rounded-full border border-[#38BDF8]/40 bg-[#0D1F3A] flex items-center justify-center relative">
-                <span className="w-[2px] h-3 bg-[#7DD3FC] rounded-full rotate-45 origin-bottom -translate-y-0.5" />
+              <div className="w-6 h-6 rounded-full border border-[#38BDF8]/40 bg-[#0D1F3A] flex items-center justify-center relative">
+                <span className="w-[2px] h-2.5 bg-[#7DD3FC] rounded-full rotate-45 origin-bottom -translate-y-0.5" />
               </div>
             </button>
 
@@ -7177,7 +7274,7 @@ export default function App() {
                   talkAllActive: next,
                 });
               }}
-              className={`col-span-6 h-[32px] px-3 rounded-full border font-tactical text-[12px] font-extrabold tracking-wide flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`col-span-6 h-[28px] px-2.5 rounded-full border font-tactical text-[11.5px] font-extrabold tracking-wide flex items-center justify-center gap-1.5 cursor-pointer ${
                 talkAll
                   ? 'cyan-btn-glow border-[#7DD3FC] text-[#071426]'
                   : 'bg-[#0D1F3A] border-[#38BDF8]/45 text-sky-100 hover:border-[#38BDF8]'
@@ -7190,7 +7287,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => openEditNameModal()}
-              className="col-span-6 h-[32px] px-3 rounded-full tactical-panel text-white font-telemetry text-[11px] font-bold flex items-center justify-center gap-1.5 min-w-0 cursor-pointer hover:border-[#38BDF8]"
+              className="col-span-6 h-[28px] px-2.5 rounded-full tactical-panel text-white font-telemetry text-[11px] font-bold flex items-center justify-center gap-1.5 min-w-0 cursor-pointer hover:border-[#38BDF8]"
             >
               <span className="truncate">ID: {myCallsign}</span>
               <Pencil className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
@@ -7198,7 +7295,7 @@ export default function App() {
           </section>
 
           {/* 5. PANEL VOX & PRESET LINGKUNGAN + SLIDER THR */}
-          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1.5 space-y-1">
+          <section className="shrink-0 tactical-panel rounded-xl px-2 py-1 space-y-0.5">
             <div className="flex items-center justify-between gap-1">
               <button
                 type="button"
@@ -7334,8 +7431,107 @@ export default function App() {
             </div>
           </section>
 
-          {/* 7. CENTERPIECE: TOMBOL UTAMA PTT CINCIN GANDA CYAN STATIS + TOMBOL LEBAR CYAN */}
-          <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1.5 overflow-hidden py-0.5">
+          {/* 6B. DAFTAR ANGGOTA ONLINE LANGSUNG DI LAYAR UTAMA (GRID 4 KOLOM x 5 BARIS = 20 USER) */}
+          <section
+            aria-label="Daftar 20 Anggota Online"
+            className="shrink-0 tactical-panel rounded-xl px-1.5 py-1"
+          >
+            <div
+              style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
+              className="grid gap-[3px]"
+            >
+              {(() => {
+                const visibleSlots: Array<{
+                  id: string;
+                  callsign: string;
+                  isSelf: boolean;
+                  isSpeaking: boolean;
+                  isTargeted: boolean;
+                } | null> = [
+                  {
+                    id: myDeviceId,
+                    callsign: myCallsign || 'UNIT-01',
+                    isSelf: true,
+                    isSpeaking: isTransmitting,
+                    isTargeted: true,
+                  },
+                  ...activeChannelPeers.slice(0, 19).map((m) => ({
+                    id: m.id,
+                    callsign: m.callsign,
+                    isSelf: false,
+                    isSpeaking:
+                      (commMode === 'CONFERENCE' && conferenceActiveSpeakers.includes(m.callsign)) ||
+                      incomingSpeaker === m.callsign ||
+                      m.isTalking,
+                    isTargeted: Boolean(m.isTargeted),
+                  })),
+                ];
+
+                return Array.from({ length: 20 }).map((_, idx) => {
+                  const slot = visibleSlots[idx];
+                  if (!slot) {
+                    return (
+                      <div
+                        key={`main-grid-slot-${idx}`}
+                        className="h-[19px] px-1 rounded bg-[#061326]/75 border border-[#38BDF8]/15 flex items-center justify-center font-telemetry text-[8.5px] font-semibold text-sky-300/35 select-none"
+                      >
+                        #{String(idx + 1).padStart(2, '0')}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={slot.id}
+                      type="button"
+                      onClick={() => {
+                        if (slot.isSelf) {
+                          openEditNameModal();
+                        } else {
+                          setSelectedMemberId(slot.id);
+                          setMembers((prev) =>
+                            prev.map((m) =>
+                              m.id === slot.id ? { ...m, isTargeted: !m.isTargeted } : m
+                            )
+                          );
+                        }
+                      }}
+                      className={`h-[19px] px-1 rounded flex items-center justify-center gap-0.5 border cursor-pointer overflow-hidden transition-colors ${
+                        slot.isSpeaking
+                          ? slot.isSelf
+                            ? 'cyan-btn-glow border-[#7DD3FC] text-[#071426] font-extrabold'
+                            : 'bg-[#F97316]/30 border-[#FF8C00] text-[#FFF7ED] font-extrabold shadow-[0_0_8px_rgba(249,115,22,0.55)]'
+                          : slot.isSelf
+                          ? 'bg-[#0e2d56] border-[#38BDF8]/75 text-[#7DD3FC] font-bold'
+                          : slot.isTargeted
+                          ? 'bg-[#1D4ED8]/40 border-[#38BDF8]/65 text-white font-bold'
+                          : 'bg-[#061326] border-[#38BDF8]/30 text-sky-200/85 font-semibold'
+                      }`}
+                      title={
+                        slot.isSelf
+                          ? `${slot.callsign} (Anda) — Ketuk untuk ubah ID`
+                          : `${slot.callsign} — Ketuk untuk target/pilih`
+                      }
+                    >
+                      {slot.isSpeaking && (
+                        <Mic
+                          className={`w-2.5 h-2.5 shrink-0 ${
+                            slot.isSelf ? 'text-[#071426]' : 'text-[#FF8C00]'
+                          }`}
+                        />
+                      )}
+                      <span className="font-telemetry text-[8.5px] truncate leading-none">
+                        {slot.callsign}
+                      </span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+          </section>
+
+          {/* 7. CENTERPIECE: TOMBOL UTAMA PTT TAP-TO-TOGGLE + RX ORANGE (KIRI) & TX CYAN (KANAN) */}
+          <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
             <div className="flex items-center justify-center gap-2.5 sm:gap-4 shrink-0">
               <PttSoundWaveSideBars
                 side="left"
@@ -7348,81 +7544,40 @@ export default function App() {
 
               <button
                 type="button"
-                onPointerDown={commMode === 'PTT' ? handlePttPointerDown : undefined}
-                onPointerUp={commMode === 'PTT' ? handlePttPointerUp : undefined}
-                onPointerCancel={commMode === 'PTT' ? handlePttPointerUp : undefined}
-                onLostPointerCapture={commMode === 'PTT' ? handlePttPointerUp : undefined}
-                onClick={commMode === 'CONFERENCE' ? handlePttToggle : undefined}
-                onKeyDown={(e) => {
-                  if (commMode !== 'PTT' || e.repeat) return;
-                  if (e.key === ' ' || e.key === 'Enter') {
-                    e.preventDefault();
-                    if (!isTransmittingRef.current) {
-                      handlePttStart();
-                    }
-                  }
-                }}
-                onKeyUp={(e) => {
-                  if (commMode !== 'PTT') return;
-                  if (e.key === ' ' || e.key === 'Enter') {
-                    e.preventDefault();
-                    if (isTransmittingRef.current) {
-                      handlePttEnd();
-                    }
-                  }
-                }}
-                className={`w-[120px] h-[120px] sm:w-[136px] sm:h-[136px] rounded-full border-[3px] flex items-center justify-center select-none touch-none cursor-pointer relative ${
+                onClick={handlePttToggle}
+                aria-pressed={isTransmitting}
+                className={`w-[104px] h-[104px] sm:w-[122px] sm:h-[122px] rounded-full border-[3px] flex items-center justify-center select-none touch-manipulation cursor-pointer relative ${
                   isTransmitting
                     ? 'ptt-ring-active border-[#7DD3FC]'
                     : 'ptt-ring-outer border-[#38BDF8]'
                 }`}
               >
                 <div
-                  className={`w-[100px] h-[100px] sm:w-[114px] sm:h-[114px] rounded-full border-2 flex flex-col items-center justify-center px-2 text-center gap-0.5 ${
+                  className={`w-[88px] h-[88px] sm:w-[104px] sm:h-[104px] rounded-full border-2 flex flex-col items-center justify-center px-1.5 text-center gap-0.5 ${
                     isTransmitting
                       ? 'bg-[#0e3268] border-[#7DD3FC]'
                       : 'bg-[#0a2247] border-[#38BDF8]/70'
                   }`}
                 >
-                  <span className="font-telemetry text-[7.5px] font-bold tracking-wider text-[#7DD3FC]/90 leading-none uppercase">
-                    {commMode === 'CONFERENCE'
-                      ? isTransmitting
-                        ? 'NGOBROL • ON'
-                        : 'MODE BERSAMA'
-                      : isTransmitting
-                      ? 'TRANSMIT AKTIF'
-                      : 'TAHAN • BICARA'}
-                  </span>
-
-                  {commMode === 'CONFERENCE' && !isTransmitting ? (
-                    <MicOff className="w-6 h-6 text-sky-200 my-0.5" />
+                  {isTransmitting ? (
+                    <Mic className="w-5 h-5 sm:w-6 sm:h-6 text-[#7DD3FC] shrink-0" />
                   ) : (
-                    <Radio
-                      className={`w-6 h-6 my-0.5 ${
-                        isTransmitting ? 'text-[#7DD3FC]' : 'text-[#38BDF8]'
-                      }`}
-                    />
+                    <Radio className="w-5 h-5 sm:w-6 sm:h-6 text-[#38BDF8] shrink-0" />
                   )}
 
-                  <span className="font-tactical text-[13px] sm:text-[14px] font-extrabold tracking-wide text-white leading-none">
-                    {commMode === 'CONFERENCE'
-                      ? isTransmitting
-                        ? 'MIC HIDUP'
-                        : 'MIC MATI'
-                      : isTransmitting
-                      ? 'SEDANG BICARA'
-                      : incomingSpeaker
-                      ? `RX: ${incomingSpeaker.slice(0, 8)}`
-                      : 'SIAP BICARA'}
+                  <span className="font-tactical text-[11px] sm:text-[12.5px] font-extrabold tracking-wide text-white leading-[1.08]">
+                    {isTransmitting ? (
+                      <>
+                        MIC AKTIF •<br />
+                        SEDANG BICARA
+                      </>
+                    ) : (
+                      'SIAP BICARA'
+                    )}
                   </span>
-                  <span className="font-telemetry text-[8px] font-semibold text-sky-200/85 leading-none">
-                    {commMode === 'CONFERENCE'
-                      ? isTransmitting
-                        ? 'KETUK MUTE'
-                        : 'KETUK UNMUTE'
-                      : isTransmitting
-                      ? 'LEPAS TUTUP'
-                      : 'TEKAN & TAHAN'}
+
+                  <span className="font-telemetry text-[6.8px] sm:text-[7.5px] font-bold text-sky-200/90 leading-[1.1]">
+                    {isTransmitting ? 'TEKAN LAGI UNTUK TUTUP MIC' : 'TEKAN UNTUK BICARA'}
                   </span>
                 </div>
               </button>
@@ -7437,27 +7592,22 @@ export default function App() {
               />
             </div>
 
-            {/* Tombol Lebar Cyan Bawah PTT */}
+            {/* Tombol Lebar Bawah PTT (Sekali Tekan Toggle Mic) */}
             <button
               type="button"
-              onPointerDown={commMode === 'PTT' ? handlePttPointerDown : undefined}
-              onPointerUp={commMode === 'PTT' ? handlePttPointerUp : undefined}
-              onPointerCancel={commMode === 'PTT' ? handlePttPointerUp : undefined}
-              onLostPointerCapture={commMode === 'PTT' ? handlePttPointerUp : undefined}
-              onClick={commMode === 'CONFERENCE' ? handlePttToggle : undefined}
-              className={`w-full max-w-[440px] h-[34px] sm:h-[38px] rounded-xl border font-tactical text-[13px] sm:text-[14px] font-extrabold tracking-wider flex items-center justify-center gap-2 select-none touch-none cursor-pointer shrink-0 ${
+              onClick={handlePttToggle}
+              aria-pressed={isTransmitting}
+              className={`w-full max-w-[440px] h-[32px] sm:h-[36px] px-3 rounded-xl border font-tactical text-[11.5px] sm:text-[13px] font-extrabold tracking-wide flex items-center justify-center gap-2 select-none touch-manipulation cursor-pointer shrink-0 ${
                 isTransmitting
                   ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
                   : 'cyan-btn-glow border-[#7DD3FC] text-[#071426]'
               }`}
             >
-              {commMode === 'CONFERENCE'
-                ? isTransmitting
-                  ? 'MIC HIDUP • KETUK UNTUK MATIKAN'
-                  : 'NGOBROL BARENG • KETUK HIDUPKAN MIC'
-                : isTransmitting
-                ? 'SEDANG MENGIRIM SUARA • LEPAS UNTUK SELESAI'
-                : 'SIAP BICARA • TAHAN TOMBOL UNTUK BICARA'}
+              <span className="truncate">
+                {isTransmitting
+                  ? 'MIC AKTIF • SEDANG BICARA — TEKAN LAGI UNTUK TUTUP MIC'
+                  : 'SIAP BICARA • TEKAN UNTUK BICARA'}
+              </span>
             </button>
           </section>
 
@@ -7818,7 +7968,7 @@ export default function App() {
                       }`}
                     >
                       <div className="font-extrabold">Bicara Bergantian (HT)</div>
-                      <div className="text-[10px] text-sky-200/80">Tekan &amp; tahan tombol bicara</div>
+                      <div className="text-[10px] text-sky-200/80">Sekali tekan buka / tutup mic</div>
                     </button>
                     <button
                       type="button"

@@ -726,7 +726,8 @@ const htmlAudioGainMap = new WeakMap<
 export function ensureHtmlAudioElementGainBooster(
   ctx: AudioContext,
   audioEl: HTMLAudioElement,
-  rxGainValue = 2.2
+  rxGainValue = 2.2,
+  outputNode?: AudioNode | null
 ): void {
   try {
     const calibratedGain = Math.max(0.4, Math.min(2.6, rxGainValue * 0.65));
@@ -769,7 +770,7 @@ export function ensureHtmlAudioElementGainBooster(
     hissCutFilter.connect(vocalClarityFilter);
     vocalClarityFilter.connect(gainNode);
     gainNode.connect(limiter);
-    limiter.connect(ctx.destination);
+    limiter.connect(outputNode || ctx.destination);
 
     htmlAudioGainMap.set(audioEl, { ctx, gainNode });
   } catch {
