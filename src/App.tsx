@@ -488,7 +488,7 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
       } = propsRef.current;
 
       if (barSide === 'left') {
-        // KIRI = Indikator Suara Masuk (RX) Real-Time dari AnalyserNode (Orange HUD #FF8C00 / #F97316)
+        // KIRI = Indikator Suara Masuk (RX) Real-Time dari AnalyserNode (Biru Muda #7DD3FC / #BAE6FD)
         const rxVal = snap.rxLevel > 3 ? snap.rxLevel : hasRxSpeaker ? 24 : 0;
         const isRxActive = rxVal > 3;
 
@@ -500,11 +500,11 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
             const weight = 0.55 + ((i % 4) * 0.18 + baseH / 24) * 0.5;
             const dynamicH = Math.max(6, Math.min(28, Math.round(6 + (rxVal / 100) * 22 * weight)));
             el.style.height = `${dynamicH}px`;
-            el.style.backgroundColor = rxVal > 45 ? '#FF8C00' : '#F97316';
-            el.style.boxShadow = '0 0 8px rgba(249, 115, 22, 0.72)';
+            el.style.backgroundColor = rxVal > 45 ? '#BAE6FD' : '#7DD3FC';
+            el.style.boxShadow = '0 0 8px rgba(125, 211, 252, 0.78)';
           } else {
             el.style.height = `${Math.max(5, Math.round(baseH * 0.58))}px`;
-            el.style.backgroundColor = 'rgba(100, 116, 139, 0.45)';
+            el.style.backgroundColor = 'rgba(125, 211, 252, 0.35)';
             el.style.boxShadow = 'none';
           }
         }
@@ -552,7 +552,7 @@ const PttSoundWaveSideBars = React.memo(function PttSoundWaveSideBars({
           style={{
             height: `${Math.max(5, Math.round(h * 0.58))}px`,
             backgroundColor:
-              side === 'left' ? 'rgba(100, 116, 139, 0.45)' : 'rgba(56, 189, 248, 0.35)',
+              side === 'left' ? 'rgba(125, 211, 252, 0.35)' : 'rgba(56, 189, 248, 0.35)',
           }}
           className="w-[4px] rounded-full transition-all duration-75"
         />
@@ -7265,11 +7265,11 @@ export default function App() {
             />
             <h1
               style={{
-                color: '#EF4444',
-                WebkitTextStroke: '1.5px #FFFFFF',
+                color: '#0A2463',
+                WebkitTextStroke: '0.8px #FFFFFF',
                 paintOrder: 'stroke fill',
                 textShadow:
-                  '-1.5px -1.5px 0 #FFFFFF, 1.5px -1.5px 0 #FFFFFF, -1.5px 1.5px 0 #FFFFFF, 1.5px 1.5px 0 #FFFFFF',
+                  '-0.8px -0.8px 0 #FFFFFF, 0.8px -0.8px 0 #FFFFFF, -0.8px 0.8px 0 #FFFFFF, 0.8px 0.8px 0 #FFFFFF',
               }}
               className="flex-1 text-center font-tactical text-[20px] sm:text-[22px] leading-none font-extrabold tracking-[0.04em] truncate"
             >
