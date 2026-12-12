@@ -9,11 +9,13 @@
  *  - `0x01` + UTF-8 JSON `{ id, deviceId, callsign, channel, speaking, timestamp }` (Heartbeat setiap 1.500 ms)
  *  - `0x02` + `channelNumber` (1 byte) + `seqNum` (2 byte uint16) + `...audioBytes` (PCM16 40ms / 640 sampel @ 16kHz Mono dari AudioWorkletNode)
  *  - `0x03` + UTF-8 JSON `{ id, deviceId, callsign, channel, text, msgId, timestamp }` (Pop-up Chat)
+ *  - `0x04` + UTF-8 JSON `{ id, senderId, callsign, channel, action, timestamp }` (Kontrol PTT_START / PTT_STOP)
  */
 
 export const UDP_HEADER_HEARTBEAT = 0x01;
 export const UDP_HEADER_AUDIO = 0x02;
 export const UDP_HEADER_CHAT = 0x03;
+export const UDP_HEADER_CONTROL = 0x04;
 
 export const UDP_HEARTBEAT_INTERVAL_MS = 1500;
 export const UDP_PEER_TIMEOUT_MS = 4500;
@@ -61,6 +63,16 @@ export interface UdpMeshChatEvent {
   senderIp: string;
 }
 
+export interface UdpMeshControlEvent {
+  id: string;
+  senderId: string;
+  callsign: string;
+  channel: number;
+  action: 'PTT_START' | 'PTT_STOP';
+  timestamp: number;
+  senderIp: string;
+}
+
 export interface UdpMeshStartConfig {
   myId: string;
   myCallsign: string;
@@ -69,6 +81,7 @@ export interface UdpMeshStartConfig {
   onPeersChanged: (peers: UdpMeshPeer[]) => void;
   onAudioPacket: (event: UdpMeshAudioEvent) => void;
   onChatPacket: (event: UdpMeshChatEvent) => void;
+  onControlPacket?: (event: UdpMeshControlEvent) => void;
 }
 
 const textEncoder = new TextEncoder();
@@ -116,6 +129,7 @@ class UdpMeshService {
   private pruneTimer: number | null = null;
   private fallbackChannel: BroadcastChannel | null = null;
   private seenChatIds = new Set<string>();
+  private seenControlIds = new Set<string>();
   private txAudioSeq = 0;
 
   start(config: UdpMeshStartConfig): void {
@@ -125,6 +139,7 @@ class UdpMeshService {
     this.peersById.clear();
     this.peerIdByIp.clear();
     this.seenChatIds.clear();
+    this.seenControlIds.clear();
 
     try {
       const localIp = window.AndroidUDP?.getLocalIpAddress?.();
@@ -274,6 +289,35 @@ class UdpMeshService {
     const jsonBytes = textEncoder.encode(JSON.stringify(payloadObj));
     const packet = new Uint8Array(1 + jsonBytes.byteLength);
     packet[0] = UDP_HEADER_CHAT;
+    packet.set(jsonBytes, 1);
+    this.dispatchBroadcast(bytesToBase64(packet));
+  }
+
+  /**
+   * Kirim sinyal kontrol PTT eksklusif (PTT_START / PTT_STOP) dengan header `0x04`.
+   */
+  sendControl(
+    channelNumber: number,
+    action: 'PTT_START' | 'PTT_STOP',
+    ctrlId?: string
+  ): void {
+    if (!this.isRunning || !this.config) return;
+    const id =
+      ctrlId ||
+      `${this.config.myId}-${action}-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+    const payloadObj = {
+      id,
+      senderId: this.config.myId,
+      callsign: this.config.myCallsign,
+      channel: channelNumber,
+      action,
+      timestamp: Date.now(),
+    };
+    const jsonBytes = textEncoder.encode(JSON.stringify(payloadObj));
+    const packet = new Uint8Array(1 + jsonBytes.byteLength);
+    packet[0] = UDP_HEADER_CONTROL;
     packet.set(jsonBytes, 1);
     this.dispatchBroadcast(bytesToBase64(packet));
   }
@@ -504,6 +548,71 @@ class UdpMeshService {
         });
       } catch {
         // Ignore malformed chat
+      }
+      return;
+    }
+
+    // 4. KONTROL PTT EKSKLUSIF (0x04 + JSON: PTT_START / PTT_STOP)
+    if (header === UDP_HEADER_CONTROL) {
+      try {
+        const jsonText = textDecoder.decode(bytes.subarray(1));
+        const data = JSON.parse(jsonText) as {
+          id?: string;
+          senderId?: string;
+          callsign?: string;
+          channel?: number;
+          action?: 'PTT_START' | 'PTT_STOP';
+          timestamp?: number;
+        };
+        const senderId = String(data.senderId || senderIp || '').trim();
+        if (!senderId || senderId === this.config.myId) return;
+
+        const msgChannel = Number(data.channel) || 1;
+        if (msgChannel !== this.config.getChannel()) return;
+
+        const action = data.action;
+        if (action !== 'PTT_START' && action !== 'PTT_STOP') return;
+
+        const ctrlId = String(
+          data.id || `${senderId}-${action}-${data.timestamp || now}`
+        );
+        if (this.seenControlIds.has(ctrlId)) return;
+        this.seenControlIds.add(ctrlId);
+        if (this.seenControlIds.size > 200) {
+          const oldest = this.seenControlIds.values().next().value;
+          if (oldest) this.seenControlIds.delete(oldest);
+        }
+
+        const mappedPeer =
+          this.peersById.get(senderId) ||
+          (senderIp
+            ? this.peersById.get(this.peerIdByIp.get(senderIp) || '')
+            : undefined);
+        const callsign = String(data.callsign || mappedPeer?.callsign || 'UNIT')
+          .trim()
+          .toUpperCase();
+
+        if (mappedPeer) {
+          const nextSpeaking = action === 'PTT_START';
+          if (mappedPeer.speaking !== nextSpeaking) {
+            mappedPeer.speaking = nextSpeaking;
+            mappedPeer.speakingUntil = nextSpeaking ? now + 2500 : 0;
+            mappedPeer.lastHeartbeatTs = now;
+            this.emitPeers();
+          }
+        }
+
+        this.config.onControlPacket?.({
+          id: ctrlId,
+          senderId,
+          callsign,
+          channel: msgChannel,
+          action,
+          timestamp: Number(data.timestamp) || now,
+          senderIp,
+        });
+      } catch {
+        // Ignore malformed control packet
       }
     }
   }

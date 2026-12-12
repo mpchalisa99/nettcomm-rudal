@@ -187,6 +187,7 @@ interface MeshPacket {
     | 'COMM_MODE_SYNC'
     | 'TALK_ALL'
     | 'PTT_START'
+    | 'PTT_STOP'
     | 'PTT_END'
     | 'TX_START'
     | 'TX_STOP'
@@ -218,7 +219,8 @@ const getCloudChannelTopic = (ch: number) => `diskomlekau/ch/${ch}`;
 const MAX_SEEN_PACKET_IDS = 200;
 const OUTBOX_MAX_PACKETS = 16;
 const OUTBOX_TTL_MS = 12000;
-const RX_BUSY_AUTO_RELEASE_MS = 3000;
+const PTT_WATCHDOG_RELEASE_MS = 2500;
+const RX_BUSY_AUTO_RELEASE_MS = PTT_WATCHDOG_RELEASE_MS;
 const STRICT_HALF_DUPLEX_COOLDOWN_MS = 800;
 const WSS_CLOUD_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -868,6 +870,7 @@ export default function App() {
   const [mobilePlatformInfo] = useState(() => detectMobileAudioPlatform());
   const [isTransmitting, setIsTransmitting] = useState<boolean>(false);
   const [incomingSpeaker, setIncomingSpeaker] = useState<string | null>(null);
+  const [pttLockedCallsign, setPttLockedCallsign] = useState<string | null>(null);
   const [micPermissionState, setMicPermissionState] = useState<'prompt' | 'granted' | 'denied'>('prompt');
   const [micConstraintTier, setMicConstraintTier] = useState<string>('STANDBY');
   const [micErrorNotice, setMicErrorNotice] = useState<string | null>(null);
@@ -1494,6 +1497,10 @@ export default function App() {
 
   const activeAudioElementRef = useRef<HTMLAudioElement | null>(null);
   const remoteActiveTxRef = useRef<string | null>(null);
+  const pttLockOwnerIdRef = useRef<string | null>(null);
+  const lastRemoteAudioTimeRef = useRef<number>(0);
+  const pttWatchdogTimerRef = useRef<number | null>(null);
+  const pttStopRetryTimerRef = useRef<number | null>(null);
   const pttSegmentIntervalRef = useRef<number | null>(null);
   const isTransmittingRef = useRef<boolean>(false);
   const rxSpeakerClearTimersRef = useRef<Map<string, number>>(new Map());
@@ -1689,17 +1696,30 @@ export default function App() {
     setIsTransmitting(false);
     isTransmittingRef.current = false;
     isVoxTriggeredTxRef.current = false;
+    conferenceGateActiveRef.current = false;
     setConferenceGateActive(false);
     voxVoiceFramesRef.current = 0;
     voiceOnsetStartTimeRef.current = 0;
     setMicLevel(0);
+    onlineTxInt16BufferRef.current = [];
+    onlineTxInt16SampleCountRef.current = 0;
+    onlineTxLastFlushTsRef.current = 0;
+    onlineTxHasSpeechInSegmentRef.current = false;
+    if (pttStopRetryTimerRef.current) {
+      window.clearTimeout(pttStopRetryTimerRef.current);
+      pttStopRetryTimerRef.current = null;
+    }
     syncRxSpeakerGain(false);
     if (txWorkletNodeRef.current) {
       try {
         txWorkletNodeRef.current.port.postMessage({ type: 'SET_ACTIVE', active: false });
+        txWorkletNodeRef.current.disconnect();
+        txWorkletSinkGainRef.current?.disconnect();
       } catch {
         // Ignore
       }
+      txWorkletNodeRef.current = null;
+      txWorkletSinkGainRef.current = null;
     }
     if (pttSegmentIntervalRef.current) {
       window.clearInterval(pttSegmentIntervalRef.current);
@@ -1737,11 +1757,97 @@ export default function App() {
     rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
   }, [setMicLevel, syncRxSpeakerGain]);
 
+  const releaseRemotePttLock = useCallback(
+    (senderId?: string, senderCallsign?: string, force = false) => {
+      if (!force) {
+        const matchesOwner =
+          Boolean(senderId && pttLockOwnerIdRef.current === senderId) ||
+          Boolean(senderCallsign && remoteActiveTxRef.current === senderCallsign);
+        if (pttLockOwnerIdRef.current && !matchesOwner) {
+          return;
+        }
+      }
+      if (pttWatchdogTimerRef.current) {
+        window.clearTimeout(pttWatchdogTimerRef.current);
+        pttWatchdogTimerRef.current = null;
+      }
+      pttLockOwnerIdRef.current = null;
+      lastRemoteAudioTimeRef.current = 0;
+      remoteActiveTxRef.current = null;
+      setIncomingSpeaker(null);
+      setPttLockedCallsign(null);
+    },
+    []
+  );
+
+  const engageRemotePttLock = useCallback(
+    (senderId: string, senderCallsign: string): boolean => {
+      if (commModeRef.current !== 'PTT') return false;
+      if (!senderId || senderId === myDeviceId) return false;
+      const cleanCallsign = (senderCallsign || 'UNIT').trim().toUpperCase();
+      const isNewSpeaker =
+        pttLockOwnerIdRef.current !== senderId ||
+        remoteActiveTxRef.current !== cleanCallsign;
+
+      lastRemoteAudioTimeRef.current = Date.now();
+      pttLockOwnerIdRef.current = senderId;
+      remoteActiveTxRef.current = cleanCallsign;
+      setIncomingSpeaker((prev) => (prev === cleanCallsign ? prev : cleanCallsign));
+      setPttLockedCallsign((prev) => (prev === cleanCallsign ? prev : cleanCallsign));
+
+      if (isTransmittingRef.current) {
+        forceStopLocalRecording();
+      }
+
+      if (pttWatchdogTimerRef.current) {
+        window.clearTimeout(pttWatchdogTimerRef.current);
+        pttWatchdogTimerRef.current = null;
+      }
+
+      const scheduleWatchdogCheck = () => {
+        const elapsed = Date.now() - lastRemoteAudioTimeRef.current;
+        const remaining = PTT_WATCHDOG_RELEASE_MS - elapsed;
+        if (remaining <= 0) {
+          releaseRemotePttLock(undefined, undefined, true);
+          return;
+        }
+        pttWatchdogTimerRef.current = window.setTimeout(() => {
+          pttWatchdogTimerRef.current = null;
+          if (
+            pttLockOwnerIdRef.current &&
+            Date.now() - lastRemoteAudioTimeRef.current >= PTT_WATCHDOG_RELEASE_MS
+          ) {
+            releaseRemotePttLock(undefined, undefined, true);
+          } else if (pttLockOwnerIdRef.current) {
+            scheduleWatchdogCheck();
+          }
+        }, Math.max(80, remaining + 20));
+      };
+      scheduleWatchdogCheck();
+      return isNewSpeaker;
+    },
+    [myDeviceId, forceStopLocalRecording, releaseRemotePttLock]
+  );
+
+  const engageRemotePttLockRef = useRef(engageRemotePttLock);
+  useEffect(() => {
+    engageRemotePttLockRef.current = engageRemotePttLock;
+  }, [engageRemotePttLock]);
+
+  const releaseRemotePttLockRef = useRef(releaseRemotePttLock);
+  useEffect(() => {
+    releaseRemotePttLockRef.current = releaseRemotePttLock;
+  }, [releaseRemotePttLock]);
+
+  useEffect(() => {
+    releaseRemotePttLock(undefined, undefined, true);
+  }, [channel, releaseRemotePttLock]);
+
   // Gapless Audio Queue RX (Online Hybrid Mesh):
   // - Adaptive Jitter Buffer (100 ms - 200 ms) menggunakan EWMA (Exponentially Weighted Moving Average)
   // - Pre-decode setiap segmen masuk menjadi AudioBuffer sebelum dijadwalkan berurutan via source.start(nextStartTime)
   // - Penguat GainNode (2.2x) + Strict Half-Duplex (mute jalur TX saat RX aktif + cooldown 800 ms setelah selesai)
-  // - Auto-release status sibuk maksimal 3 detik sejak paket terakhir diterima
+  // - Auto-release status sibuk maksimal 2,5 detik sejak paket terakhir diterima
   const playIncomingAudioBase64 = useCallback(
     (
       base64Data: string,
@@ -1768,20 +1874,24 @@ export default function App() {
       );
       currentAdaptiveJitterDelayMsRef.current = adaptiveDelayMs;
 
-      // Perbarui status sibuk saluran dengan auto-release maksimal 3 detik (3000 ms)
+      // Perbarui status pembicara aktif & kunci PTT otomatis di mode PTT dengan watchdog 2,5 detik
       const speakerKey = senderDeviceId || senderCallsign || 'REMOTE';
-      remoteActiveTxRef.current = senderCallsign;
-      setIncomingSpeaker((prev) => (prev === senderCallsign ? prev : senderCallsign));
-      const prevBusyTimer = rxSpeakerClearTimersRef.current.get(speakerKey);
-      if (prevBusyTimer) window.clearTimeout(prevBusyTimer);
-      const busyAutoReleaseTimer = window.setTimeout(() => {
-        rxSpeakerClearTimersRef.current.delete(speakerKey);
-        if (remoteActiveTxRef.current === senderCallsign) {
-          remoteActiveTxRef.current = null;
-        }
-        setIncomingSpeaker((curr) => (curr === senderCallsign ? null : curr));
-      }, RX_BUSY_AUTO_RELEASE_MS);
-      rxSpeakerClearTimersRef.current.set(speakerKey, busyAutoReleaseTimer);
+      if (commModeRef.current === 'PTT') {
+        engageRemotePttLock(speakerKey, senderCallsign);
+      } else {
+        remoteActiveTxRef.current = senderCallsign;
+        setIncomingSpeaker((prev) => (prev === senderCallsign ? prev : senderCallsign));
+        const prevBusyTimer = rxSpeakerClearTimersRef.current.get(speakerKey);
+        if (prevBusyTimer) window.clearTimeout(prevBusyTimer);
+        const busyAutoReleaseTimer = window.setTimeout(() => {
+          rxSpeakerClearTimersRef.current.delete(speakerKey);
+          if (remoteActiveTxRef.current === senderCallsign) {
+            remoteActiveTxRef.current = null;
+          }
+          setIncomingSpeaker((curr) => (curr === senderCallsign ? null : curr));
+        }, RX_BUSY_AUTO_RELEASE_MS);
+        rxSpeakerClearTimersRef.current.set(speakerKey, busyAutoReleaseTimer);
+      }
 
       const preDecodeCtx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
       if (!preDecodeCtx) {
@@ -1914,7 +2024,7 @@ export default function App() {
         })
         .catch(() => {});
     },
-    [soundEnabled, myDeviceId, ensureRxPlaybackGraph, syncRxSpeakerGain, syncTxHalfDuplexMute]
+    [soundEnabled, myDeviceId, ensureRxPlaybackGraph, syncRxSpeakerGain, syncTxHalfDuplexMute, engageRemotePttLock]
   );
 
   const isDuplicateOrStaleAudioFrame = useCallback(
@@ -1972,8 +2082,7 @@ export default function App() {
           setConferenceActiveSpeakers(Array.from(conferenceSpeakerTimestampsRef.current.keys()));
         }
       } else {
-        remoteActiveTxRef.current = speakerLabel;
-        setIncomingSpeaker((prev) => (prev === speakerLabel ? prev : speakerLabel));
+        engageRemotePttLock(frame.senderId, speakerLabel);
       }
 
       const prevTimer = rxSpeakerClearTimersRef.current.get(frame.senderId);
@@ -1983,10 +2092,12 @@ export default function App() {
         isRxPlayingAudioRef.current = false;
         rxCooldownUntilRef.current = Date.now() + STRICT_HALF_DUPLEX_COOLDOWN_MS;
         syncTxHalfDuplexMute(false);
-        if (remoteActiveTxRef.current === speakerLabel) {
-          remoteActiveTxRef.current = null;
+        if (commModeRef.current === 'CONFERENCE') {
+          if (remoteActiveTxRef.current === speakerLabel) {
+            remoteActiveTxRef.current = null;
+          }
+          setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
         }
-        setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
       }, 750);
       rxSpeakerClearTimersRef.current.set(frame.senderId, clearTimer);
 
@@ -2768,10 +2879,7 @@ export default function App() {
           const next = prev.filter((m) => m.id !== pkt.senderId);
           return next.length === prev.length ? prev : next;
         });
-        if (remoteActiveTxRef.current === pkt.callsign) {
-          remoteActiveTxRef.current = null;
-          setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
-        }
+        releaseRemotePttLock(pkt.senderId, pkt.callsign);
         return;
       }
 
@@ -2986,41 +3094,24 @@ export default function App() {
 
       if (pkt.type === 'TX_START' || pkt.type === 'PTT_START') {
         if (commModeRef.current === 'CONFERENCE') return;
-        const speakerLabel = pkt.callsign;
-        const isNewSpeaker = remoteActiveTxRef.current !== speakerLabel;
-        remoteActiveTxRef.current = speakerLabel;
-        setIncomingSpeaker(speakerLabel);
-
-        const prevTimer = rxSpeakerClearTimersRef.current.get(pkt.senderId);
-        if (prevTimer) window.clearTimeout(prevTimer);
-        const clearTimer = window.setTimeout(() => {
-          rxSpeakerClearTimersRef.current.delete(pkt.senderId);
-          if (remoteActiveTxRef.current === speakerLabel) {
-            remoteActiveTxRef.current = null;
-          }
-          setIncomingSpeaker((curr) => (curr === speakerLabel ? null : curr));
-        }, RX_BUSY_AUTO_RELEASE_MS);
-        rxSpeakerClearTimersRef.current.set(pkt.senderId, clearTimer);
-
+        const isNewSpeaker = engageRemotePttLock(pkt.senderId, pkt.callsign);
         if (isNewSpeaker) {
           playTacticalTone('rx');
         }
-      } else if (pkt.type === 'TX_STOP' || pkt.type === 'PTT_END') {
+      } else if (
+        pkt.type === 'TX_STOP' ||
+        pkt.type === 'PTT_STOP' ||
+        pkt.type === 'PTT_END'
+      ) {
         if (commModeRef.current === 'CONFERENCE') return;
-        const prevTimer = rxSpeakerClearTimersRef.current.get(pkt.senderId);
-        if (prevTimer) {
-          window.clearTimeout(prevTimer);
-          rxSpeakerClearTimersRef.current.delete(pkt.senderId);
-        }
-        if (remoteActiveTxRef.current === pkt.callsign) {
-          remoteActiveTxRef.current = null;
-        }
-        setIncomingSpeaker((curr) => (curr === pkt.callsign ? null : curr));
+        releaseRemotePttLock(pkt.senderId, pkt.callsign);
       } else if (
         pkt.type === 'VOICE_CLIP' &&
         (pkt.encryptedAudio || pkt.audioBase64)
       ) {
-        // Jalur RX selalu terbuka setiap saat tanpa penguncian saluran dari pihak mana pun
+        if (commModeRef.current === 'PTT') {
+          engageRemotePttLock(pkt.senderId, pkt.callsign);
+        }
         if (pkt.encryptedAudio && pkt.audioCiphertext && pkt.aesIv) {
           decryptAudioPayloadAesGcm(
             pkt.audioCiphertext,
@@ -3079,6 +3170,8 @@ export default function App() {
       broadcastMeshPacket,
       broadcastPeerListSync,
       connectToPeerNodeIfNeeded,
+      engageRemotePttLock,
+      releaseRemotePttLock,
     ]
   );
 
@@ -3247,6 +3340,28 @@ export default function App() {
             setConferenceActiveSpeakers(activeCallsigns);
           }
         },
+        onControlPacket: (event) => {
+          if (isCancelled) return;
+          if (event.channel !== channelRef.current) return;
+          if (
+            event.senderId === myDeviceId ||
+            (detectedLanIpRef.current && event.senderIp === detectedLanIpRef.current)
+          ) {
+            return;
+          }
+          if (commModeRef.current !== 'PTT') return;
+          if (event.action === 'PTT_START') {
+            const isNewSpeaker = engageRemotePttLockRef.current(
+              event.senderId,
+              event.callsign
+            );
+            if (isNewSpeaker) {
+              playTacticalTone('rx');
+            }
+          } else if (event.action === 'PTT_STOP') {
+            releaseRemotePttLockRef.current(event.senderId, event.callsign);
+          }
+        },
         onAudioPacket: (event) => {
           if (isCancelled) return;
           if (event.channelNumber !== channelRef.current) return;
@@ -3260,20 +3375,29 @@ export default function App() {
           udpRxSeqRef.current = (udpRxSeqRef.current + 1) >>> 0;
           memberLastSeenMapRef.current.set(event.senderId, Date.now());
 
-          const prevTimer = rxSilenceTimers.get(event.senderId);
-          if (prevTimer) {
-            window.clearTimeout(prevTimer);
-          }
-          const silenceTimer = window.setTimeout(() => {
-            rxSilenceTimers.delete(event.senderId);
-            if (remoteActiveTxRef.current === event.senderCallsign) {
-              remoteActiveTxRef.current = null;
+          if (commModeRef.current === 'PTT') {
+            const prevTimer = rxSilenceTimers.get(event.senderId);
+            if (prevTimer) {
+              window.clearTimeout(prevTimer);
+              rxSilenceTimers.delete(event.senderId);
             }
-            setIncomingSpeaker((curr) =>
-              curr === event.senderCallsign ? null : curr
-            );
-          }, 800);
-          rxSilenceTimers.set(event.senderId, silenceTimer);
+            engageRemotePttLockRef.current(event.senderId, event.senderCallsign);
+          } else {
+            const prevTimer = rxSilenceTimers.get(event.senderId);
+            if (prevTimer) {
+              window.clearTimeout(prevTimer);
+            }
+            const silenceTimer = window.setTimeout(() => {
+              rxSilenceTimers.delete(event.senderId);
+              if (remoteActiveTxRef.current === event.senderCallsign) {
+                remoteActiveTxRef.current = null;
+              }
+              setIncomingSpeaker((curr) =>
+                curr === event.senderCallsign ? null : curr
+              );
+            }, 800);
+            rxSilenceTimers.set(event.senderId, silenceTimer);
+          }
 
           binaryAudioHandlerRef.current({
             channel: event.channelNumber,
@@ -4315,12 +4439,20 @@ export default function App() {
     [chatInput, myCallsign, myDeviceId, channel, broadcastMeshPacket]
   );
 
-  // onStartTransmit (Dipanggil oleh tombol PTT Press & Hold, VOX PTT, atau Toggle Mic Conference)
+  // onStartTransmit (Dipanggil oleh tombol PTT Press & Hold / Tap-to-Toggle, VOX PTT, atau Toggle Mic Conference)
   const onStartTransmit = useCallback(
     async (triggerSource: 'VOX' | 'MANUAL' = 'MANUAL') => {
       if (isTransmittingRef.current) return;
 
       const isConference = commModeRef.current === 'CONFERENCE';
+      if (!isConference && pttLockOwnerIdRef.current) {
+        return;
+      }
+      if (pttStopRetryTimerRef.current) {
+        window.clearTimeout(pttStopRetryTimerRef.current);
+        pttStopRetryTimerRef.current = null;
+      }
+
       const txStartTs = Date.now();
       setIsTransmitting(true);
       isTransmittingRef.current = true;
@@ -4332,12 +4464,16 @@ export default function App() {
       onlineTxLastFlushTsRef.current = txStartTs;
       onlineTxHasSpeechInSegmentRef.current = false;
 
-      // Jalur RX selalu terbuka setiap saat; di mode PTT (HT), gain speaker dikecilkan ke 0 selama tombol ditahan (half-duplex bersih)
+      // Jalur RX selalu terbuka setiap saat; di mode PTT (HT), gain speaker dikecilkan ke 0 selama bicara aktif (half-duplex bersih)
       ensureRxPlaybackGraph();
       syncRxSpeakerGain(!isConference);
 
       if (!isConference) {
-        broadcastMeshPacket({ type: 'TX_START' });
+        broadcastMeshPacket({ type: 'PTT_START' });
+        if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
+          udpMeshService.sendControl(channelRef.current, 'PTT_START');
+          udpMeshService.sendHeartbeat();
+        }
       }
 
       try {
@@ -4808,7 +4944,23 @@ export default function App() {
 
     if (commModeRef.current !== 'CONFERENCE') {
       playTacticalTone('end');
-      broadcastMeshPacket({ type: 'TX_STOP' });
+      broadcastMeshPacket({ type: 'PTT_STOP' });
+      if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
+        udpMeshService.sendControl(channelRef.current, 'PTT_STOP');
+        udpMeshService.sendHeartbeat();
+      }
+      if (pttStopRetryTimerRef.current) {
+        window.clearTimeout(pttStopRetryTimerRef.current);
+      }
+      pttStopRetryTimerRef.current = window.setTimeout(() => {
+        pttStopRetryTimerRef.current = null;
+        if (!isTransmittingRef.current && commModeRef.current !== 'CONFERENCE') {
+          broadcastMeshPacket({ type: 'PTT_STOP' });
+          if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
+            udpMeshService.sendControl(channelRef.current, 'PTT_STOP');
+          }
+        }
+      }, 80);
     }
   }, [
     syncRxSpeakerGain,
@@ -4854,9 +5006,12 @@ export default function App() {
   const handlePttToggle = () => {
     if (isTransmittingRef.current || isTransmitting) {
       onStopTransmit();
-    } else {
-      onStartTransmit('MANUAL');
+      return;
     }
+    if (commModeRef.current === 'PTT' && (pttLockOwnerIdRef.current || pttLockedCallsign)) {
+      return;
+    }
+    onStartTransmit('MANUAL');
   };
 
   const onStartTransmitRef = useRef(onStartTransmit);
@@ -4879,8 +5034,7 @@ export default function App() {
     (nextMode: CommMode, broadcastChange = true) => {
       commModeRef.current = nextMode;
       setCommMode(nextMode);
-      remoteActiveTxRef.current = null;
-      setIncomingSpeaker(null);
+      releaseRemotePttLock(undefined, undefined, true);
       ensureRxPlaybackGraph();
       syncRxSpeakerGain(nextMode !== 'CONFERENCE' && isTransmittingRef.current);
 
@@ -4904,7 +5058,7 @@ export default function App() {
         });
       }
     },
-    [ensureRxPlaybackGraph, syncRxSpeakerGain, broadcastMeshPacket]
+    [ensureRxPlaybackGraph, syncRxSpeakerGain, broadcastMeshPacket, releaseRemotePttLock]
   );
 
   useEffect(() => {
@@ -4961,7 +5115,8 @@ export default function App() {
         const inCooldown =
           now < rxCooldownUntilRef.current ||
           isRxPlayingAudioRef.current ||
-          Boolean(remoteActiveTxRef.current);
+          Boolean(remoteActiveTxRef.current) ||
+          Boolean(pttLockOwnerIdRef.current);
 
         // Strict Half-Duplex: mute microphone pre-amp gain saat RX memutar suara / dalam masa cooldown 800 ms
         if (voxPreAmpGainRef.current && audioCtxRef.current) {
@@ -5901,8 +6056,7 @@ export default function App() {
     setMembers([]);
     membersRef.current = [];
     seenPacketIdsRef.current.clear();
-    remoteActiveTxRef.current = null;
-    setIncomingSpeaker(null);
+    releaseRemotePttLock(undefined, undefined, true);
     setActiveBottomModal(null);
     setIsSetupScannerOpen(false);
     setE2eEncryptedTxCount(0);
@@ -5917,7 +6071,7 @@ export default function App() {
     setIsMinimizedMode(false);
     isMinimizedModeRef.current = false;
     activePasscodeRef.current = PASSCODE_HARIAN;
-  }, [forceStopLocalRecording, broadcastMeshPacket, setVoxInputLevel]);
+  }, [forceStopLocalRecording, broadcastMeshPacket, setVoxInputLevel, releaseRemotePttLock]);
 
   const handleSetupConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -7110,17 +7264,14 @@ export default function App() {
               className="w-11 h-11 sm:w-12 sm:h-12 object-contain shrink-0"
             />
             <h1
-              style={
-                connectionMode === 'ONLINE_INTERNET'
-                  ? {
-                      color: '#FF8C00',
-                      textShadow: '0 0 10px rgba(249, 115, 22, 0.45)',
-                    }
-                  : {
-                      color: '#FFFFFF',
-                    }
-              }
-              className="flex-1 text-center font-tactical text-[20px] sm:text-[22px] leading-none font-extrabold tracking-[0.04em] truncate transition-colors duration-200"
+              style={{
+                color: '#EF4444',
+                WebkitTextStroke: '1.5px #FFFFFF',
+                paintOrder: 'stroke fill',
+                textShadow:
+                  '-1.5px -1.5px 0 #FFFFFF, 1.5px -1.5px 0 #FFFFFF, -1.5px 1.5px 0 #FFFFFF, 1.5px 1.5px 0 #FFFFFF',
+              }}
+              className="flex-1 text-center font-tactical text-[20px] sm:text-[22px] leading-none font-extrabold tracking-[0.04em] truncate"
             >
               DUAL-COMM DISKOMLEKAU
             </h1>
@@ -7531,85 +7682,125 @@ export default function App() {
           </section>
 
           {/* 7. CENTERPIECE: TOMBOL UTAMA PTT TAP-TO-TOGGLE + RX ORANGE (KIRI) & TX CYAN (KANAN) */}
-          <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
-            <div className="flex items-center justify-center gap-2.5 sm:gap-4 shrink-0">
-              <PttSoundWaveSideBars
-                side="left"
-                isTransmitting={isTransmitting}
-                voxEnabled={voxEnabled}
-                hasActiveLockSpeaker={
-                  Boolean(incomingSpeaker) || conferenceActiveSpeakers.length > 0
-                }
-              />
+          {(() => {
+            const isPttLockedByRemote = commMode === 'PTT' && Boolean(pttLockedCallsign);
+            return (
+              <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
+                <div className="flex items-center justify-center gap-2.5 sm:gap-4 shrink-0">
+                  <PttSoundWaveSideBars
+                    side="left"
+                    isTransmitting={isTransmitting}
+                    voxEnabled={voxEnabled}
+                    hasActiveLockSpeaker={
+                      Boolean(pttLockedCallsign) ||
+                      Boolean(incomingSpeaker) ||
+                      conferenceActiveSpeakers.length > 0
+                    }
+                  />
 
-              <button
-                type="button"
-                onClick={handlePttToggle}
-                aria-pressed={isTransmitting}
-                className={`w-[104px] h-[104px] sm:w-[122px] sm:h-[122px] rounded-full border-[3px] flex items-center justify-center select-none touch-manipulation cursor-pointer relative ${
-                  isTransmitting
-                    ? 'ptt-ring-active border-[#7DD3FC]'
-                    : 'ptt-ring-outer border-[#38BDF8]'
-                }`}
-              >
-                <div
-                  className={`w-[88px] h-[88px] sm:w-[104px] sm:h-[104px] rounded-full border-2 flex flex-col items-center justify-center px-1.5 text-center gap-0.5 ${
-                    isTransmitting
-                      ? 'bg-[#0e3268] border-[#7DD3FC]'
-                      : 'bg-[#0a2247] border-[#38BDF8]/70'
+                  <button
+                    type="button"
+                    disabled={isPttLockedByRemote}
+                    onClick={handlePttToggle}
+                    aria-pressed={isTransmitting}
+                    aria-label={
+                      isPttLockedByRemote
+                        ? `SALURAN SIBUK • ${pttLockedCallsign} BICARA`
+                        : isTransmitting
+                        ? 'MIC AKTIF • SEDANG BICARA'
+                        : 'SIAP BICARA'
+                    }
+                    className={`w-[104px] h-[104px] sm:w-[122px] sm:h-[122px] rounded-full border-[3px] flex items-center justify-center select-none touch-manipulation relative ${
+                      isPttLockedByRemote
+                        ? 'border-[#F97316] bg-[#231206]/85 shadow-[0_0_16px_rgba(249,115,22,0.45)] cursor-not-allowed opacity-90'
+                        : isTransmitting
+                        ? 'ptt-ring-active border-[#7DD3FC] cursor-pointer'
+                        : 'ptt-ring-outer border-[#38BDF8] cursor-pointer'
+                    }`}
+                  >
+                    <div
+                      className={`w-[88px] h-[88px] sm:w-[104px] sm:h-[104px] rounded-full border-2 flex flex-col items-center justify-center px-1.5 text-center gap-0.5 ${
+                        isPttLockedByRemote
+                          ? 'bg-[#2a1507] border-[#F97316]/80'
+                          : isTransmitting
+                          ? 'bg-[#0e3268] border-[#7DD3FC]'
+                          : 'bg-[#0a2247] border-[#38BDF8]/70'
+                      }`}
+                    >
+                      {isPttLockedByRemote ? (
+                        <Radio className="w-5 h-5 sm:w-6 sm:h-6 text-[#FF8C00] shrink-0" />
+                      ) : isTransmitting ? (
+                        <Mic className="w-5 h-5 sm:w-6 sm:h-6 text-[#7DD3FC] shrink-0" />
+                      ) : (
+                        <Radio className="w-5 h-5 sm:w-6 sm:h-6 text-[#38BDF8] shrink-0" />
+                      )}
+
+                      <span className="font-tactical text-[10.5px] sm:text-[12px] font-extrabold tracking-wide text-white leading-[1.08] max-w-full truncate">
+                        {isPttLockedByRemote ? (
+                          <>
+                            SALURAN SIBUK
+                            <br />
+                            <span className="text-[#FDBA74] text-[9.5px] sm:text-[10.5px]">
+                              {pttLockedCallsign} BICARA
+                            </span>
+                          </>
+                        ) : isTransmitting ? (
+                          <>
+                            MIC AKTIF •<br />
+                            SEDANG BICARA
+                          </>
+                        ) : (
+                          'SIAP BICARA'
+                        )}
+                      </span>
+
+                      <span className="font-telemetry text-[6.6px] sm:text-[7.2px] font-bold text-sky-200/90 leading-[1.1]">
+                        {isPttLockedByRemote
+                          ? 'TUNGGU PEMBICARA SELESAI'
+                          : isTransmitting
+                          ? 'TEKAN LAGI UNTUK TUTUP MIC'
+                          : 'TEKAN UNTUK BICARA'}
+                      </span>
+                    </div>
+                  </button>
+
+                  <PttSoundWaveSideBars
+                    side="right"
+                    isTransmitting={isTransmitting}
+                    voxEnabled={voxEnabled}
+                    hasActiveLockSpeaker={
+                      Boolean(pttLockedCallsign) ||
+                      Boolean(incomingSpeaker) ||
+                      conferenceActiveSpeakers.length > 0
+                    }
+                  />
+                </div>
+
+                {/* Tombol Lebar Bawah PTT (Sekali Tekan Toggle Mic) */}
+                <button
+                  type="button"
+                  disabled={isPttLockedByRemote}
+                  onClick={handlePttToggle}
+                  aria-pressed={isTransmitting}
+                  className={`w-full max-w-[440px] h-[32px] sm:h-[36px] px-3 rounded-xl border font-tactical text-[11.5px] sm:text-[13px] font-extrabold tracking-wide flex items-center justify-center gap-2 select-none touch-manipulation shrink-0 ${
+                    isPttLockedByRemote
+                      ? 'bg-[#2a1507] border-[#F97316]/85 text-[#FED7AA] shadow-[0_0_12px_rgba(249,115,22,0.35)] cursor-not-allowed opacity-90'
+                      : isTransmitting
+                      ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white shadow-[0_0_14px_rgba(56,189,248,0.45)] cursor-pointer'
+                      : 'cyan-btn-glow border-[#7DD3FC] text-[#071426] cursor-pointer'
                   }`}
                 >
-                  {isTransmitting ? (
-                    <Mic className="w-5 h-5 sm:w-6 sm:h-6 text-[#7DD3FC] shrink-0" />
-                  ) : (
-                    <Radio className="w-5 h-5 sm:w-6 sm:h-6 text-[#38BDF8] shrink-0" />
-                  )}
-
-                  <span className="font-tactical text-[11px] sm:text-[12.5px] font-extrabold tracking-wide text-white leading-[1.08]">
-                    {isTransmitting ? (
-                      <>
-                        MIC AKTIF •<br />
-                        SEDANG BICARA
-                      </>
-                    ) : (
-                      'SIAP BICARA'
-                    )}
+                  <span className="truncate">
+                    {isPttLockedByRemote
+                      ? `SALURAN SIBUK • ${pttLockedCallsign} BICARA`
+                      : isTransmitting
+                      ? 'MIC AKTIF • SEDANG BICARA — TEKAN LAGI UNTUK TUTUP MIC'
+                      : 'SIAP BICARA • TEKAN UNTUK BICARA'}
                   </span>
-
-                  <span className="font-telemetry text-[6.8px] sm:text-[7.5px] font-bold text-sky-200/90 leading-[1.1]">
-                    {isTransmitting ? 'TEKAN LAGI UNTUK TUTUP MIC' : 'TEKAN UNTUK BICARA'}
-                  </span>
-                </div>
-              </button>
-
-              <PttSoundWaveSideBars
-                side="right"
-                isTransmitting={isTransmitting}
-                voxEnabled={voxEnabled}
-                hasActiveLockSpeaker={
-                  Boolean(incomingSpeaker) || conferenceActiveSpeakers.length > 0
-                }
-              />
-            </div>
-
-            {/* Tombol Lebar Bawah PTT (Sekali Tekan Toggle Mic) */}
-            <button
-              type="button"
-              onClick={handlePttToggle}
-              aria-pressed={isTransmitting}
-              className={`w-full max-w-[440px] h-[32px] sm:h-[36px] px-3 rounded-xl border font-tactical text-[11.5px] sm:text-[13px] font-extrabold tracking-wide flex items-center justify-center gap-2 select-none touch-manipulation cursor-pointer shrink-0 ${
-                isTransmitting
-                  ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
-                  : 'cyan-btn-glow border-[#7DD3FC] text-[#071426]'
-              }`}
-            >
-              <span className="truncate">
-                {isTransmitting
-                  ? 'MIC AKTIF • SEDANG BICARA — TEKAN LAGI UNTUK TUTUP MIC'
-                  : 'SIAP BICARA • TEKAN UNTUK BICARA'}
-              </span>
-            </button>
-          </section>
+                </button>
+              </section>
+            );
+          })()}
 
           {/* 8. MINI PANEL CHAT CH */}
           <section className="shrink-0 tactical-panel rounded-xl px-2 py-1.5 space-y-1">
