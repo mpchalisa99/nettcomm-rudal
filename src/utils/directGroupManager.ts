@@ -1,7 +1,7 @@
 /**
  * ZERO-HOTSPOT SELF-HEALING OFFLINE DIRECT GROUP ENGINE
  * ====================================================
- * - Wraps native Capacitor plugin `DirectGroup` (`DirectGroupPlugin.kt` -> WifiP2pManager)
+ * - Wraps native Capacitor plugin `DirectGroup` (`DirectGroupPlugin.java` -> WifiP2pManager)
  * - Star-Relay Audio & Signaling Hub on port 8765 (`192.168.49.1:8765` for Clients, `127.0.0.1:8765` for Master)
  * - Full AES-256-GCM encryption bound to (Channel + Passcode)
  * - 1,500 ms Keep-Alive Heartbeat + Encrypted PEER_ROSTER broadcast every 1,500 ms
@@ -403,7 +403,7 @@ class DirectGroupManager {
           batteryLevel: this.callbacks.getBatteryLevel(),
           epoch: this.masterEpoch,
         });
-        const reportedIp = String(res.groupOwnerAddress || DIRECT_GROUP_GO_IP);
+        const reportedIp = String(res.groupOwnerAddress || res.ip || DIRECT_GROUP_GO_IP);
         this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
       } catch (err) {
         this.statusMessage = `P2P Master fallback lokal (${String(err)})`;
@@ -459,7 +459,7 @@ class DirectGroupManager {
           joinedAt: this.selfJoinedAt,
           batteryLevel: this.callbacks.getBatteryLevel(),
         });
-        const reportedIp = String(res.groupOwnerAddress || '');
+        const reportedIp = String(res.groupOwnerAddress || res.ip || '');
         if (reportedIp) this.groupOwnerIp = reportedIp;
         if (Boolean(res.isConnected)) {
           this.connectStarRelaySocket(this.groupOwnerIp || DIRECT_GROUP_GO_IP);

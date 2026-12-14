@@ -14,43 +14,43 @@ if (!fs.existsSync(androidDir)) {
 const androidJavaTargetDir = path.join(androidDir, 'app', 'src', 'main', 'java', pkgPath);
 fs.mkdirSync(androidJavaTargetDir, { recursive: true });
 
-// 1. Hapus semua MainActivity.java bawaan Capacitor agar tidak bentrok dengan MainActivity.kt
+// 1. Hapus seluruh file Kotlin (.kt) yang tersisa agar :app:compileDebugKotlin tidak dipicu / gagal
 const androidJavaRootDir = path.join(androidDir, 'app', 'src', 'main', 'java');
-function removeDuplicateMainActivityJava(dir) {
+function removeStrayKotlinFiles(dir) {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      removeDuplicateMainActivityJava(fullPath);
-    } else if (entry.isFile() && entry.name === 'MainActivity.java') {
+      removeStrayKotlinFiles(fullPath);
+    } else if (entry.isFile() && entry.name.endsWith('.kt')) {
       fs.unlinkSync(fullPath);
-      console.log(`Removed conflicting Java file -> ${path.relative(rootDir, fullPath)}`);
+      console.log(`Removed stray Kotlin file -> ${path.relative(rootDir, fullPath)}`);
     }
   }
 }
-removeDuplicateMainActivityJava(androidJavaRootDir);
+removeStrayKotlinFiles(androidJavaRootDir);
 
-// 2. Salin file Kotlin (termasuk DirectGroupPlugin.kt) + AndroidManifest.xml
+// 2. Salin seluruh file Java native (MainActivity.java, DirectGroupPlugin.java, dll) + AndroidManifest.xml
 const filesToCopy = [
   {
-    from: path.join(nativeSrcDir, 'java', pkgPath, 'MainActivity.kt'),
-    to: path.join(androidJavaTargetDir, 'MainActivity.kt'),
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'MainActivity.java'),
+    to: path.join(androidJavaTargetDir, 'MainActivity.java'),
   },
   {
-    from: path.join(nativeSrcDir, 'java', pkgPath, 'DirectGroupPlugin.kt'),
-    to: path.join(androidJavaTargetDir, 'DirectGroupPlugin.kt'),
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'DirectGroupPlugin.java'),
+    to: path.join(androidJavaTargetDir, 'DirectGroupPlugin.java'),
   },
   {
-    from: path.join(nativeSrcDir, 'java', pkgPath, 'TacticalAndroidBridge.kt'),
-    to: path.join(androidJavaTargetDir, 'TacticalAndroidBridge.kt'),
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'TacticalAndroidBridge.java'),
+    to: path.join(androidJavaTargetDir, 'TacticalAndroidBridge.java'),
   },
   {
-    from: path.join(nativeSrcDir, 'java', pkgPath, 'AndroidUdpBridge.kt'),
-    to: path.join(androidJavaTargetDir, 'AndroidUdpBridge.kt'),
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'AndroidUdpBridge.java'),
+    to: path.join(androidJavaTargetDir, 'AndroidUdpBridge.java'),
   },
   {
-    from: path.join(nativeSrcDir, 'java', pkgPath, 'ForegroundPTTService.kt'),
-    to: path.join(androidJavaTargetDir, 'ForegroundPTTService.kt'),
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'ForegroundPTTService.java'),
+    to: path.join(androidJavaTargetDir, 'ForegroundPTTService.java'),
   },
   {
     from: path.join(nativeSrcDir, 'AndroidManifest.xml'),
@@ -92,57 +92,7 @@ if (fs.existsSync(manifestTargetPath)) {
   fs.writeFileSync(manifestTargetPath, manifestXml, 'utf8');
 }
 
-// 3. Aktifkan Kotlin Gradle plugin di android/build.gradle
-const rootGradlePath = path.join(androidDir, 'build.gradle');
-if (fs.existsSync(rootGradlePath)) {
-  let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
-  if (!rootGradle.includes('kotlin-gradle-plugin')) {
-    rootGradle = rootGradle.replace(
-      /(dependencies\s*\{[\s\S]*?classpath\s+['"]com\.android\.tools\.build:gradle:[^'"]+['"])/,
-      `$1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21'`
-    );
-    fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
-    console.log('Patched android/build.gradle with kotlin-gradle-plugin:2.0.21');
-  }
-}
-
-// 4. Aktifkan plugin kotlin-android & samakan jvmTarget di android/app/build.gradle
-const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
-if (fs.existsSync(appGradlePath)) {
-  let appGradle = fs.readFileSync(appGradlePath, 'utf8');
-  if (!appGradle.includes('kotlin-android') && !appGradle.includes('org.jetbrains.kotlin.android')) {
-    if (/apply\s+plugin:\s*['"]com\.android\.application['"]/.test(appGradle)) {
-      appGradle = appGradle.replace(
-        /apply\s+plugin:\s*['"]com\.android\.application['"]/,
-        `apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'`
-      );
-    } else if (/id\s*\(?\s*['"]com\.android\.application['"]\s*\)?/.test(appGradle)) {
-      appGradle = appGradle.replace(
-        /(id\s*\(?\s*['"]com\.android\.application['"]\s*\)?)/,
-        `$1\n    id 'kotlin-android'`
-      );
-    }
-  }
-
-  const allGradleText =
-    appGradle +
-    (fs.existsSync(path.join(androidDir, 'app', 'capacitor.build.gradle'))
-      ? fs.readFileSync(path.join(androidDir, 'app', 'capacitor.build.gradle'), 'utf8')
-      : '');
-  const jvmTarget = allGradleText.includes('VERSION_21') ? '21' : '17';
-
-  if (!appGradle.includes('kotlinOptions')) {
-    appGradle = appGradle.replace(
-      /android\s*\{/,
-      `android {\n    kotlinOptions {\n        jvmTarget = '${jvmTarget}'\n    }`
-    );
-  }
-
-  fs.writeFileSync(appGradlePath, appGradle, 'utf8');
-  console.log(`Patched android/app/build.gradle (kotlin-android, jvmTarget=${jvmTarget})`);
-}
-
-// 5. Salin custom APK launcher icon PNGs ke res/mipmap-* dan hapus adaptive XML bawaan agar icon persis tampil di HP
+// 3. Salin custom APK launcher icon PNGs ke res/mipmap-* dan hapus adaptive XML bawaan agar icon persis tampil di HP
 const resSourceDir = path.join(nativeSrcDir, 'res');
 const androidResDir = path.join(androidDir, 'app', 'src', 'main', 'res');
 if (fs.existsSync(resSourceDir)) {
@@ -175,4 +125,4 @@ if (fs.existsSync(resSourceDir)) {
   }
 }
 
-console.log('Native Android Hotspot Bridge & Custom APK Icon setup complete!');
+console.log('Native Android Java DirectGroup & Custom APK Icon setup complete!');

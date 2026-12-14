@@ -41,7 +41,9 @@ jobs:
           for perm in ACCESS_WIFI_STATE CHANGE_WIFI_STATE ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION NEARBY_WIFI_DEVICES INTERNET RECORD_AUDIO; do
             grep -q "$perm" android/app/src/main/AndroidManifest.xml || { echo "Missing permission $perm"; exit 1; }
           done
-          test -f android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.kt
+          test -f android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.java
+          test -f android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/MainActivity.java
+          test -z "$(find android/app/src/main/java -name '*.kt')"
           npx cap sync android
 
       - name: Compile File APK Debug

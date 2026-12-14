@@ -1,6 +1,6 @@
 # Panduan Build APK Android (Mode Hotspot Tanpa Internet Otomatis)
 
-Folder `capacitor-android-native/` berisi implementasi **Native Kotlin AndroidBridge** agar fitur **1 HP Hotspot (MASTER) + Banyak HP Client Konek Otomatis (tanpa internet)** berjalan penuh di APK Android.
+Folder `capacitor-android-native/` berisi implementasi **Native Java AndroidBridge & DirectGroupPlugin** agar fitur **1 HP Hotspot/Wi-Fi Direct (MASTER) + Banyak HP Client Konek Otomatis (tanpa internet)** berjalan penuh di APK Android.
 
 ---
 
@@ -16,20 +16,23 @@ npx cap add android
 
 ---
 
-## 2. Pasang File Native Kotlin & AndroidManifest
-Salin 4 file dari `capacitor-android-native/` ke folder `android/` hasil `npx cap add android`:
+## 2. Pasang File Native Java & AndroidManifest
+Salin file dari `capacitor-android-native/` ke folder `android/` hasil `npx cap add android` (atau jalankan `node scripts/setup-android-native.mjs`):
 
-1. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/MainActivity.kt`
-   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/MainActivity.kt`
-   *(hapus `MainActivity.java` bawaan jika ada agar tidak bentrok)*
-2. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.kt`
-   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.kt`
-3. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.kt`
-   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.kt`
-4. `capacitor-android-native/AndroidManifest.xml`
+1. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/MainActivity.java`
+   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/MainActivity.java`
+2. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.java`
+   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.java`
+3. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.java`
+   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.java`
+4. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/AndroidUdpBridge.java`
+   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/AndroidUdpBridge.java`
+5. `capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.java`
+   → `android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.java`
+6. `capacitor-android-native/AndroidManifest.xml`
    → `android/app/src/main/AndroidManifest.xml`
 
-> Pastikan `android/app/build.gradle` sudah mengaktifkan Kotlin (`id 'org.jetbrains.kotlin.android'` atau `apply plugin: 'kotlin-android'`) dan `minSdkVersion >= 24`.
+> Seluruh kode native menggunakan Java Android SDK standar (tanpa ketergantungan Kotlin atau library eksternal Gradle tambahan) dan `minSdkVersion >= 24`.
 
 ---
 
