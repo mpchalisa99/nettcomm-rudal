@@ -91,6 +91,8 @@ import {
 import {
   PASSCODE_HARIAN,
   TACTICAL_AUTH_SESSION_KEY,
+  buildClusterSecret,
+  getOrComputeClusterTag,
   getOrDeriveTacticalAesKey,
   purgeTacticalCryptoKeyCache,
   encryptAudioPayloadAesGcm,
@@ -138,6 +140,7 @@ import { OfflineManualIpModal } from './components/OfflineManualIpModal';
 import {
   udpMeshService,
   UdpMeshPeer,
+  UdpElectionStatus,
   UDP_MAX_GRID_USERS,
 } from './utils/udpMeshService';
 
@@ -593,13 +596,58 @@ export default function App() {
     return generated;
   });
 
-  const [role, setRole] = useState<'MASTER' | 'CLIENT'>(() => {
-    if (urlInviteParams.isInvite) return 'CLIENT';
-    if (urlInviteParams.role === 'CLIENT' || urlInviteParams.role === 'MASTER') {
-      return urlInviteParams.role;
-    }
-    return (localStorage.getItem('diskomlekau_role') as 'MASTER' | 'CLIENT') || 'MASTER';
+  const [role, setRole] = useState<'MASTER' | 'CLIENT'>('CLIENT');
+  const roleRef = useRef<'MASTER' | 'CLIENT'>(role);
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
+
+  const [electionStatus, setElectionStatus] = useState<UdpElectionStatus>({
+    role: 'PROBING',
+    masterId: null,
+    masterCallsign: null,
+    masterEpoch: 0,
+    channel: urlInviteParams.channel || Number(localStorage.getItem('diskomlekau_channel')) || 12,
+    peerCount: 0,
+    discoveryStartedAt: Date.now(),
+    failoverCount: 0,
   });
+
+  const batteryLevelRef = useRef<number>(100);
+  useEffect(() => {
+    let mounted = true;
+    let batteryObj: {
+      level: number;
+      addEventListener?: (t: string, fn: () => void) => void;
+      removeEventListener?: (t: string, fn: () => void) => void;
+    } | null = null;
+    const onLevelChange = () => {
+      if (batteryObj && typeof batteryObj.level === 'number') {
+        batteryLevelRef.current = Math.max(0, Math.min(100, Math.round(batteryObj.level * 100)));
+      }
+    };
+    const navWithBattery = navigator as Navigator & {
+      getBattery?: () => Promise<typeof batteryObj>;
+    };
+    if (typeof navWithBattery.getBattery === 'function') {
+      navWithBattery
+        .getBattery()
+        .then((bat) => {
+          if (!mounted || !bat) return;
+          batteryObj = bat;
+          onLevelChange();
+          bat.addEventListener?.('levelchange', onLevelChange);
+        })
+        .catch(() => {
+          // Ignore unsupported Battery API
+        });
+    }
+    return () => {
+      mounted = false;
+      batteryObj?.removeEventListener?.('levelchange', onLevelChange);
+    };
+  }, []);
+  const lastUdpElectionChannelRef = useRef<number | null>(null);
 
   const [localIp, setLocalIp] = useState<string>(() => {
     if (urlInviteParams.isInvite) {
@@ -748,10 +796,10 @@ export default function App() {
   useEffect(() => {
     isPasscodeAuthenticatedRef.current = isPasscodeAuthenticated;
     if (isPasscodeAuthenticated) {
-      // Pre-derive and cache AES-256-GCM CryptoKey (PBKDF2-SHA256 10,000 iterasi) berbasis passcode saluran/sesi
-      getOrDeriveTacticalAesKey(
-        `${activePasscodeRef.current || PASSCODE_HARIAN}:CH${channel}`
-      );
+      const secret = buildClusterSecret(activePasscodeRef.current || PASSCODE_HARIAN, channel);
+      // Pre-derive AES-256-GCM CryptoKey + 4-byte cluster tag bound strictly to Passcode + Channel ID
+      void getOrDeriveTacticalAesKey(secret);
+      void getOrComputeClusterTag(secret);
     }
   }, [isPasscodeAuthenticated, channel]);
 
@@ -1260,14 +1308,12 @@ export default function App() {
 
   const handleConnectWifiDirectPeer = useCallback(
     async (deviceAddress: string) => {
-      const preferGo =
-        (!isSetupCompleted && setupIpMode === '192.168.43.1') ||
-        (isSetupCompleted && role === 'MASTER');
+      const preferGo = roleRef.current === 'MASTER';
       const res = await invokeConnectWifiDirectPeer(deviceAddress, preferGo);
       setWifiDirectState((prev) => ({ ...prev, statusMessage: res.message }));
       await refreshWifiDirectState();
     },
-    [isSetupCompleted, setupIpMode, role, refreshWifiDirectState]
+    [refreshWifiDirectState]
   );
 
   const handleCreateWifiDirectGroup = useCallback(async () => {
@@ -1314,40 +1360,23 @@ export default function App() {
     };
   }, [connectionMode, offlineTransportType, activeBottomModal, refreshWifiDirectState]);
 
-  // Sinkronisasi otomatis IP Group Owner (192.168.49.1) & peran saat Wi-Fi Direct berhasil terhubung
+  // Sinkronisasi pasif IP Group Owner (192.168.49.1) saat Wi-Fi Direct terhubung (peran tetap ditentukan oleh Auto-Election)
   useEffect(() => {
     if (connectionMode !== 'OFFLINE_HOTSPOT' || !wifiDirectState.isConnected) return;
     const goIp = sanitizeLanIpAddress(wifiDirectState.groupOwnerAddress) || DEFAULT_WIFI_DIRECT_GO_IP;
 
-    if (!isSetupCompleted) {
-      setSetupIpMode(wifiDirectState.isGroupOwner ? '192.168.43.1' : 'CLIENT');
-      if (wifiDirectState.isGroupOwner) {
-        setDetectedMasterHostIp(goIp);
-      } else {
-        setDiscoveredMasterIp(goIp);
-        setDiscoveryStatusText(`Wi-Fi Direct terhubung ke Master ${goIp}`);
-      }
-      return;
-    }
-
-    const desiredRole: NetworkRole = wifiDirectState.isGroupOwner ? 'MASTER' : 'CLIENT';
-    if (role !== desiredRole) {
-      setRole(desiredRole);
-    }
     if (wifiDirectState.isGroupOwner) {
       setDetectedMasterHostIp(goIp);
-      setLocalIp(goIp);
+      setLocalIp((prev) => (prev === goIp ? prev : goIp));
     } else {
       setDiscoveredMasterIp(goIp);
-      setDiscoveryStatusText(`Wi-Fi Direct terhubung ke Master ${goIp}`);
+      setDiscoveryStatusText(`Wi-Fi Direct terhubung (${goIp}) • Auto-Master aktif`);
     }
   }, [
     connectionMode,
     wifiDirectState.isConnected,
     wifiDirectState.isGroupOwner,
     wifiDirectState.groupOwnerAddress,
-    isSetupCompleted,
-    role,
   ]);
 
   // Integrasi Screen Wake Lock API + Background Service Worker Keep-Alive (/tactical-bg-sw.js)
@@ -2378,14 +2407,15 @@ export default function App() {
         else break;
       }
 
+      const activeRole = roleRef.current;
       const fullPacket: MeshPacket = {
         ...partial,
         packetId: pktId,
         senderId: myDeviceId,
         callsign: myCallsign,
         ip: detectedLanIpRef.current || localIp,
-        role,
-        isMaster: role === 'MASTER',
+        role: activeRole,
+        isMaster: activeRole === 'MASTER',
         channel,
         timestamp: Date.now(),
         peerNodeId: activeBoundPeerIdRef.current,
@@ -2472,13 +2502,13 @@ export default function App() {
         });
       }
     },
-    [myDeviceId, myCallsign, localIp, role, channel]
+    [myDeviceId, myCallsign, localIp, channel]
   );
 
   // Build and broadcast PEER_LIST_SYNC from Master to all connected Clients
   const broadcastPeerListSync = useCallback(
     (overrideMembers?: TacticalMember[]) => {
-      if (role !== 'MASTER' && localIp !== '192.168.43.1') return;
+      if (roleRef.current !== 'MASTER' && localIp !== '192.168.43.1') return;
       if (!myCallsign) return;
 
       const currentList = overrideMembers ?? membersRef.current;
@@ -2508,7 +2538,7 @@ export default function App() {
         peerList: syncList,
       });
     },
-    [role, localIp, myCallsign, myDeviceId, channel, broadcastMeshPacket]
+    [localIp, myCallsign, myDeviceId, channel, broadcastMeshPacket]
   );
 
   // Helper to attach listeners to a PeerJS DataConnection
@@ -2542,7 +2572,7 @@ export default function App() {
           if (decoded.kind === 'AUDIO') {
             const audioFrame = decoded.audio;
             binaryAudioHandlerRef.current(audioFrame);
-            if (localIp === '192.168.43.1' || role === 'MASTER') {
+            if (localIp === '192.168.43.1' || roleRef.current === 'MASTER') {
               peerConnectionsRef.current.forEach((otherConn, peerKey) => {
                 if (peerKey !== conn.peer && otherConn.open) {
                   try {
@@ -2575,7 +2605,7 @@ export default function App() {
               if (
                 incoming.type !== 'ANNOUNCE' &&
                 incoming.type !== 'PEER_LIST_SYNC' &&
-                (localIp === '192.168.43.1' || role === 'MASTER')
+                (localIp === '192.168.43.1' || roleRef.current === 'MASTER')
               ) {
                 peerConnectionsRef.current.forEach((otherConn, peerKey) => {
                   if (peerKey !== conn.peer && otherConn.open) {
@@ -2614,7 +2644,7 @@ export default function App() {
         if (
           incoming.type !== 'ANNOUNCE' &&
           incoming.type !== 'PEER_LIST_SYNC' &&
-          (localIp === '192.168.43.1' || role === 'MASTER')
+          (localIp === '192.168.43.1' || roleRef.current === 'MASTER')
         ) {
           const binaryControl = encodeBinaryControlFrame(incoming);
           peerConnectionsRef.current.forEach((otherConn, peerKey) => {
@@ -2649,7 +2679,7 @@ export default function App() {
       conn.on('close', handleDisconnect);
       conn.on('error', handleDisconnect);
     },
-    [localIp, role]
+    [localIp]
   );
 
   // Prepare a fresh Offline Hotspot WebRTC Offer on HP MASTER (0% internet required, iceServers: [])
@@ -2705,7 +2735,7 @@ export default function App() {
             if (decoded.kind === 'AUDIO') {
               const audioFrame = decoded.audio;
               binaryAudioHandlerRef.current(audioFrame);
-              const canRelay = localIp === '192.168.43.1' || role === 'MASTER';
+              const canRelay = localIp === '192.168.43.1' || roleRef.current === 'MASTER';
               if (canRelay && !isDuplicateOrStaleAudioFrame(audioFrame.senderId, audioFrame.seq, 'RELAY')) {
                 const relayedPeers = new Set<string>();
                 offlineRtcAudioChannelsRef.current.forEach((otherDc, otherKey) => {
@@ -2747,7 +2777,7 @@ export default function App() {
               packetHandlerRef.current(incoming);
               if (
                 incoming.type !== 'PEER_LIST_SYNC' &&
-                (localIp === '192.168.43.1' || role === 'MASTER')
+                (localIp === '192.168.43.1' || roleRef.current === 'MASTER')
               ) {
                 offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
                   if (otherKey !== slotId && otherDc.readyState === 'open') {
@@ -2779,7 +2809,7 @@ export default function App() {
           // Master Star-Mesh Relay: forward ANNOUNCE, voice & status to all other Offline Hotspot & WebRTC clients
           if (
             incoming.type !== 'PEER_LIST_SYNC' &&
-            (localIp === '192.168.43.1' || role === 'MASTER')
+            (localIp === '192.168.43.1' || roleRef.current === 'MASTER')
           ) {
             const rawControl = encodeBinaryControlFrame(incoming);
             offlineRtcChannelsRef.current.forEach((otherDc, otherKey) => {
@@ -2841,14 +2871,14 @@ export default function App() {
     } catch {
       // Ignore WebRTC offer error
     }
-  }, [myCallsign, myDeviceId, localIp, channel, role, broadcastPeerListSync]);
+  }, [myCallsign, myDeviceId, localIp, channel, broadcastPeerListSync]);
 
   // Helper to initiate a non-duplicate WebRTC connection to a remote peerId (ONLINE_INTERNET mode only)
   const connectToPeerNodeIfNeeded = useCallback(
     (remotePeerId?: string) => {
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') return;
       if (!remotePeerId || remotePeerId === activeBoundPeerIdRef.current) return;
-      if (role === 'MASTER' && peerConnectionsRef.current.size >= MAX_STAR_CLIENTS) return;
+      if (roleRef.current === 'MASTER' && peerConnectionsRef.current.size >= MAX_STAR_CLIENTS) return;
       const activePeer = directNodePeerRef.current || peerRef.current;
       if (!activePeer || activePeer.disconnected || activePeer.destroyed) return;
 
@@ -2869,7 +2899,7 @@ export default function App() {
         pendingConnectTimestampRef.current.delete(remotePeerId);
       }
     },
-    [registerPeerConnection, role]
+    [registerPeerConnection]
   );
 
   // Handle incoming mesh packets (from WebRTC PeerJS DataChannel, WSS Cloud Mesh, or BroadcastChannel)
@@ -2898,7 +2928,7 @@ export default function App() {
         return;
       }
 
-      const amIMaster = role === 'MASTER';
+      const amIMaster = roleRef.current === 'MASTER';
 
       if (pkt.type === 'ANNOUNCE') {
         const senderPeerId = pkt.peerNodeId || pkt.senderId;
@@ -3177,7 +3207,6 @@ export default function App() {
       myPeerNodeId,
       channel,
       localIp,
-      role,
       pingMs,
       myCallsign,
       playIncomingAudioBase64,
@@ -3240,27 +3269,23 @@ export default function App() {
         senderId: myDeviceId,
         callsign: myCallsign,
         ip: detectedLanIpRef.current || localIp,
-        role,
+        role: roleRef.current,
         channel,
         timestamp: Date.now(),
         peerNodeId: activeBoundPeerIdRef.current,
       };
     };
-  }, [myDeviceId, myCallsign, isPasscodeAuthenticated, localIp, role, channel]);
+  }, [myDeviceId, myCallsign, isPasscodeAuthenticated, localIp, channel]);
 
   // ============================================================================
   // HYBRID SIGNALING & WEBRTC ENGINE (OFFLINE HOTSPOT vs ONLINE INTERNET)
-  // - OFFLINE_HOTSPOT: iceServers: [] (0% STUN/TURN), AndroidBridge server/discovery,
-  //   Master -> ws://127.0.0.1:8080 (UDP :8888), Client -> ws://<IP_MASTER>:8080,
-  //   Star Topology WebRTC DataChannel (1 Master -> maks. 20 Client) + fallback WS manual.
-  // - ONLINE_INTERNET: STUN/TURN lengkap + Dual WSS MQTT Cloud Mesh + PeerJS P2P.
+  // - OFFLINE_HOTSPOT: Auto-Discovery 2s + Master Heartbeat 1s + Failover 3s (<1s takeover) + Full AES-256-GCM.
+  // - ONLINE_INTERNET: STUN/TURN lengkap + Dual WSS MQTT Cloud Mesh + PeerJS Auto-Election.
   // ============================================================================
   useEffect(() => {
     if (!isPasscodeAuthenticated || !isSetupCompleted || !myCallsign) return;
 
     let isCancelled = false;
-    const isMasterRole = role === 'MASTER';
-    const nativeBridgeAvailable = hasAndroidBridge();
 
     // 1. Local BroadcastChannel untuk sinkronisasi instan antar tab pada perangkat yang sama
     if ('BroadcastChannel' in window) {
@@ -3317,11 +3342,39 @@ export default function App() {
         }
       })();
 
+      lastUdpElectionChannelRef.current = channelRef.current;
+
       udpMeshService.start({
         myId: myDeviceId,
         myCallsign,
         getChannel: () => channelRef.current,
         getSpeaking: () => isTransmittingRef.current,
+        getPasscode: () => activePasscodeRef.current || PASSCODE_HARIAN,
+        getBatteryLevel: () => batteryLevelRef.current,
+        onElectionStateChanged: (status) => {
+          if (isCancelled) return;
+          setElectionStatus(status);
+          if (status.role === 'MASTER') {
+            roleRef.current = 'MASTER';
+            setRole((prev) => (prev === 'MASTER' ? prev : 'MASTER'));
+          } else {
+            roleRef.current = 'CLIENT';
+            setRole((prev) => (prev === 'CLIENT' ? prev : 'CLIENT'));
+          }
+        },
+        onMasterSyncState: (sync) => {
+          if (isCancelled) return;
+          if (commModeRef.current === 'PTT') {
+            if (sync.pttLock && sync.pttLock.ownerId !== myDeviceId) {
+              engageRemotePttLockRef.current(
+                sync.pttLock.ownerId,
+                sync.pttLock.ownerCallsign
+              );
+            } else if (!sync.pttLock && pttLockOwnerIdRef.current) {
+              releaseRemotePttLockRef.current(undefined, undefined, true);
+            }
+          }
+        },
         onPeersChanged: (udpPeers: UdpMeshPeer[]) => {
           if (isCancelled) return;
           const existingMap = new Map(membersRef.current.map((m) => [m.id, m]));
@@ -3333,8 +3386,12 @@ export default function App() {
                 id: p.id,
                 callsign: p.callsign,
                 ip: p.ip || 'LAN',
-                role: 'CLIENT',
-                statusText: p.speaking ? 'BICARA • AUTO P2P' : 'STANDBY • AUTO P2P',
+                role: p.role === 'MASTER' ? 'MASTER' : 'CLIENT',
+                statusText: p.speaking
+                  ? 'BICARA • AUTO P2P'
+                  : p.role === 'MASTER'
+                  ? 'AUTO MASTER'
+                  : 'SYNCED • LAN',
                 isTargeted: existingMap.get(p.id)?.isTargeted ?? true,
                 isTalking: p.speaking,
                 pingMs: 12,
@@ -3470,17 +3527,25 @@ export default function App() {
           udpMeshService.sendHeartbeat();
         }
       };
+      const handleUdpBeforeUnload = () => {
+        if (isMinimizedModeRef.current || keepAliveEnabledRef.current) return;
+        udpMeshService.sendGracefulLeave();
+      };
       window.addEventListener('online', handleLanOnline);
+      window.addEventListener('beforeunload', handleUdpBeforeUnload);
 
       return () => {
         isCancelled = true;
+        lastUdpElectionChannelRef.current = null;
         window.removeEventListener('online', handleLanOnline);
+        window.removeEventListener('beforeunload', handleUdpBeforeUnload);
         rxSilenceTimers.forEach((t) => window.clearTimeout(t));
         rxSilenceTimers.clear();
         if (popupChatTimerRef.current) {
           window.clearTimeout(popupChatTimerRef.current);
           popupChatTimerRef.current = null;
         }
+        udpMeshService.sendGracefulLeave();
         udpMeshService.stop();
         broadcastChannelRef.current?.close();
         setIsHotspotLanHubConnected(false);
@@ -3568,9 +3633,19 @@ export default function App() {
     });
     mqttClientsRef.current = activeMqttClients;
 
-    // 3. PeerJS WebRTC Cloud Signaling + P2P DataChannel dengan STUN/TURN ICE servers
+    // 3. PeerJS WebRTC Cloud Signaling + P2P DataChannel dengan Zero-Config Auto-Election
     let currentPeer: Peer | null = null;
-    let boundId = isMasterRole ? MASTER_PEER_ID : uniqueClientPeerId;
+    let boundId = MASTER_PEER_ID;
+    setElectionStatus({
+      role: 'PROBING',
+      masterId: null,
+      masterCallsign: null,
+      masterEpoch: 1,
+      channel: channelRef.current,
+      peerCount: membersRef.current.filter((m) => m.channel === channelRef.current).length,
+      discoveryStartedAt: Date.now(),
+      failoverCount: 0,
+    });
 
     const connectToMasterAndPeers = (peerInstance: Peer, myCurrentId: string) => {
       if (isCancelled || peerInstance.disconnected || peerInstance.destroyed) return;
@@ -3614,12 +3689,22 @@ export default function App() {
         }
         activeBoundPeerIdRef.current = openedId;
         setActiveBoundPeerId((prev) => (prev === openedId ? prev : openedId));
+        const electedMaster = openedId === MASTER_PEER_ID;
+        roleRef.current = electedMaster ? 'MASTER' : 'CLIENT';
+        setRole((prev) => (prev === roleRef.current ? prev : roleRef.current));
+        setElectionStatus((prev) => ({
+          ...prev,
+          role: electedMaster ? 'MASTER' : 'CLIENT',
+          masterId: electedMaster ? myDeviceId : MASTER_PEER_ID,
+          masterCallsign: electedMaster ? myCallsign : 'MASTER',
+          channel: channelRef.current,
+        }));
         connectToMasterAndPeers(peer, openedId);
         flushPendingOutboxPackets();
       });
 
       peer.on('connection', (conn) => {
-        if (isMasterRole && peerConnectionsRef.current.size >= MAX_STAR_CLIENTS) {
+        if (roleRef.current === 'MASTER' && peerConnectionsRef.current.size >= MAX_STAR_CLIENTS) {
           setCapacityWarningNotice(
             `KAPASITAS PENUH: Maksimal ${MAX_STAR_CLIENTS} Client terhubung ke Master.`
           );
@@ -3665,7 +3750,7 @@ export default function App() {
       });
     };
 
-    initializePeerNode(boundId, isMasterRole);
+    initializePeerNode(MASTER_PEER_ID, true);
 
     const handleNetworkSignalRestored = () => {
       if (isCancelled) return;
@@ -3730,7 +3815,7 @@ export default function App() {
       if (currentPeer && !currentPeer.disconnected && !currentPeer.destroyed) {
         connectToMasterAndPeers(currentPeer, boundId);
       }
-      if (isMasterRole) {
+      if (roleRef.current === 'MASTER') {
         broadcastPeerListSyncRef.current();
       }
       flushPendingOutboxPackets();
@@ -3788,7 +3873,6 @@ export default function App() {
     isSetupCompleted,
     myCallsign,
     myDeviceId,
-    role,
     connectionMode,
     uniqueClientPeerId,
     invitedHostPeer,
@@ -3839,7 +3923,7 @@ export default function App() {
     });
   }, [channel, connectionMode, isPasscodeAuthenticated, isSetupCompleted]);
 
-  // Segera siarkan heartbeat 0x01 saat channel, callsign, atau status bicara berubah di mode OFFLINE LAN AUTO P2P
+  // Segera siarkan heartbeat / mulai ulang Discovery 2 detik saat channel berganti di mode OFFLINE LAN AUTO P2P
   useEffect(() => {
     if (
       !isPasscodeAuthenticated ||
@@ -3849,6 +3933,15 @@ export default function App() {
     ) {
       return;
     }
+    if (
+      lastUdpElectionChannelRef.current !== null &&
+      lastUdpElectionChannelRef.current !== channel
+    ) {
+      lastUdpElectionChannelRef.current = channel;
+      udpMeshService.restartElectionForChannel();
+      return;
+    }
+    lastUdpElectionChannelRef.current = channel;
     udpMeshService.updateIdentity(myDeviceId, myCallsign);
   }, [isPasscodeAuthenticated, isSetupCompleted, connectionMode, myDeviceId, myCallsign, channel, isTransmitting]);
 
@@ -3859,9 +3952,14 @@ export default function App() {
     setIsNativeBgServiceActive(started);
   }, [isPasscodeAuthenticated, isSetupCompleted, myCallsign, connectionMode, role]);
 
-  // Role ditentukan langsung oleh pilihan peran pengguna (MASTER / CLIENT) agar mendukung seluruh subnet Hotspot Android
-  const isMasterDevice = role === 'MASTER';
-  const permanentRoleLabel = isMasterDevice ? 'HP MASTER' : 'CLIENT';
+  // Peran ditentukan otomatis (Auto-Master Election & Failover)
+  const isMasterDevice = electionStatus.role === 'MASTER' || role === 'MASTER';
+  const permanentRoleLabel =
+    electionStatus.role === 'PROBING'
+      ? 'PROBING...'
+      : isMasterDevice
+      ? 'MASTER (AUTO)'
+      : 'CLIENT (SYNCED)';
 
   // Reset visual speaker indicator when switching channels
   useEffect(() => {
@@ -5939,7 +6037,13 @@ export default function App() {
       audioCtxRef.current = null;
     }
 
-    // 4. Putuskan koneksi WebSocket, MQTT, PeerJS, dan WebRTC DataChannel secara instan
+    // 4. Putuskan koneksi UDP Mesh, WebSocket, MQTT, PeerJS, dan WebRTC DataChannel secara instan
+    try {
+      udpMeshService.sendGracefulLeave();
+      udpMeshService.stop();
+    } catch {
+      // Ignore
+    }
     try {
       broadcastMeshPacket({ type: 'PEER_LEAVE' });
     } catch {
@@ -6110,15 +6214,10 @@ export default function App() {
     const cleaned = setupCallsignInput.trim().toUpperCase();
     if (!cleaned) return;
 
-    const chosenRole: NetworkRole =
-      connectionMode === 'OFFLINE_HOTSPOT'
-        ? 'CLIENT'
-        : setupIpMode === '192.168.43.1'
-        ? 'MASTER'
-        : 'CLIENT';
+    const chosenRole: NetworkRole = 'CLIENT';
 
-    // Mode OFFLINE LAN AUTO P2P bekerja otomatis tanpa IP Master manual; hanya validasi manualMasterIp di mode ONLINE bila diisi
-    if (connectionMode !== 'OFFLINE_HOTSPOT' && chosenRole === 'CLIENT' && manualMasterIp.trim()) {
+    // Mode OFFLINE LAN AUTO P2P & ONLINE bekerja 100% Zero-Config tanpa pemilihan peran manual
+    if (connectionMode !== 'OFFLINE_HOTSPOT' && manualMasterIp.trim()) {
       const validIp = sanitizeLanIpAddress(manualMasterIp);
       if (!validIp) {
         setPasscodeError(
@@ -6148,8 +6247,12 @@ export default function App() {
       isPasscodeAuthenticatedRef.current = true;
       setIsPasscodeAuthenticated(true);
 
-      // Penurunan kunci E2EE AES-256-GCM 100% lokal menggunakan Web Crypto API (PBKDF2 -> AES-GCM)
-      await getOrDeriveTacticalAesKey(verifiedPasscode);
+      // Penurunan kunci E2EE AES-256-GCM & cluster tag terikat ketat ke (Passcode + Channel ID)
+      const clusterSecret = buildClusterSecret(verifiedPasscode, channel);
+      await Promise.all([
+        getOrDeriveTacticalAesKey(clusterSecret),
+        getOrComputeClusterTag(clusterSecret),
+      ]);
 
       // Pre-warm microphone permission & Web Audio API VOX graph on user gesture
       await ensureWebAudioVoxGraph();
@@ -6168,23 +6271,17 @@ export default function App() {
       }
 
       const assignedIp =
-        chosenRole === 'MASTER'
-          ? realLanIp || DEFAULT_HOTSPOT_GATEWAY_IP
-          : realLanIp && realLanIp !== DEFAULT_HOTSPOT_GATEWAY_IP
-          ? realLanIp
-          : localIp !== DEFAULT_HOTSPOT_GATEWAY_IP
+        realLanIp ||
+        (localIp !== DEFAULT_HOTSPOT_GATEWAY_IP
           ? localIp
-          : `192.168.43.${Math.floor(102 + Math.random() * 50)}`;
-
-      if (chosenRole === 'MASTER') {
-        setDetectedMasterHostIp(assignedIp);
-      }
+          : `192.168.43.${Math.floor(102 + Math.random() * 50)}`);
 
       // Aktifkan Native Android Foreground Service agar mic, VOX & WebRTC anti-putus di background/layar terkunci
       const bgStarted = invokeStartForegroundPTTService(cleaned, connectionMode, chosenRole);
       setIsNativeBgServiceActive(bgStarted);
 
       setLocalIp(assignedIp);
+      roleRef.current = chosenRole;
       setRole(chosenRole);
       setMyCallsign(cleaned);
       setIsSetupCompleted(true);
@@ -6286,7 +6383,6 @@ export default function App() {
         setSetupIpMode('CLIENT');
         if (localIp === '192.168.43.1') {
           setLocalIp(`192.168.43.${Math.floor(102 + Math.random() * 90)}`);
-          setRole('CLIENT');
         }
         if (parsed.hostCallsign) {
           const hostId = parsed.hostDeviceId || parsed.hostPeer || MASTER_PEER_ID;
@@ -7065,10 +7161,6 @@ export default function App() {
         onDisconnectWifiDirect={() => {
           void handleDisconnectWifiDirect();
         }}
-        setupRole={setupIpMode === '192.168.43.1' ? 'MASTER' : 'CLIENT'}
-        onChangeSetupRole={(nextRole) => {
-          setSetupIpMode(nextRole === 'MASTER' ? '192.168.43.1' : 'CLIENT');
-        }}
         isPasscodeAuthenticated={isPasscodeAuthenticated}
         passcodeInput={passcodeInput}
         onChangePasscodeInput={(value) => {
@@ -7355,16 +7447,34 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveBottomModal('connect')}
-              className="w-full text-left font-telemetry text-[9.5px] text-sky-200/90 truncate leading-none pt-0.5 cursor-pointer"
-              title="Ketuk untuk atur Wi-Fi Direct, Wi-Fi Bersama, atau Internet"
+              className="w-full flex items-center justify-between gap-1.5 font-telemetry text-[9px] text-sky-200/90 leading-none pt-0.5 cursor-pointer"
+              title="Status Auto-Master Election & Failover — Ketuk untuk opsi jaringan"
             >
-              PERAN: <strong className="text-white">{permanentRoleLabel}</strong> ({detectedLanIpRef.current || localIp}) •{' '}
-              {connectionMode === 'ONLINE_INTERNET'
-                ? 'INTERNET'
-                : offlineTransportType === 'WIFI_DIRECT'
-                ? 'WIFI-DIRECT'
-                : 'LAN AUTO'}{' '}
-              • Peer: {activeChannelPeers.length} • Target: {targetedClientsCount}
+              <span
+                className={`px-1.5 py-0.5 rounded-sm border font-extrabold tracking-wide whitespace-nowrap ${
+                  electionStatus.role === 'MASTER'
+                    ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
+                    : electionStatus.role === 'CLIENT'
+                    ? 'bg-emerald-950/65 border-emerald-400/75 text-emerald-300'
+                    : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
+                }`}
+              >
+                NET ROLE:{' '}
+                {electionStatus.role === 'MASTER'
+                  ? 'MASTER (AUTO)'
+                  : electionStatus.role === 'CLIENT'
+                  ? 'CLIENT (SYNCED)'
+                  : 'PROBING...'}
+              </span>
+              <span className="truncate text-right">
+                PEERS: <strong className="text-white">{activeChannelPeers.length}</strong> •{' '}
+                {connectionMode === 'ONLINE_INTERNET'
+                  ? 'INTERNET'
+                  : offlineTransportType === 'WIFI_DIRECT'
+                  ? 'WIFI-DIRECT'
+                  : 'LAN AUTO'}{' '}
+                ({detectedLanIpRef.current || localIp})
+              </span>
             </button>
           </section>
 
@@ -7393,7 +7503,7 @@ export default function App() {
                 CHANNEL <span className="text-[#7DD3FC]">{String(channel).padStart(2, '0')}</span>
               </div>
               <div className="font-telemetry text-[9px] font-bold text-sky-200/90 truncate mt-0.5 leading-none">
-                {permanentRoleLabel} AKTIF • <span className="text-[#38BDF8]">{activeChannelPeers.length} ONLINE</span>
+                {permanentRoleLabel} • <span className="text-[#38BDF8]">{activeChannelPeers.length} ONLINE</span>
               </div>
             </button>
 
@@ -8509,49 +8619,24 @@ export default function App() {
                     />
                   </div>
 
-                  {!editingMemberId && connectionMode !== 'OFFLINE_HOTSPOT' && (
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold text-cyan-200">
-                        PERAN JARINGAN PEERJS:
-                      </label>
-                      <div className="grid grid-cols-2 gap-2 font-telemetry text-xs">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRole('MASTER');
-                            setLocalIp('192.168.43.1');
-                            setSetupIpMode('192.168.43.1');
-                          }}
-                          className={`py-2 px-3 rounded-xl border font-bold text-left cursor-pointer ${
-                            role === 'MASTER'
-                              ? 'bg-[#0b2757] border-[#60a5fa] text-white'
-                              : 'bg-[#021526] border-cyan-500/30 text-cyan-200/70'
-                          }`}
-                        >
-                          <div className="text-[#60a5fa] font-extrabold">HP MASTER</div>
-                          <div className="text-[10px]">PTT-MASTER-01</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRole('CLIENT');
-                            if (localIp === '192.168.43.1') {
-                              setLocalIp(
-                                `192.168.43.${Math.floor(102 + Math.random() * 90)}`
-                              );
-                            }
-                            setSetupIpMode('CLIENT');
-                          }}
-                          className={`py-2 px-3 rounded-xl border font-bold text-left cursor-pointer ${
-                            role === 'CLIENT'
-                              ? 'bg-[#0b2757] border-[#60a5fa] text-white'
-                              : 'bg-[#021526] border-cyan-500/30 text-cyan-200/70'
-                          }`}
-                        >
-                          <div className="text-[#60a5fa] font-extrabold">CLIENT</div>
-                          <div className="text-[10px]">PTT-CLIENT-[NAMA]</div>
-                        </button>
+                  {!editingMemberId && (
+                    <div className="px-3 py-2.5 rounded-xl bg-[#021424] border border-cyan-500/40 font-telemetry text-xs space-y-1">
+                      <div className="text-[10px] font-bold text-cyan-300/80">
+                        AUTO-ELECTION &amp; FAILOVER STATUS
                       </div>
+                      <div className="font-extrabold text-white">
+                        NET ROLE:{' '}
+                        {electionStatus.role === 'MASTER'
+                          ? 'MASTER (AUTO)'
+                          : electionStatus.role === 'CLIENT'
+                          ? 'CLIENT (SYNCED)'
+                          : 'PROBING...'}
+                      </div>
+                      {electionStatus.masterCallsign && (
+                        <div className="text-[10px] text-sky-200/85">
+                          Master Aktif: {electionStatus.masterCallsign} • Epoch #{electionStatus.masterEpoch}
+                        </div>
+                      )}
                     </div>
                   )}
 

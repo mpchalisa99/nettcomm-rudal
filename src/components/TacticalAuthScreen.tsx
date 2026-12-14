@@ -29,8 +29,8 @@ interface TacticalAuthScreenProps {
   onConnectWifiDirectPeer: (deviceAddress: string) => void;
   onCreateWifiDirectGroup: () => void;
   onDisconnectWifiDirect: () => void;
-  setupRole: NetworkRole;
-  onChangeSetupRole: (role: NetworkRole) => void;
+  setupRole?: NetworkRole;
+  onChangeSetupRole?: (role: NetworkRole) => void;
   isPasscodeAuthenticated: boolean;
   passcodeInput: string;
   onChangePasscodeInput: (value: string) => void;
@@ -67,8 +67,6 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   onConnectWifiDirectPeer,
   onCreateWifiDirectGroup,
   onDisconnectWifiDirect,
-  setupRole,
-  onChangeSetupRole,
   isPasscodeAuthenticated,
   passcodeInput,
   onChangePasscodeInput,
@@ -302,43 +300,23 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
             {selectedNetworkKey === 'WIFI_BERSAMA' && (
               <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-1.5">
                 <p className="text-[11.5px] text-sky-100 leading-snug">
-                  Pastikan semua HP tersambung ke Wi-Fi atau Hotspot yang sama.
+                  Pastikan semua HP tersambung ke Wi-Fi atau Hotspot yang sama. Pemilihan Master &amp; Failover berjalan otomatis.
                 </p>
                 <div className="flex items-center gap-2 text-xs font-extrabold text-[#00E5FF]">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>Terhubung • Siap Bicara (Otomatis)</span>
+                  <span>Terhubung • Auto-Master Siap (AES-256-GCM)</span>
                 </div>
               </div>
             )}
 
             {selectedNetworkKey === 'ONLINE' && (
-              <div className="p-3 rounded-xl bg-[#071529] border border-[#2563EB]/70 space-y-2">
+              <div className="p-3 rounded-xl bg-[#071529] border border-[#2563EB]/70 space-y-1.5">
                 <p className="text-[11.5px] text-sky-100 leading-snug">
-                  Gunakan paket data seluler atau Wi-Fi internet untuk komunikasi jarak jauh.
+                  Gunakan paket data seluler atau Wi-Fi internet. Penentuan Master &amp; Failover berjalan otomatis.
                 </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onChangeSetupRole('MASTER')}
-                    className={`py-2 px-2.5 rounded-lg border text-xs font-bold cursor-pointer ${
-                      setupRole === 'MASTER'
-                        ? 'bg-[#2563EB] border-[#00E5FF] text-white'
-                        : 'bg-[#0c203d] border-[#2563EB]/40 text-sky-200'
-                    }`}
-                  >
-                    Pemimpin Grup
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onChangeSetupRole('CLIENT')}
-                    className={`py-2 px-2.5 rounded-lg border text-xs font-bold cursor-pointer ${
-                      setupRole === 'CLIENT'
-                        ? 'bg-[#2563EB] border-[#00E5FF] text-white'
-                        : 'bg-[#0c203d] border-[#2563EB]/40 text-sky-200'
-                    }`}
-                  >
-                    Anggota Grup
-                  </button>
+                <div className="flex items-center gap-2 text-xs font-extrabold text-[#00E5FF]">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Auto-Election Aktif • Enkripsi AES-256-GCM</span>
                 </div>
               </div>
             )}
