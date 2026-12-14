@@ -27,6 +27,7 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -39,6 +40,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Comparator
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -49,10 +51,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Native Capacitor Plugin `DirectGroup` untuk DUAL-COMM DISKOMLEKAU.
  *
- * Fitur Utama:
- * - Zero-Hotspot Wi-Fi Direct (`WifiP2pManager`) dengan DNS-SD Local Service Matching (Channel + Passcode)
- * - Star-Relay Audio & Signaling Hub pada port `8765` (WebSocket RFC 6455 + UDP relay)
- * - Deteksi disconnect P2P untuk Zero-Touch Auto-Takeover & Split-Brain Guard
+ * Menggunakan 100% Android SDK & Java Standard Library (zero external Gradle dependencies):
+ * - Zero-Hotspot Wi-Fi Direct (`WifiP2pManager`) + DNS-SD Local Service Matching (Channel + Passcode)
+ * - Star-Relay Audio & Signaling Hub pada port `8765` (built-in RFC 6455 ServerSocket + UDP DatagramSocket)
+ * - `sendPacket` untuk kirim paket terenkripsi langsung via UDP/WebSocket port `8765`
  */
 @CapacitorPlugin(name = "DirectGroup")
 class DirectGroupPlugin : Plugin() {
@@ -97,11 +99,12 @@ class DirectGroupPlugin : Plugin() {
     private val discoveredPeers = CopyOnWriteArrayList<WifiP2pDevice>()
     private val discoveredServices = ConcurrentHashMap<String, ServiceRecord>()
 
-    // Star-Relay Server on port 8765 (WebSocket + UDP)
+    // Star-Relay Server on port 8765 (built-in ServerSocket WebSocket + UDP DatagramSocket)
     private val relayRunning = AtomicBoolean(false)
     private var relayExecutor: ExecutorService? = null
     private var wsServerSocket: ServerSocket? = null
     private var udpRelaySocket: DatagramSocket? = null
+    private var udpClientSendSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val wsClients = CopyOnWriteArrayList<RelayWsSession>()
@@ -127,6 +130,7 @@ class DirectGroupPlugin : Plugin() {
 
     override fun handleOnDestroy() {
         stopStarRelayServer()
+        closeClientUdpSocket()
         cleanupP2pDiscoveryAndService()
         unregisterP2pReceiver()
         super.handleOnDestroy()
@@ -145,13 +149,13 @@ class DirectGroupPlugin : Plugin() {
     fun requestDirectPermissions(call: PluginCall) {
         val missing = getMissingPermissions()
         if (missing.isEmpty()) {
-            call.resolve(JSObject().put("granted", true))
+            call.resolve(JSObject().apply { put("granted", true) })
             return
         }
         activity?.let { act ->
             ActivityCompat.requestPermissions(act, missing.toTypedArray(), PERMISSION_REQ_CODE)
         }
-        call.resolve(JSObject().put("granted", hasAllRequiredPermissions()))
+        call.resolve(JSObject().apply { put("granted", hasAllRequiredPermissions()) })
     }
 
     @PluginMethod
@@ -166,7 +170,12 @@ class DirectGroupPlugin : Plugin() {
         val passcode = (call.getString("passcode") ?: "YES").trim().uppercase()
         localDeviceId = (call.getString("deviceId") ?: localDeviceId).trim()
         localCallsign = (call.getString("callsign") ?: localCallsign).trim().uppercase()
-        localJoinedAt = call.getLong("joinedAt") ?: if (localJoinedAt > 0L) localJoinedAt else System.currentTimeMillis()
+        val passedJoinedAt = call.getDouble("joinedAt")?.toLong()
+        localJoinedAt = when {
+            passedJoinedAt != null && passedJoinedAt > 0L -> passedJoinedAt
+            localJoinedAt > 0L -> localJoinedAt
+            else -> System.currentTimeMillis()
+        }
         localBatteryLevel = call.getInt("batteryLevel") ?: localBatteryLevel
         currentEpoch = call.getInt("epoch") ?: (currentEpoch + 1)
 
@@ -184,6 +193,15 @@ class DirectGroupPlugin : Plugin() {
             return
         }
 
+        val mgr = wifiP2pManager ?: run {
+            call.reject("WifiP2pManager tidak tersedia.")
+            return
+        }
+        val ch = wifiP2pChannel ?: run {
+            call.reject("Channel WifiP2pManager tidak tersedia.")
+            return
+        }
+
         manualLeaveInProgress = false
         targetChannelName = channelName
         targetPasscodeHash = computeGroupHash(channelName, passcode)
@@ -192,11 +210,8 @@ class DirectGroupPlugin : Plugin() {
         connectAttemptedAddress = ""
         statusMessage = "Membentuk grup Wi-Fi Direct MASTER ($channelName)..."
         unbindProcessNetwork()
+        closeClientUdpSocket()
 
-        val mgr = wifiP2pManager!!
-        val ch = wifiP2pChannel!!
-
-        // Bersihkan layanan/grup lama terlebih dahulu agar createGroup cepat & anti-BUSY
         cleanupP2pDiscoveryAndService()
         val startHubOk = startStarRelayServer(DIRECT_GROUP_PORT)
 
@@ -226,12 +241,16 @@ class DirectGroupPlugin : Plugin() {
                     }
 
                     override fun onFailure(reason: Int) {
-                        // Jika grup sebelumnya masih melekat (ERROR / BUSY), coba requestConnectionInfo dulu
                         mgr.requestConnectionInfo(ch) { info ->
                             if (info != null && info.groupFormed && info.isGroupOwner) {
                                 isConnected = true
                                 isGroupOwner = true
-                                groupOwnerAddress = info.groupOwnerAddress?.hostAddress ?: DEFAULT_GROUP_OWNER_IP
+                                val existingIp = info.groupOwnerAddress?.hostAddress
+                                groupOwnerAddress = if (!existingIp.isNullOrBlank() && existingIp != "0.0.0.0") {
+                                    existingIp
+                                } else {
+                                    DEFAULT_GROUP_OWNER_IP
+                                }
                                 registerMasterDnsSdService(channelName, targetPasscodeHash)
                                 statusMessage = "MASTER P2P aktif ($groupOwnerAddress:$DIRECT_GROUP_PORT)"
                                 emitStateChanged("GROUP_REUSED")
@@ -250,7 +269,7 @@ class DirectGroupPlugin : Plugin() {
                     }
                 })
             } catch (e: Exception) {
-                call.reject("Exception createMasterGroup: ${e.message}")
+                call.reject("Exception createMasterGroup: ${e.message ?: "unknown"}")
             }
         }
 
@@ -275,7 +294,12 @@ class DirectGroupPlugin : Plugin() {
         val passcode = (call.getString("passcode") ?: "YES").trim().uppercase()
         localDeviceId = (call.getString("deviceId") ?: localDeviceId).trim()
         localCallsign = (call.getString("callsign") ?: localCallsign).trim().uppercase()
-        localJoinedAt = call.getLong("joinedAt") ?: if (localJoinedAt > 0L) localJoinedAt else System.currentTimeMillis()
+        val passedJoinedAt = call.getDouble("joinedAt")?.toLong()
+        localJoinedAt = when {
+            passedJoinedAt != null && passedJoinedAt > 0L -> passedJoinedAt
+            localJoinedAt > 0L -> localJoinedAt
+            else -> System.currentTimeMillis()
+        }
         localBatteryLevel = call.getInt("batteryLevel") ?: localBatteryLevel
 
         if (!isWifiDirectSupported()) {
@@ -292,6 +316,15 @@ class DirectGroupPlugin : Plugin() {
             return
         }
 
+        val mgr = wifiP2pManager ?: run {
+            call.reject("WifiP2pManager tidak tersedia.")
+            return
+        }
+        val ch = wifiP2pChannel ?: run {
+            call.reject("Channel WifiP2pManager tidak tersedia.")
+            return
+        }
+
         manualLeaveInProgress = false
         targetChannelName = channelName
         targetPasscodeHash = computeGroupHash(channelName, passcode)
@@ -304,15 +337,16 @@ class DirectGroupPlugin : Plugin() {
         unbindProcessNetwork()
         stopStarRelayServer()
 
-        val mgr = wifiP2pManager!!
-        val ch = wifiP2pChannel!!
-
-        // Cek apakah sudah terhubung ke grup GO
         mgr.requestConnectionInfo(ch) { info ->
             if (info != null && info.groupFormed && !info.isGroupOwner) {
                 isConnected = true
                 isGroupOwner = false
-                groupOwnerAddress = info.groupOwnerAddress?.hostAddress ?: DEFAULT_GROUP_OWNER_IP
+                val ownerIp = info.groupOwnerAddress?.hostAddress
+                groupOwnerAddress = if (!ownerIp.isNullOrBlank() && ownerIp != "0.0.0.0") {
+                    ownerIp
+                } else {
+                    DEFAULT_GROUP_OWNER_IP
+                }
                 isScanning = false
                 statusMessage = "Terhubung ke Master ($groupOwnerAddress:$DIRECT_GROUP_PORT)"
                 emitStateChanged("CLIENT_CONNECTED")
@@ -347,6 +381,7 @@ class DirectGroupPlugin : Plugin() {
         connectAttemptedAddress = ""
         discoveredServices.clear()
         stopStarRelayServer()
+        closeClientUdpSocket()
         cleanupP2pDiscoveryAndService()
         unbindProcessNetwork()
 
@@ -366,7 +401,7 @@ class DirectGroupPlugin : Plugin() {
                             "Keluar dari grup Wi-Fi Direct."
                         }
                         emitStateChanged(if (isAutoTakeoverCleanup) "TAKEOVER_CLEANUP" else "LEFT_GROUP")
-                        call.resolve(buildStateObject().put("ok", true))
+                        call.resolve(buildStateObject().apply { put("ok", true) })
                     }
 
                     override fun onFailure(reason: Int) {
@@ -376,7 +411,7 @@ class DirectGroupPlugin : Plugin() {
                             "Grup Wi-Fi Direct ditutup."
                         }
                         emitStateChanged(if (isAutoTakeoverCleanup) "TAKEOVER_CLEANUP" else "LEFT_GROUP")
-                        call.resolve(buildStateObject().put("ok", true))
+                        call.resolve(buildStateObject().apply { put("ok", true) })
                     }
                 })
                 return
@@ -386,7 +421,85 @@ class DirectGroupPlugin : Plugin() {
 
         statusMessage = "Grup Wi-Fi Direct ditutup."
         emitStateChanged(if (isAutoTakeoverCleanup) "TAKEOVER_CLEANUP" else "LEFT_GROUP")
-        call.resolve(buildStateObject().put("ok", true))
+        call.resolve(buildStateObject().apply { put("ok", true) })
+    }
+
+    /**
+     * Mengirim paket terenkripsi langsung via Star-Relay (WebSocket + UDP port 8765)
+     * untuk kompatibilitas penuh bridge Capacitor (`DirectGroup.sendPacket`).
+     */
+    @PluginMethod
+    fun sendPacket(call: PluginCall) {
+        val base64Data = call.getString("data")
+        val textData = call.getString("text")
+        val payloadBytes = when {
+            !base64Data.isNullOrEmpty() -> try {
+                Base64.decode(base64Data, Base64.DEFAULT)
+            } catch (_: Exception) {
+                null
+            }
+            !textData.isNullOrEmpty() -> textData.toByteArray(StandardCharsets.UTF_8)
+            else -> null
+        }
+
+        if (payloadBytes == null || payloadBytes.isEmpty()) {
+            call.reject("Payload paket kosong atau tidak valid.")
+            return
+        }
+
+        val targetIp = call.getString("targetIp")?.takeIf { it.isNotBlank() }
+            ?: if (groupOwnerAddress.isNotBlank()) groupOwnerAddress else DEFAULT_GROUP_OWNER_IP
+        val targetPort = call.getInt("port") ?: DIRECT_GROUP_PORT
+
+        val exec = relayExecutor
+        val runSend = Runnable {
+            var delivered = false
+            try {
+                // 1. Jika perangkat ini MASTER, teruskan langsung ke semua sesi WebSocket & UDP client
+                if (currentRole == "MASTER" && relayRunning.get()) {
+                    val opcode = if (!base64Data.isNullOrEmpty()) 0x2 else 0x1
+                    val wireFrame = buildWebSocketWireFrame(opcode, payloadBytes)
+                    for (client in wsClients) {
+                        if (client.enqueueWireFrame(wireFrame, isDroppableAudio = false)) {
+                            delivered = true
+                        }
+                    }
+                    val udpSock = udpRelaySocket
+                    if (udpSock != null && !udpSock.isClosed) {
+                        for (endpoint in udpClientEndpoints.values) {
+                            try {
+                                udpSock.send(
+                                    DatagramPacket(payloadBytes, payloadBytes.size, endpoint.address, endpoint.port)
+                                )
+                                delivered = true
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                } else {
+                    // 2. Jika CLIENT, kirim via UDP DatagramSocket langsung ke Group Owner (192.168.49.1:8765)
+                    val sock = ensureClientUdpSocket()
+                    if (sock != null && !sock.isClosed) {
+                        val addr = InetAddress.getByName(targetIp)
+                        sock.send(DatagramPacket(payloadBytes, payloadBytes.size, addr, targetPort))
+                        delivered = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            call.resolve(JSObject().apply {
+                put("ok", delivered)
+                put("port", targetPort)
+                put("targetIp", targetIp)
+            })
+        }
+
+        if (exec != null && !exec.isShutdown) {
+            exec.execute(runSend)
+        } else {
+            Thread(runSend, "DualComm-SendPacket").start()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -394,7 +507,8 @@ class DirectGroupPlugin : Plugin() {
     // -------------------------------------------------------------------------
     private fun ensureInitialized(): Boolean {
         synchronized(p2pLock) {
-            val appCtx = context.applicationContext
+            val ctx = context ?: return false
+            val appCtx = ctx.applicationContext ?: ctx
             if (wifiP2pManager == null) {
                 wifiP2pManager = appCtx.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
             }
@@ -411,7 +525,7 @@ class DirectGroupPlugin : Plugin() {
             if (wifiP2pReceiver == null) {
                 val receiver = object : BroadcastReceiver() {
                     @SuppressLint("MissingPermission")
-                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                    override fun onReceive(context: Context?, intent: Intent?) {
                         val action = intent?.action ?: return
                         val manager = wifiP2pManager ?: return
                         val channel = wifiP2pChannel ?: return
@@ -530,11 +644,10 @@ class DirectGroupPlugin : Plugin() {
                 }
             })
 
-            // Tetap dengarkan DNS-SD TXT untuk Split-Brain Guard jika 2 Master muncul bersamaan
             mgr.setDnsSdResponseListeners(
                 ch,
-                { _, _, _ -> },
-                { _, txtMap, srcDevice ->
+                WifiP2pManager.DnsSdServiceResponseListener { _, _, _ -> },
+                WifiP2pManager.DnsSdTxtRecordListener { _, txtMap, srcDevice ->
                     handleDiscoveredServiceRecord(txtMap, srcDevice)
                 }
             )
@@ -563,13 +676,14 @@ class DirectGroupPlugin : Plugin() {
         try {
             mgr.setDnsSdResponseListeners(
                 ch,
-                { instanceName, _, srcDevice ->
+                WifiP2pManager.DnsSdServiceResponseListener { instanceName, _, srcDevice ->
                     val expectedPrefix = "DC_${channelName}_$passcodeHash"
-                    if (instanceName == expectedPrefix && currentRole == "CLIENT" && !isConnected) {
-                        connectSilentToDevice(srcDevice.deviceAddress)
+                    val addr = srcDevice?.deviceAddress
+                    if (instanceName == expectedPrefix && !addr.isNullOrBlank() && currentRole == "CLIENT" && !isConnected) {
+                        connectSilentToDevice(addr)
                     }
                 },
-                { _, txtMap, srcDevice ->
+                WifiP2pManager.DnsSdTxtRecordListener { _, txtMap, srcDevice ->
                     handleDiscoveredServiceRecord(txtMap, srcDevice)
                 }
             )
@@ -603,7 +717,7 @@ class DirectGroupPlugin : Plugin() {
     }
 
     private fun handleDiscoveredServiceRecord(
-        txtMap: MutableMap<String, String>?,
+        txtMap: Map<String, String>?,
         srcDevice: WifiP2pDevice?
     ) {
         if (txtMap == null || srcDevice == null) return
@@ -634,7 +748,6 @@ class DirectGroupPlugin : Plugin() {
         )
         discoveredServices[addr] = rec
 
-        // Split-Brain Guard: jika perangkat ini juga sedang MASTER pada Channel+Passcode sama
         if (currentRole == "MASTER" && remoteMid.isNotEmpty() && remoteMid != localDeviceId) {
             val remoteWins = compareMasterRank(
                 remoteJoinedAt, remoteBat, remoteMid,
@@ -659,25 +772,31 @@ class DirectGroupPlugin : Plugin() {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun tryConnectBestDiscoveredPeer() {
         if (currentRole != "CLIENT" || isConnected) return
         val now = System.currentTimeMillis()
         val matchingService = discoveredServices.values
             .filter { it.channelName == targetChannelName && it.passcodeHash == targetPasscodeHash }
-            .minWithOrNull { a, b ->
-                compareMasterRank(a.joinedAt, a.batteryLevel, a.masterId, b.joinedAt, b.batteryLevel, b.masterId)
-            }
+            .minWithOrNull(
+                Comparator { a, b ->
+                    compareMasterRank(
+                        a.joinedAt, a.batteryLevel, a.masterId,
+                        b.joinedAt, b.batteryLevel, b.masterId
+                    )
+                }
+            )
         if (matchingService != null) {
             connectSilentToDevice(matchingService.deviceAddress)
             return
         }
 
-        // Fallback bila DNS-SD TXT belum masuk namun sudah ada Group Owner di peers
         val goPeer = discoveredPeers.firstOrNull {
             it.isGroupOwner && (it.status == WifiP2pDevice.AVAILABLE || it.status == WifiP2pDevice.INVITED)
         }
-        if (goPeer != null && now - lastConnectAttemptMs > 2500L) {
-            connectSilentToDevice(goPeer.deviceAddress)
+        val goAddr = goPeer?.deviceAddress
+        if (!goAddr.isNullOrBlank() && now - lastConnectAttemptMs > 2500L) {
+            connectSilentToDevice(goAddr)
         }
     }
 
@@ -736,8 +855,11 @@ class DirectGroupPlugin : Plugin() {
 
     private fun unregisterP2pReceiver() {
         synchronized(p2pLock) {
+            val ctx = context?.applicationContext ?: context
             try {
-                wifiP2pReceiver?.let { context.applicationContext.unregisterReceiver(it) }
+                if (ctx != null) {
+                    wifiP2pReceiver?.let { ctx.unregisterReceiver(it) }
+                }
             } catch (_: Exception) {
             }
             wifiP2pReceiver = null
@@ -752,11 +874,35 @@ class DirectGroupPlugin : Plugin() {
     }
 
     // -------------------------------------------------------------------------
-    // Star-Relay Audio & Signaling Server on Port 8765 (WebSocket + UDP)
+    // Star-Relay Audio & Signaling Server on Port 8765 (Built-in ServerSocket + UDP)
     // -------------------------------------------------------------------------
+    private fun ensureClientUdpSocket(): DatagramSocket? {
+        val existing = udpClientSendSocket
+        if (existing != null && !existing.isClosed) return existing
+        return try {
+            DatagramSocket().apply {
+                broadcast = true
+                trafficClass = 0x10
+                sendBufferSize = 131072
+            }.also { udpClientSendSocket = it }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun closeClientUdpSocket() {
+        try {
+            udpClientSendSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpClientSendSocket = null
+    }
+
     private fun startStarRelayServer(port: Int): Boolean {
         synchronized(serverLock) {
             stopStarRelayServerInternal()
+            val ctx = context ?: return false
+            val appCtx = ctx.applicationContext ?: ctx
             return try {
                 val pool = Executors.newCachedThreadPool()
                 val server = ServerSocket().apply {
@@ -773,7 +919,7 @@ class DirectGroupPlugin : Plugin() {
                 }
 
                 try {
-                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                     multicastLock = wm?.createMulticastLock("DualComm::DirectGroupMulticast")?.apply {
                         setReferenceCounted(false)
                         acquire()
@@ -859,7 +1005,8 @@ class DirectGroupPlugin : Plugin() {
                 socket.receive(packet)
                 val len = packet.length
                 val addr = packet.address ?: continue
-                val senderKey = "${addr.hostAddress}:${packet.port}"
+                val senderHost = addr.hostAddress ?: continue
+                val senderKey = "$senderHost:${packet.port}"
                 udpClientEndpoints[senderKey] = InetSocketAddress(addr, packet.port)
 
                 if (len <= 0) continue
@@ -867,14 +1014,28 @@ class DirectGroupPlugin : Plugin() {
                 System.arraycopy(packet.data, 0, payload, 0, len)
 
                 // Star-Relay UDP: kirim ulang ke seluruh klien terdaftar lainnya
-                for ((key, target) in udpClientEndpoints.entries) {
-                    if (key != senderKey) {
+                for (entry in udpClientEndpoints.entries) {
+                    if (entry.key != senderKey) {
+                        val target = entry.value
                         try {
                             socket.send(DatagramPacket(payload, payload.size, target.address, target.port))
                         } catch (_: Exception) {
                         }
                     }
                 }
+
+                // Teruskan juga ke WebSocket lokal Master & listener Capacitor
+                val wireFrame = buildWebSocketWireFrame(0x2, payload)
+                for (client in wsClients) {
+                    client.enqueueWireFrame(wireFrame, isDroppableAudio = false)
+                }
+
+                val pktObj = JSObject().apply {
+                    put("data", Base64.encodeToString(payload, Base64.NO_WRAP))
+                    put("senderIp", senderHost)
+                    put("port", packet.port)
+                }
+                notifyListeners("directGroupPacket", pktObj)
             } catch (_: Exception) {
                 if (!relayRunning.get()) break
             }
@@ -970,7 +1131,11 @@ class DirectGroupPlugin : Plugin() {
 
     private fun broadcastStarRelay(sender: RelayWsSession, opcode: Int, payload: ByteArray) {
         val wireFrame = buildWebSocketWireFrame(opcode, payload)
-        val isAudio = opcode == 0x2 && payload.isNotEmpty() && (payload[0] == 0x01.toByte() || payload[0] == 0x05.toByte() || payload[0] == 0x06.toByte())
+        val isAudio = opcode == 0x2 && payload.isNotEmpty() && (
+            payload[0] == 0x01.toByte() ||
+                payload[0] == 0x05.toByte() ||
+                payload[0] == 0x06.toByte()
+            )
         for (client in wsClients) {
             if (client !== sender) {
                 if (!client.enqueueWireFrame(wireFrame, isAudio)) {
@@ -985,6 +1150,7 @@ class DirectGroupPlugin : Plugin() {
     // Helpers: Permissions, Hashing, Rank, Events, WebSocket Framing
     // -------------------------------------------------------------------------
     private fun getMissingPermissions(): List<String> {
+        val ctx = context ?: return emptyList()
         val required = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION,
@@ -994,18 +1160,19 @@ class DirectGroupPlugin : Plugin() {
             required.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
         return required.filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED
         }
     }
 
     private fun hasWifiDirectPermissions(): Boolean {
+        val ctx = context ?: return false
         val hasFine = ContextCompat.checkSelfPermission(
-            context,
+            ctx,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
-                context,
+                ctx,
                 Manifest.permission.NEARBY_WIFI_DEVICES
             ) == PackageManager.PERMISSION_GRANTED || hasFine
         } else {
@@ -1025,13 +1192,16 @@ class DirectGroupPlugin : Plugin() {
     }
 
     private fun isWifiDirectSupported(): Boolean {
-        val mgr = context.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
-        return mgr != null && context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+        val ctx = context ?: return false
+        val appCtx = ctx.applicationContext ?: ctx
+        val mgr = appCtx.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        return mgr != null && ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
     }
 
     private fun unbindProcessNetwork() {
         try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val ctx = context ?: return
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 cm.bindProcessToNetwork(null)
             }
@@ -1107,8 +1277,9 @@ class DirectGroupPlugin : Plugin() {
     private fun dispatchWindowEvent(name: String, payload: JSObject) {
         mainHandler.post {
             try {
+                val safeJson = JSONObject.quote(payload.toString())
                 bridge?.webView?.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('$name', { detail: ${payload} }));",
+                    "window.dispatchEvent(new CustomEvent('$name', { detail: JSON.parse($safeJson) }));",
                     null
                 )
             } catch (_: Exception) {

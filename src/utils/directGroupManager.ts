@@ -161,6 +161,10 @@ export interface DirectGroupCallbacks {
   onChatEvent: (ev: DirectGroupChatEvent) => void;
 }
 
+interface NativePluginListenerHandle {
+  remove: () => Promise<void>;
+}
+
 interface NativeDirectGroupPlugin {
   checkPermissions?: () => Promise<{ granted: boolean; wifiDirectSupported: boolean }>;
   requestDirectPermissions?: () => Promise<{ granted: boolean }>;
@@ -183,20 +187,41 @@ interface NativeDirectGroupPlugin {
     batteryLevel: number;
   }) => Promise<Record<string, unknown>>;
   leaveGroup?: (options?: { forTakeover?: boolean }) => Promise<Record<string, unknown>>;
+  sendPacket?: (options: {
+    data?: string;
+    text?: string;
+    targetIp?: string;
+    port?: number;
+  }) => Promise<{ ok: boolean; port: number; targetIp: string }>;
+  addListener?: (
+    eventName: string,
+    listenerFunc: (data: Record<string, unknown>) => void
+  ) => Promise<NativePluginListenerHandle>;
 }
 
-function getNativeDirectGroupPlugin(): NativeDirectGroupPlugin | null {
-  if (typeof window === 'undefined') return null;
-  const cap = window.Capacitor as
-    | {
-        Plugins?: { DirectGroup?: NativeDirectGroupPlugin };
-      }
-    | undefined;
-  return cap?.Plugins?.DirectGroup || null;
+function registerCapacitorPlugin<T>(pluginName: string): T | null {
+  if (typeof window === 'undefined' || !window.Capacitor) return null;
+  try {
+    if (typeof window.Capacitor.registerPlugin === 'function') {
+      const reg = window.Capacitor.registerPlugin<T>(pluginName);
+      if (reg) return reg;
+    }
+  } catch {
+    // Fallback to registered Plugins map
+  }
+  const existing = window.Capacitor.Plugins?.[pluginName];
+  return (existing as T | undefined) || null;
 }
+
+const directGroupPluginProxy = (): NativeDirectGroupPlugin | null =>
+  registerCapacitorPlugin<NativeDirectGroupPlugin>('DirectGroup');
 
 export function hasNativeDirectGroupPlugin(): boolean {
-  return Boolean(getNativeDirectGroupPlugin()?.createMasterGroup);
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.Capacitor?.isNativePlatform?.() &&
+      (directGroupPluginProxy()?.createMasterGroup || window.Capacitor?.Plugins?.DirectGroup)
+  );
 }
 
 /**
@@ -257,6 +282,7 @@ class DirectGroupManager {
   private rxChain: Promise<void> = Promise.resolve();
   private sessionGen = 0;
   private nativeEventListenerAttached = false;
+  private nativePacketListenerHandle: NativePluginListenerHandle | null = null;
 
   attach(callbacks: DirectGroupCallbacks): void {
     this.callbacks = callbacks;
@@ -265,6 +291,20 @@ class DirectGroupManager {
     if (!this.nativeEventListenerAttached && typeof window !== 'undefined') {
       window.addEventListener('tacticalDirectGroupEvent', this.onNativeDirectGroupEvent);
       this.nativeEventListenerAttached = true;
+      const plugin = directGroupPluginProxy();
+      if (plugin?.addListener && !this.nativePacketListenerHandle) {
+        void plugin
+          .addListener('directGroupPacket', (payload) => {
+            const b64 = typeof payload?.data === 'string' ? payload.data : '';
+            if (b64 && this.isActive) {
+              this.enqueueIncomingEncryptedBase64(b64);
+            }
+          })
+          .then((handle) => {
+            this.nativePacketListenerHandle = handle;
+          })
+          .catch(() => {});
+      }
     }
   }
 
@@ -272,6 +312,10 @@ class DirectGroupManager {
     if (this.nativeEventListenerAttached && typeof window !== 'undefined') {
       window.removeEventListener('tacticalDirectGroupEvent', this.onNativeDirectGroupEvent);
       this.nativeEventListenerAttached = false;
+    }
+    if (this.nativePacketListenerHandle) {
+      void this.nativePacketListenerHandle.remove().catch(() => {});
+      this.nativePacketListenerHandle = null;
     }
     this.callbacks = null;
   }
@@ -306,7 +350,7 @@ class DirectGroupManager {
   };
 
   async ensurePermissionsPrompt(): Promise<boolean> {
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
     if (!plugin) return true;
     try {
       const status = await plugin.checkPermissions?.();
@@ -347,7 +391,7 @@ class DirectGroupManager {
     await this.warmCrypto();
     await this.ensurePermissionsPrompt();
 
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
     if (plugin?.createMasterGroup) {
       try {
         const res = await plugin.createMasterGroup({
@@ -404,7 +448,7 @@ class DirectGroupManager {
     await this.warmCrypto();
     await this.ensurePermissionsPrompt();
 
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
     if (plugin?.joinMasterGroup) {
       try {
         const res = await plugin.joinMasterGroup({
@@ -471,7 +515,7 @@ class DirectGroupManager {
       this.clearSessionCache();
     }
 
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
     if (plugin?.leaveGroup) {
       try {
         await plugin.leaveGroup({ forTakeover: !isManualExit });
@@ -938,7 +982,7 @@ class DirectGroupManager {
     if (!this.isActive || !this.callbacks || this.manualLeaveFlag) return;
     const ch = this.cachedChannel;
     const pass = this.cachedPasscode || PASSCODE_HARIAN;
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
 
     try {
       if (plugin?.leaveGroup) {
@@ -994,7 +1038,7 @@ class DirectGroupManager {
     }
     const ch = this.cachedChannel;
     const pass = this.cachedPasscode || PASSCODE_HARIAN;
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
 
     this.statusMessage = `Menghubungkan ke Master baru (percobaan #${attempt + 1})...`;
     this.emitState();
@@ -1034,7 +1078,7 @@ class DirectGroupManager {
 
   private async handleSplitBrainDemotion(winningCallsign: string): Promise<void> {
     if (!this.isActive || !this.callbacks || this.role !== 'MASTER') return;
-    const plugin = getNativeDirectGroupPlugin();
+    const plugin = directGroupPluginProxy();
     this.takeoverBanner = 'MASTER KELUAR — MENGALIHKAN KENDALI JARING...';
     this.statusMessage = `Split-Brain Guard: bergabung ke Master ${winningCallsign}...`;
     this.role = 'CLIENT';
@@ -1090,11 +1134,28 @@ class DirectGroupManager {
     envelope[0] = DG_ENVELOPE_MAGIC;
     envelope.set(encrypted, 1);
 
+    let sentOverWs = false;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         this.ws.send(envelope);
+        sentOverWs = true;
       } catch {
         // Ignore transient WS send error
+      }
+    }
+
+    if (!sentOverWs) {
+      const plugin = directGroupPluginProxy();
+      if (plugin?.sendPacket) {
+        try {
+          void plugin.sendPacket({
+            data: bytesToBase64(envelope),
+            targetIp: this.role === 'MASTER' ? '127.0.0.1' : this.groupOwnerIp || DIRECT_GROUP_GO_IP,
+            port: DIRECT_GROUP_PORT,
+          });
+        } catch {
+          // Ignore native UDP fallback error
+        }
       }
     }
 

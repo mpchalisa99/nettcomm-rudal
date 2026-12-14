@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Native Android UDP Broadcast Bridge (`window.AndroidUDP`) untuk DUAL-COMM DISKOMLEKAU.
  *
  * Mendukung komunikasi Zero-Master Peer-to-Peer 100% offline dalam satu jaringan Wi-Fi:
- * - `window.AndroidUDP.sendBroadcast(base64Payload)` -> kirim paket UDP ke subnet broadcast & 255.255.255.255
+ * - `window.AndroidUDP.sendBroadcast(base64Data)` -> kirim paket UDP ke subnet broadcast & 255.255.255.255
  * - `window.onUdpPacket(base64Data, senderIp)` -> callback otomatis ke WebView saat paket UDP masuk
  */
 class AndroidUdpBridge(

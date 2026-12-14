@@ -72,30 +72,32 @@ class MainActivity : BridgeActivity() {
 
         // Daftarkan JavascriptInterface `window.AndroidBridge` & `window.AndroidUDP` pada WebView Capacitor
         bridge?.let { capBridge ->
-            val webView = capBridge.webView
-            webView.addJavascriptInterface(tacticalBridge, "AndroidBridge")
-            webView.addJavascriptInterface(androidUdpBridge, "AndroidUDP")
-            webView.settings.mediaPlaybackRequiresUserGesture = false
-            webView.webChromeClient = object : BridgeWebChromeClient(capBridge) {
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    runOnUiThread {
-                        val resources = request.resources
-                        val wantsAudio = resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                        val wantsVideo = resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-                        val hasAudio = ContextCompat.checkSelfPermission(
-                            this@MainActivity,
-                            Manifest.permission.RECORD_AUDIO
-                        ) == PackageManager.PERMISSION_GRANTED
-                        val hasCamera = ContextCompat.checkSelfPermission(
-                            this@MainActivity,
-                            Manifest.permission.CAMERA
-                        ) == PackageManager.PERMISSION_GRANTED
+            capBridge.webView?.let { webView ->
+                webView.addJavascriptInterface(tacticalBridge, "AndroidBridge")
+                webView.addJavascriptInterface(androidUdpBridge, "AndroidUDP")
+                webView.settings.mediaPlaybackRequiresUserGesture = false
+                webView.webChromeClient = object : BridgeWebChromeClient(capBridge) {
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        if (request == null) return
+                        runOnUiThread {
+                            val resources = request.resources ?: emptyArray()
+                            val wantsAudio = resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                            val wantsVideo = resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                            val hasAudio = ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            val hasCamera = ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
 
-                        if ((!wantsAudio || hasAudio) && (!wantsVideo || hasCamera)) {
-                            request.grant(resources)
-                        } else {
-                            requestTacticalPermissions()
-                            super.onPermissionRequest(request)
+                            if ((!wantsAudio || hasAudio) && (!wantsVideo || hasCamera)) {
+                                request.grant(resources)
+                            } else {
+                                requestTacticalPermissions()
+                                super.onPermissionRequest(request)
+                            }
                         }
                     }
                 }

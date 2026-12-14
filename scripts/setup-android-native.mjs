@@ -110,11 +110,18 @@ if (fs.existsSync(rootGradlePath)) {
 const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
 if (fs.existsSync(appGradlePath)) {
   let appGradle = fs.readFileSync(appGradlePath, 'utf8');
-  if (!appGradle.includes("kotlin-android") && !appGradle.includes("org.jetbrains.kotlin.android")) {
-    appGradle = appGradle.replace(
-      /apply plugin:\s*['"]com\.android\.application['"]/,
-      `apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'`
-    );
+  if (!appGradle.includes('kotlin-android') && !appGradle.includes('org.jetbrains.kotlin.android')) {
+    if (/apply\s+plugin:\s*['"]com\.android\.application['"]/.test(appGradle)) {
+      appGradle = appGradle.replace(
+        /apply\s+plugin:\s*['"]com\.android\.application['"]/,
+        `apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'`
+      );
+    } else if (/id\s*\(?\s*['"]com\.android\.application['"]\s*\)?/.test(appGradle)) {
+      appGradle = appGradle.replace(
+        /(id\s*\(?\s*['"]com\.android\.application['"]\s*\)?)/,
+        `$1\n    id 'kotlin-android'`
+      );
+    }
   }
 
   const allGradleText =
