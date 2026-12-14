@@ -25,6 +25,7 @@ class MainActivity : BridgeActivity() {
     private lateinit var androidUdpBridge: AndroidUdpBridge
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        registerPlugin(DirectGroupPlugin::class.java)
         super.onCreate(savedInstanceState)
 
         // Pastikan WebView tidak tumpang-tindih dengan Status Bar & 3-Button Navigation Bar
@@ -38,7 +39,7 @@ class MainActivity : BridgeActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        // Minta izin mikrofon, kamera (QR P2P), & notifikasi Foreground Service
+        // Minta izin mikrofon, kamera (QR P2P), lokasi, Wi-Fi terdekat & notifikasi Foreground Service
         requestTacticalPermissions()
 
         // Jaga layar tetap aktif saat operasi taktis
@@ -118,7 +119,8 @@ class MainActivity : BridgeActivity() {
         val basePermissions = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.CAMERA,
-            Manifest.permission.ACCESS_FINE_LOCATION
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             basePermissions.add(Manifest.permission.POST_NOTIFICATIONS)

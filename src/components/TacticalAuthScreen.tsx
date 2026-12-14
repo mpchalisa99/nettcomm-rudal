@@ -1,22 +1,28 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Crown,
   Globe,
   KeyRound,
   Lock,
-  RefreshCw,
+  LogOut,
+  QrCode,
+  Radio,
   ShieldAlert,
   Smartphone,
   Upload,
+  Users,
   Wifi,
 } from 'lucide-react';
 import {
   ConnectionMode,
   NetworkRole,
   OfflineTransportType,
-  WifiDirectState,
 } from '../utils/androidBridge';
+import { DirectGroupStateSnapshot } from '../utils/directGroupManager';
 import { PASSCODE_HARIAN } from '../utils/tacticalCrypto';
 
 interface TacticalAuthScreenProps {
@@ -24,11 +30,12 @@ interface TacticalAuthScreenProps {
   onChangeConnectionMode: (mode: ConnectionMode) => void;
   offlineTransportType: OfflineTransportType;
   onChangeOfflineTransportType: (transport: OfflineTransportType) => void;
-  wifiDirectState: WifiDirectState;
-  onStartWifiDirectScan: () => void;
-  onConnectWifiDirectPeer: (deviceAddress: string) => void;
-  onCreateWifiDirectGroup: () => void;
-  onDisconnectWifiDirect: () => void;
+  directGroupState: DirectGroupStateSnapshot;
+  directGroupActionMode: 'MASTER' | 'CLIENT' | null;
+  directGroupQrDataUrl: string;
+  onCreateDirectMasterGroup: () => void;
+  onJoinDirectClientGroup: () => void;
+  onLeaveDirectGroup: () => void;
   setupRole?: NetworkRole;
   onChangeSetupRole?: (role: NetworkRole) => void;
   isPasscodeAuthenticated: boolean;
@@ -47,6 +54,7 @@ interface TacticalAuthScreenProps {
   urlInviteActive: boolean;
   invitedHostCallsign: string;
   channel: number;
+  onChangeChannel: (nextChannel: number) => void;
   isSetupScannerOpen: boolean;
   onToggleSetupScanner: () => void;
   scannerVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -62,11 +70,12 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   onChangeConnectionMode,
   offlineTransportType,
   onChangeOfflineTransportType,
-  wifiDirectState,
-  onStartWifiDirectScan,
-  onConnectWifiDirectPeer,
-  onCreateWifiDirectGroup,
-  onDisconnectWifiDirect,
+  directGroupState,
+  directGroupActionMode,
+  directGroupQrDataUrl,
+  onCreateDirectMasterGroup,
+  onJoinDirectClientGroup,
+  onLeaveDirectGroup,
   isPasscodeAuthenticated,
   passcodeInput,
   onChangePasscodeInput,
@@ -76,6 +85,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   urlInviteActive,
   invitedHostCallsign,
   channel,
+  onChangeChannel,
   isSetupScannerOpen,
   onToggleSetupScanner,
   scannerVideoRef,
@@ -85,6 +95,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   isConnectingSubmit,
   onSubmit,
 }) => {
+  const [showQrBadge, setShowQrBadge] = useState<boolean>(true);
   const isOffline = connectionMode === 'OFFLINE_HOTSPOT';
   const selectedNetworkKey: 'WIFI_DIRECT' | 'WIFI_BERSAMA' | 'ONLINE' = !isOffline
     ? 'ONLINE'
@@ -93,6 +104,11 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
     : 'WIFI_BERSAMA';
 
   const effectivePasscode = isPasscodeAuthenticated ? PASSCODE_HARIAN : passcodeInput;
+  const displayPasscode = (effectivePasscode || PASSCODE_HARIAN).trim().toUpperCase();
+  const isMasterSelected =
+    directGroupState.role === 'MASTER' || directGroupActionMode === 'MASTER';
+  const isClientSelected =
+    directGroupState.role === 'CLIENT' || directGroupActionMode === 'CLIENT';
 
   const selectNetworkChoice = (choice: 'WIFI_DIRECT' | 'WIFI_BERSAMA' | 'ONLINE') => {
     if (choice === 'WIFI_DIRECT') {
@@ -144,7 +160,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
         )}
 
         <form onSubmit={onSubmit} className="space-y-3">
-          {/* 1. 3 Pilihan Cara Terhubung (Bahasa Sehari-Hari) */}
+          {/* 1. 3 Pilihan Cara Terhubung */}
           <div className="space-y-2">
             <label className="block text-xs font-bold text-sky-100">
               1. Pilih Cara Terhubung
@@ -171,7 +187,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 <div>
                   <div className="text-[11.5px] font-extrabold leading-tight">Wi-Fi Direct</div>
                   <div className="text-[9.5px] text-sky-200/85 leading-tight mt-0.5">
-                    Tanpa Hotspot
+                    Zero-Hotspot
                   </div>
                 </div>
               </button>
@@ -225,73 +241,155 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
               </button>
             </div>
 
-            {/* Alur Koneksi 1-Langkah Sesuai Pilihan */}
+            {/* Alur Zero-Hotspot Wi-Fi Direct: BUAT GRUP (AUTO MASTER) vs GABUNG GRUP (AUTO CLIENT) */}
             {selectedNetworkKey === 'WIFI_DIRECT' && (
               <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-2.5">
-                <p className="text-[11.5px] text-sky-100 leading-snug">
-                  Nyalakan Wi-Fi HP, lalu tekan <strong className="text-[#00E5FF]">Cari HP di Sekitar</strong>.
-                </p>
-
-                <button
-                  type="button"
-                  onClick={onStartWifiDirectScan}
-                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] border border-[#00E5FF] text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <RefreshCw className="w-4 h-4 text-[#00E5FF]" />
-                  <span>
-                    {wifiDirectState.isDiscovering ? 'Sedang Mencari HP...' : 'Cari HP di Sekitar'}
-                  </span>
-                </button>
-
-                {wifiDirectState.isConnected ? (
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF] text-xs">
-                    <span className="text-[#00E5FF] font-bold flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>Terhubung Langsung • Siap Bicara</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#00E5FF]">
+                    <Radio className="w-3.5 h-3.5 shrink-0" />
+                    <span>GRUP LANGSUNG (TANPA HOTSPOT)</span>
+                  </div>
+                  <div className="flex items-center gap-1 bg-[#0c203d] border border-[#2563EB]/60 rounded-lg px-1 py-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onChangeChannel(channel > 1 ? channel - 1 : 99)}
+                      aria-label="Channel Sebelumnya"
+                      className="p-0.5 text-sky-200 hover:text-[#00E5FF] cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="font-telemetry text-[10.5px] font-extrabold text-white px-1">
+                      CH {String(channel).padStart(2, '0')}
                     </span>
                     <button
                       type="button"
-                      onClick={onDisconnectWifiDirect}
-                      className="px-2.5 py-1 rounded bg-[#071529] border border-[#2563EB] text-sky-100 text-[11px] font-bold cursor-pointer shrink-0"
+                      onClick={() => onChangeChannel(channel < 99 ? channel + 1 : 1)}
+                      aria-label="Channel Berikutnya"
+                      className="p-0.5 text-sky-200 hover:text-[#00E5FF] cursor-pointer"
                     >
-                      Putus
+                      <ChevronRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                ) : (
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-sky-200/85">
-                    <span className="truncate">{wifiDirectState.statusMessage}</span>
-                    <button
-                      type="button"
-                      onClick={onCreateWifiDirectGroup}
-                      className="text-[#00E5FF] font-bold underline shrink-0 cursor-pointer"
-                    >
-                      Buat Grup HP
-                    </button>
+                </div>
+
+                {/* Dua Tombol Taktis Utama */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={onCreateDirectMasterGroup}
+                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 transition-all ${
+                      isMasterSelected
+                        ? 'bg-[#00E5FF]/20 border-[#00E5FF] text-white shadow-[0_0_12px_rgba(0,229,255,0.25)]'
+                        : 'bg-[#0c203d] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <Crown
+                        className={`w-4 h-4 shrink-0 ${
+                          isMasterSelected ? 'text-[#00E5FF]' : 'text-sky-300'
+                        }`}
+                      />
+                      <span className="font-telemetry text-[9px] font-bold text-[#00E5FF]">
+                        :8765
+                      </span>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-extrabold leading-tight">BUAT GRUP</div>
+                      <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
+                        (AUTO MASTER)
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onJoinDirectClientGroup}
+                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 transition-all ${
+                      isClientSelected
+                        ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white shadow-[0_0_12px_rgba(37,99,235,0.3)]'
+                        : 'bg-[#0c203d] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <Users
+                        className={`w-4 h-4 shrink-0 ${
+                          isClientSelected ? 'text-[#00E5FF]' : 'text-sky-300'
+                        }`}
+                      />
+                      <span className="font-telemetry text-[9px] font-bold text-sky-300">
+                        AUTO P2P
+                      </span>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-extrabold leading-tight">GABUNG GRUP</div>
+                      <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
+                        (AUTO CLIENT)
+                      </div>
+                    </div>
+                  </button>
+                </div>
+
+                {/* Status Grup & Banner Failover Non-Blocking */}
+                {directGroupState.takeoverBanner && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/90 border border-amber-400 text-amber-200 text-[10.5px] font-extrabold text-center">
+                    {directGroupState.takeoverBanner}
                   </div>
                 )}
 
-                {wifiDirectState.peers.length > 0 && (
-                  <div className="space-y-1.5 max-h-28 overflow-y-auto pt-1 border-t border-[#2563EB]/30">
-                    {wifiDirectState.peers.map((peer) => (
-                      <div
-                        key={peer.deviceAddress}
-                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0c203d] border border-[#2563EB]/50"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-white truncate">
-                            {peer.deviceName || peer.deviceAddress}
-                          </div>
-                          <div className="text-[10px] text-sky-200/75">{peer.statusLabel}</div>
-                        </div>
+                {directGroupState.active && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0d2a56] border border-[#00E5FF]/80 text-[11px]">
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#00E5FF] shrink-0" />
+                      <span className="text-white font-bold truncate">
+                        {directGroupState.statusMessage}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {directGroupState.role === 'MASTER' && (
                         <button
                           type="button"
-                          onClick={() => onConnectWifiDirectPeer(peer.deviceAddress)}
-                          className="px-3 min-h-[34px] rounded-lg bg-[#00E5FF] text-[#0A192F] text-[11px] font-extrabold shrink-0 cursor-pointer"
+                          onClick={() => setShowQrBadge((v) => !v)}
+                          title="Tampilkan / Sembunyikan QR Badge"
+                          className="p-1 rounded bg-[#071529] border border-[#00E5FF]/60 text-[#00E5FF] cursor-pointer"
                         >
-                          {peer.status === 0 ? 'Terhubung' : 'Sambungkan'}
+                          <QrCode className="w-3.5 h-3.5" />
                         </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onLeaveDirectGroup}
+                        className="px-2 py-1 rounded bg-[#071529] border border-red-400/60 text-red-200 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer"
+                      >
+                        <LogOut className="w-3 h-3" />
+                        <span>Keluar</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Badge Channel/Passcode + QR Code Opsional saat Master membuat grup */}
+                {(isMasterSelected || directGroupState.role === 'MASTER') && (
+                  <div className="p-2 rounded-lg bg-[#0c203d] border border-[#2563EB]/60 flex items-center gap-2.5">
+                    {showQrBadge && directGroupQrDataUrl && (
+                      <div className="p-1 rounded-lg bg-white shrink-0">
+                        <img
+                          src={directGroupQrDataUrl}
+                          alt="QR Grup Direct"
+                          className="w-16 h-16 object-contain"
+                        />
                       </div>
-                    ))}
+                    )}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-telemetry text-[10px] font-extrabold text-[#00E5FF]">
+                        BADGE GRUP MASTER • {directGroupState.groupOwnerIp}:{directGroupState.port}
+                      </div>
+                      <div className="text-[11px] font-extrabold text-white">
+                        CH {String(channel).padStart(2, '0')} • SANDI: {displayPasscode}
+                      </div>
+                      <div className="text-[10px] text-sky-200/80 leading-tight">
+                        Perangkat lain cukup pilih CH &amp; Sandi yang sama lalu tekan GABUNG GRUP.
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>

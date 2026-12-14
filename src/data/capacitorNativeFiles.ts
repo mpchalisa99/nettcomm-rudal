@@ -1,3 +1,4 @@
+import directGroupPluginCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.kt?raw';
 import tacticalBridgeCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/TacticalAndroidBridge.kt?raw';
 import androidUdpBridgeCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/AndroidUdpBridge.kt?raw';
 import foregroundServiceCode from '../../capacitor-android-native/java/id/tniau/subdisrudal/tacticalptt/ForegroundPTTService.kt?raw';
@@ -12,6 +13,12 @@ export interface CapacitorNativeSourceFile {
 }
 
 export const CAPACITOR_NATIVE_FILES: CapacitorNativeSourceFile[] = [
+  {
+    id: 'directGroup',
+    title: 'DirectGroupPlugin.kt',
+    targetPath: 'android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.kt',
+    code: directGroupPluginCode,
+  },
   {
     id: 'bridge',
     title: 'TacticalAndroidBridge.kt',

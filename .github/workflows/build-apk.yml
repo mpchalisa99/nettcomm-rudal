@@ -30,7 +30,7 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Siapkan Capacitor Android & Pasang Native Hotspot Bridge
+      - name: Siapkan Capacitor Android & Pasang Native DirectGroup Plugin
         run: |
           npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           if [ ! -f "android/build.gradle" ]; then
@@ -38,6 +38,10 @@ jobs:
             npx cap add android
           fi
           node scripts/setup-android-native.mjs
+          for perm in ACCESS_WIFI_STATE CHANGE_WIFI_STATE ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION NEARBY_WIFI_DEVICES INTERNET RECORD_AUDIO; do
+            grep -q "$perm" android/app/src/main/AndroidManifest.xml || { echo "Missing permission $perm"; exit 1; }
+          done
+          test -f android/app/src/main/java/id/tniau/subdisrudal/tacticalptt/DirectGroupPlugin.kt
           npx cap sync android
 
       - name: Compile File APK Debug

@@ -30,11 +30,15 @@ function removeDuplicateMainActivityJava(dir) {
 }
 removeDuplicateMainActivityJava(androidJavaRootDir);
 
-// 2. Salin 4 file Kotlin + AndroidManifest.xml
+// 2. Salin file Kotlin (termasuk DirectGroupPlugin.kt) + AndroidManifest.xml
 const filesToCopy = [
   {
     from: path.join(nativeSrcDir, 'java', pkgPath, 'MainActivity.kt'),
     to: path.join(androidJavaTargetDir, 'MainActivity.kt'),
+  },
+  {
+    from: path.join(nativeSrcDir, 'java', pkgPath, 'DirectGroupPlugin.kt'),
+    to: path.join(androidJavaTargetDir, 'DirectGroupPlugin.kt'),
   },
   {
     from: path.join(nativeSrcDir, 'java', pkgPath, 'TacticalAndroidBridge.kt'),
@@ -61,6 +65,31 @@ for (const item of filesToCopy) {
   }
   fs.copyFileSync(item.from, item.to);
   console.log(`Copied -> ${path.relative(rootDir, item.to)}`);
+}
+
+// 2b. Pastikan seluruh permission wajib Wi-Fi Direct & Audio terinjeksi di AndroidManifest.xml
+const manifestTargetPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
+const requiredPermissions = [
+  'android.permission.ACCESS_WIFI_STATE',
+  'android.permission.CHANGE_WIFI_STATE',
+  'android.permission.ACCESS_FINE_LOCATION',
+  'android.permission.ACCESS_COARSE_LOCATION',
+  'android.permission.NEARBY_WIFI_DEVICES',
+  'android.permission.INTERNET',
+  'android.permission.RECORD_AUDIO',
+];
+if (fs.existsSync(manifestTargetPath)) {
+  let manifestXml = fs.readFileSync(manifestTargetPath, 'utf8');
+  for (const perm of requiredPermissions) {
+    if (!manifestXml.includes(perm)) {
+      manifestXml = manifestXml.replace(
+        /<application\b/,
+        `    <uses-permission android:name="${perm}" />\n\n    <application`
+      );
+      console.log(`Injected permission -> ${perm}`);
+    }
+  }
+  fs.writeFileSync(manifestTargetPath, manifestXml, 'utf8');
 }
 
 // 3. Aktifkan Kotlin Gradle plugin di android/build.gradle
