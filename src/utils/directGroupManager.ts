@@ -103,6 +103,7 @@ export interface DirectGroupStateSnapshot {
   isConnecting: boolean;
   isConnected: boolean;
   takeoverBanner: string | null;
+  errorAlert: string | null;
   groupOwnerIp: string;
   port: number;
   channel: number;
@@ -159,6 +160,7 @@ export interface DirectGroupCallbacks {
   onAudioFrame: (ev: DirectGroupAudioEvent) => void;
   onControlEvent: (ev: DirectGroupControlEvent) => void;
   onChatEvent: (ev: DirectGroupChatEvent) => void;
+  onErrorAlert?: (message: string) => void;
 }
 
 interface NativePluginListenerHandle {
@@ -244,6 +246,16 @@ export function compareSuccessionRank(
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+function extractNativeErrorMessage(err: unknown): string {
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (err && typeof err === 'object') {
+    const rec = err as { message?: unknown; errorMessage?: unknown };
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.trim();
+    if (typeof rec.errorMessage === 'string' && rec.errorMessage.trim()) return rec.errorMessage.trim();
+  }
+  return 'Aktifkan Wi-Fi dan Lokasi (GPS) HP terlebih dahulu';
+}
+
 class DirectGroupManager {
   private callbacks: DirectGroupCallbacks | null = null;
   private isActive = false;
@@ -254,6 +266,8 @@ class DirectGroupManager {
   private manualLeaveFlag = false;
   private takeoverInProgress = false;
   private takeoverBanner: string | null = null;
+  private errorAlert: string | null = null;
+  private errorAlertTimer: number | null = null;
 
   private cachedChannel = 12;
   private cachedPasscode = PASSCODE_HARIAN;
@@ -369,6 +383,7 @@ class DirectGroupManager {
     this.manualLeaveFlag = false;
     this.takeoverInProgress = false;
     this.takeoverBanner = null;
+    this.clearErrorAlertSilent();
     this.isActive = true;
     this.role = 'MASTER';
     this.isAutoTakeoverMaster = false;
@@ -389,7 +404,6 @@ class DirectGroupManager {
     this.emitState();
 
     await this.warmCrypto();
-    await this.ensurePermissionsPrompt();
 
     const plugin = directGroupPluginProxy();
     if (plugin?.createMasterGroup) {
@@ -406,7 +420,9 @@ class DirectGroupManager {
         const reportedIp = String(res.groupOwnerAddress || res.ip || DIRECT_GROUP_GO_IP);
         this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
       } catch (err) {
-        this.statusMessage = `P2P Master fallback lokal (${String(err)})`;
+        const msg = extractNativeErrorMessage(err);
+        this.abortWithNativeError(msg);
+        return;
       }
     }
 
@@ -426,6 +442,7 @@ class DirectGroupManager {
     this.manualLeaveFlag = false;
     this.takeoverInProgress = false;
     this.takeoverBanner = null;
+    this.clearErrorAlertSilent();
     this.isActive = true;
     this.role = 'CLIENT';
     this.isAutoTakeoverMaster = false;
@@ -446,7 +463,6 @@ class DirectGroupManager {
     this.emitState();
 
     await this.warmCrypto();
-    await this.ensurePermissionsPrompt();
 
     const plugin = directGroupPluginProxy();
     if (plugin?.joinMasterGroup) {
@@ -465,7 +481,9 @@ class DirectGroupManager {
           this.connectStarRelaySocket(this.groupOwnerIp || DIRECT_GROUP_GO_IP);
         }
       } catch (err) {
-        this.statusMessage = `Scan Master berlanjut (${String(err)})`;
+        const msg = extractNativeErrorMessage(err);
+        this.abortWithNativeError(msg);
+        return;
       }
     } else {
       // Browser/PWA dev fallback via BroadcastChannel + optional loopback WS
@@ -554,6 +572,7 @@ class DirectGroupManager {
       isConnecting: this.isConnecting,
       isConnected: this.isConnected,
       takeoverBanner: this.takeoverBanner,
+      errorAlert: this.errorAlert,
       groupOwnerIp: this.groupOwnerIp,
       port: DIRECT_GROUP_PORT,
       channel: this.cachedChannel,
@@ -565,6 +584,43 @@ class DirectGroupManager {
       roster: sortedRoster,
       nativePluginAvailable: hasNativeDirectGroupPlugin(),
     };
+  }
+
+  dismissErrorAlert(): void {
+    this.clearErrorAlertSilent();
+    this.emitState();
+  }
+
+  private clearErrorAlertSilent(): void {
+    if (this.errorAlertTimer !== null) {
+      window.clearTimeout(this.errorAlertTimer);
+      this.errorAlertTimer = null;
+    }
+    this.errorAlert = null;
+  }
+
+  private abortWithNativeError(message: string): void {
+    this.sessionGen += 1;
+    this.isActive = false;
+    this.role = 'IDLE';
+    this.isAutoTakeoverMaster = false;
+    this.isConnecting = false;
+    this.isConnected = false;
+    this.takeoverInProgress = false;
+    this.takeoverBanner = null;
+    this.resetTimersAndSockets();
+    this.statusMessage = message;
+    this.errorAlert = message;
+    if (this.errorAlertTimer !== null) {
+      window.clearTimeout(this.errorAlertTimer);
+    }
+    this.errorAlertTimer = window.setTimeout(() => {
+      this.errorAlertTimer = null;
+      this.errorAlert = null;
+      this.emitState();
+    }, 6500);
+    this.emitState();
+    this.callbacks?.onErrorAlert?.(message);
   }
 
   sendAudioFrame(channel: number, pcmBuffer: ArrayBuffer, externalSeq?: number): void {

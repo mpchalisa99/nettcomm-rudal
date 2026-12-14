@@ -515,12 +515,11 @@ public class TacticalAndroidBridge {
                 filter.addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION);
                 filter.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
                 filter.addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-                } else {
-                    appCtx.registerReceiver(receiver, filter);
+                try {
+                    ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+                    wifiP2pReceiver = receiver;
+                } catch (Exception ignored) {
                 }
-                wifiP2pReceiver = receiver;
             }
             return wifiP2pChannel != null;
         }

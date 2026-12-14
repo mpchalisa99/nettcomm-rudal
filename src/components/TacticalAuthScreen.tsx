@@ -329,6 +329,14 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   </button>
                 </div>
 
+                {/* Peringatan Taktis Hardware/Izin Wi-Fi Direct */}
+                {directGroupState.errorAlert && (
+                  <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
+                    <span className="leading-snug">{directGroupState.errorAlert}</span>
+                  </div>
+                )}
+
                 {/* Status Grup & Banner Failover Non-Blocking */}
                 {directGroupState.takeoverBanner && (
                   <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/90 border border-amber-400 text-amber-200 text-[10.5px] font-extrabold text-center">

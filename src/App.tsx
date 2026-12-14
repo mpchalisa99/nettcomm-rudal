@@ -1304,11 +1304,7 @@ export default function App() {
     runAutoDiscoverMasterIp,
   ]);
 
-  // Meminta izin runtime Wi-Fi Direct & Lokasi/Mikrofon saat startup pada Android Capacitor
   const playTacticalToneRef = useRef<(type: 'start' | 'end' | 'rx') => void>(() => {});
-  useEffect(() => {
-    void directGroupManager.ensurePermissionsPrompt();
-  }, []);
 
   const attachDirectGroupWithCallbacks = useCallback(() => {
     const rxSilenceTimers = udpRxSilenceTimersRef.current;
@@ -1320,6 +1316,10 @@ export default function App() {
         (activePasscodeRef.current || passcodeInput || PASSCODE_HARIAN).trim().toUpperCase(),
       getSpeaking: () => isTransmittingRef.current,
       getBatteryLevel: () => batteryLevelRef.current,
+      onErrorAlert: () => {
+        setDirectGroupActionMode(null);
+        directGroupActionModeRef.current = null;
+      },
       onStateChanged: (snapshot) => {
         setDirectGroupState(snapshot);
         if (!snapshot.active) return;
@@ -7718,6 +7718,28 @@ export default function App() {
         <div className="absolute bottom-1 left-1 w-4 h-4 border-b-2 border-l-2 border-[#38BDF8] pointer-events-none z-30" />
         <div className="absolute bottom-1 right-1 w-4 h-4 border-b-2 border-r-2 border-[#38BDF8] pointer-events-none z-30" />
 
+        {/* TOAST PERINGATAN TAKTIS WI-FI DIRECT (HARDWARE / PERMISSIONS) */}
+        {directGroupState.errorAlert && (
+          <div className="absolute top-11 left-3 right-3 z-50 pointer-events-auto">
+            <div className="max-w-[500px] mx-auto px-3 py-2 rounded-xl bg-red-950/95 border border-red-400 shadow-[0_0_16px_rgba(248,113,113,0.45)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                <span className="text-[11px] font-extrabold text-red-100 leading-snug">
+                  {directGroupState.errorAlert}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => directGroupManager.dismissErrorAlert()}
+                aria-label="Tutup Peringatan"
+                className="p-1 rounded-lg text-red-200 hover:bg-red-800/40 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* POP-UP CHAT OVERLAY REAL-TIME */}
         {popupChatAlert && activeBottomModal !== 'chat' && (
           <div className="absolute top-11 left-3 right-3 z-40 pointer-events-auto">
@@ -8956,6 +8978,22 @@ export default function App() {
                           </div>
                         </button>
                       </div>
+
+                      {directGroupState.errorAlert && (
+                        <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                            <span className="leading-snug">{directGroupState.errorAlert}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => directGroupManager.dismissErrorAlert()}
+                            className="p-0.5 text-red-200 hover:text-white cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
 
                       {directGroupState.takeoverBanner && (
                         <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/90 border border-amber-400 text-amber-200 text-[10.5px] font-extrabold text-center">
