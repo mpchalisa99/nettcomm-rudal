@@ -1334,7 +1334,6 @@ export default function App() {
               : 'PROBING',
           masterId: snapshot.masterId,
           masterCallsign: snapshot.masterCallsign,
-          masterEpoch: snapshot.masterEpoch,
           channel: snapshot.channel,
           peerCount: snapshot.roster.length,
         }));
@@ -1350,27 +1349,10 @@ export default function App() {
           setRole((prev) => (prev === 'CLIENT' ? prev : 'CLIENT'));
         }
       },
-      onRosterSynced: (roster: DirectGroupRosterMember[], pttLock) => {
+      onRosterSynced: (roster: DirectGroupRosterMember[]) => {
         const snap = directGroupManager.getSnapshot();
         const existingMap = new Map(membersRef.current.map((m) => [m.id, m]));
         const nextMembers: TacticalMember[] = [];
-
-        if (snap.role === 'CLIENT' && snap.masterId && snap.masterId !== myDeviceId) {
-          const masterTalking = Boolean(pttLock && pttLock.ownerId === snap.masterId);
-          nextMembers.push({
-            id: snap.masterId,
-            callsign: snap.masterCallsign || 'MASTER',
-            ip: snap.groupOwnerIp || DIRECT_GROUP_GO_IP,
-            role: 'MASTER',
-            statusText: masterTalking ? 'BICARA • STAR RELAY' : 'MASTER P2P',
-            isTargeted: existingMap.get(snap.masterId)?.isTargeted ?? true,
-            isTalking: masterTalking,
-            pingMs: 12,
-            channel: snap.channel,
-            peerId: snap.masterId,
-            lastSeen: Date.now(),
-          });
-        }
 
         for (const p of roster) {
           if (p.id === myDeviceId) continue;
@@ -1380,8 +1362,8 @@ export default function App() {
             id: p.id,
             callsign: p.callsign,
             ip: DIRECT_GROUP_GO_IP,
-            role: 'CLIENT',
-            statusText: p.speaking ? 'BICARA • STAR RELAY' : `RANK #${p.rank}`,
+            role: p.role,
+            statusText: p.speaking ? 'BICARA • P2P' : p.role === 'MASTER' ? 'HOST P2P' : 'P2P AKTIF',
             isTargeted: existingMap.get(p.id)?.isTargeted ?? true,
             isTalking: p.speaking,
             pingMs: 12,
@@ -1400,12 +1382,6 @@ export default function App() {
             .filter((m) => m.isTalking && m.channel === channelRef.current)
             .map((m) => m.callsign);
           setConferenceActiveSpeakers(activeCallsigns);
-        } else if (commModeRef.current === 'PTT') {
-          if (pttLock && pttLock.ownerId !== myDeviceId) {
-            engageRemotePttLockRef.current(pttLock.ownerId, pttLock.ownerCallsign);
-          } else if (!pttLock && pttLockOwnerIdRef.current) {
-            releaseRemotePttLockRef.current(undefined, undefined, true);
-          }
         }
       },
       onAudioFrame: (event) => {
@@ -1510,10 +1486,36 @@ export default function App() {
     });
   }, [myDeviceId, myCallsign, setupCallsignInput, passcodeInput]);
 
-  const handleCreateDirectMasterGroup = useCallback(async () => {
+  const enterMainHudFromDirectIfAuthorized = useCallback(
+    (directRole: 'MASTER' | 'CLIENT') => {
+      if (isSetupCompleted) return;
+      const typedPass = passcodeInput.trim().toUpperCase();
+      const canEnter = isPasscodeAuthenticatedRef.current || typedPass === PASSCODE_HARIAN;
+      const cs = (myCallsign || setupCallsignInput || 'GARUDA-1').trim().toUpperCase();
+      if (!canEnter || !cs) return;
+      const verifiedPass = isPasscodeAuthenticatedRef.current
+        ? activePasscodeRef.current || PASSCODE_HARIAN
+        : typedPass;
+      activePasscodeRef.current = verifiedPass;
+      try {
+        sessionStorage.setItem(TACTICAL_AUTH_SESSION_KEY, verifiedPass);
+      } catch {
+        // Ignore storage quota errors
+      }
+      isPasscodeAuthenticatedRef.current = true;
+      setIsPasscodeAuthenticated(true);
+      setPasscodeError(null);
+      roleRef.current = directRole;
+      setRole(directRole);
+      setMyCallsign(cs);
+      setIsSetupCompleted(true);
+    },
+    [isSetupCompleted, passcodeInput, myCallsign, setupCallsignInput]
+  );
+
+  const handleCreateDirectMasterGroup = useCallback(() => {
     const effectivePass = (
-      activePasscodeRef.current ||
-      passcodeInput ||
+      (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
       PASSCODE_HARIAN
     )
       .trim()
@@ -1523,13 +1525,13 @@ export default function App() {
     setDirectGroupActionMode('MASTER');
     directGroupActionModeRef.current = 'MASTER';
     attachDirectGroupWithCallbacks();
-    await directGroupManager.createMasterGroup(channelRef.current, effectivePass);
-  }, [passcodeInput, attachDirectGroupWithCallbacks]);
+    void directGroupManager.createMasterGroup(channelRef.current, effectivePass);
+    enterMainHudFromDirectIfAuthorized('MASTER');
+  }, [passcodeInput, attachDirectGroupWithCallbacks, enterMainHudFromDirectIfAuthorized]);
 
-  const handleJoinDirectClientGroup = useCallback(async () => {
+  const handleJoinDirectClientGroup = useCallback(() => {
     const effectivePass = (
-      activePasscodeRef.current ||
-      passcodeInput ||
+      (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
       PASSCODE_HARIAN
     )
       .trim()
@@ -1539,13 +1541,14 @@ export default function App() {
     setDirectGroupActionMode('CLIENT');
     directGroupActionModeRef.current = 'CLIENT';
     attachDirectGroupWithCallbacks();
-    await directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
-  }, [passcodeInput, attachDirectGroupWithCallbacks]);
+    void directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
+    enterMainHudFromDirectIfAuthorized('CLIENT');
+  }, [passcodeInput, attachDirectGroupWithCallbacks, enterMainHudFromDirectIfAuthorized]);
 
-  const handleLeaveDirectGroup = useCallback(async () => {
+  const handleLeaveDirectGroup = useCallback(() => {
     setDirectGroupActionMode(null);
     directGroupActionModeRef.current = null;
-    await directGroupManager.leaveGroup(true);
+    void directGroupManager.leaveGroup();
     setMembers([]);
     membersRef.current = [];
     setConnectedPeersCount(0);
@@ -1614,7 +1617,7 @@ export default function App() {
       directGroupManager.getSnapshot().active
     ) {
       setDirectGroupActionMode(null);
-      void directGroupManager.leaveGroup(true);
+      void directGroupManager.leaveGroup();
     }
   }, [connectionMode, offlineTransportType]);
 
@@ -3575,14 +3578,14 @@ export default function App() {
     }
 
     // ------------------------------------------------------------------------
-    // BRANCH A1: MODE OFFLINE DIRECT GROUP (ZERO-HOTSPOT STAR-RELAY :8765)
+    // BRANCH A1: MODE OFFLINE DIRECT GROUP (UDP P2P :8765)
     // ------------------------------------------------------------------------
     if (connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT') {
       const rxSilenceTimers = udpRxSilenceTimersRef.current;
 
       setIsHotspotLanHubConnected(true);
       setOfflineSignalingState('CONNECTED');
-      setOfflineSignalingMessage(`WIFI-DIRECT • STAR-RELAY :${DIRECT_GROUP_PORT}`);
+      setOfflineSignalingMessage(`WIFI-DIRECT • UDP :${DIRECT_GROUP_PORT}`);
       setPingMs(12);
       setPingDelta(1);
       ensureRxPlaybackGraph();
@@ -3607,7 +3610,7 @@ export default function App() {
 
       const handleDirectBeforeUnload = () => {
         if (isMinimizedModeRef.current || keepAliveEnabledRef.current) return;
-        void directGroupManager.leaveGroup(true);
+        void directGroupManager.leaveGroup();
       };
       window.addEventListener('beforeunload', handleDirectBeforeUnload);
 
@@ -4267,14 +4270,15 @@ export default function App() {
     setIsNativeBgServiceActive(started);
   }, [isPasscodeAuthenticated, isSetupCompleted, myCallsign, connectionMode, role]);
 
-  // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Group Takeover)
+  // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Wi-Fi)
   const isMasterDevice = electionStatus.role === 'MASTER' || role === 'MASTER';
   const permanentRoleLabel =
-    connectionMode === 'OFFLINE_HOTSPOT' &&
-    offlineTransportType === 'WIFI_DIRECT' &&
-    directGroupState.isAutoTakeoverMaster &&
-    isMasterDevice
-      ? 'MASTER (AUTO-TAKEOVER)'
+    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
+      ? directGroupState.role === 'MASTER'
+        ? 'HOST P2P (192.168.49.1)'
+        : directGroupState.role === 'CLIENT'
+        ? 'JOIN P2P (192.168.49.x)'
+        : 'WIFI-DIRECT SIAP'
       : electionStatus.role === 'PROBING'
       ? 'PROBING...'
       : isMasterDevice
@@ -6377,7 +6381,7 @@ export default function App() {
     try {
       setDirectGroupActionMode(null);
       directGroupActionModeRef.current = null;
-      void directGroupManager.leaveGroup(true);
+      void directGroupManager.leaveGroup();
     } catch {
       // Ignore
     }
@@ -6572,78 +6576,85 @@ export default function App() {
       manualMasterIpRef.current = validIp;
     }
 
-    setIsConnectingAuthSubmit(true);
+    setIsConnectingAuthSubmit(false);
+    const verifiedPasscode = isPasscodeAuthenticated
+      ? activePasscodeRef.current || PASSCODE_HARIAN
+      : enteredPasscode;
+
+    activePasscodeRef.current = verifiedPasscode;
+
     try {
-      const verifiedPasscode = isPasscodeAuthenticated
-        ? activePasscodeRef.current || PASSCODE_HARIAN
-        : enteredPasscode;
-
-      activePasscodeRef.current = verifiedPasscode;
-
-      // Simpan status autentikasi di sessionStorage lokal (otomatis terhapus saat aplikasi ditutup)
-      try {
-        sessionStorage.setItem(TACTICAL_AUTH_SESSION_KEY, verifiedPasscode);
-      } catch {
-        // Ignore storage quota errors
-      }
-      setPasscodeError(null);
-      isPasscodeAuthenticatedRef.current = true;
-      setIsPasscodeAuthenticated(true);
-
-      // Penurunan kunci E2EE AES-256-GCM & cluster tag terikat ketat ke (Passcode + Channel ID)
-      const clusterSecret = buildClusterSecret(verifiedPasscode, channel);
-      await Promise.all([
-        getOrDeriveTacticalAesKey(clusterSecret),
-        getOrComputeClusterTag(clusterSecret),
-      ]);
-
-      // Pre-warm microphone permission & Web Audio API VOX graph on user gesture
-      await ensureWebAudioVoxGraph();
-
-      const bridgeLocalIp = await invokeGetLocalHotspotIp();
-      const realLanIp = bridgeLocalIp || (await detectLocalHotspotIpWebRTC());
-      if (realLanIp) {
-        detectedLanIpRef.current = realLanIp;
-      }
-
-      // Keep microphone hardware tracks enabled if VOX is ON, or disabled if VOX is OFF
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getAudioTracks().forEach((track) => {
-          track.enabled = voxEnabledRef.current;
-        });
-      }
-
-      const assignedIp =
-        realLanIp ||
-        (localIp !== DEFAULT_HOTSPOT_GATEWAY_IP
-          ? localIp
-          : `192.168.43.${Math.floor(102 + Math.random() * 50)}`);
-
-      const directSnap = directGroupManager.getSnapshot();
-      const effectiveChosenRole: NetworkRole =
-        connectionMode === 'OFFLINE_HOTSPOT' &&
-        offlineTransportType === 'WIFI_DIRECT' &&
-        directSnap.active &&
-        directSnap.role === 'MASTER'
-          ? 'MASTER'
-          : chosenRole;
-
-      // Aktifkan Native Android Foreground Service agar mic, VOX & WebRTC anti-putus di background/layar terkunci
-      const bgStarted = invokeStartForegroundPTTService(
-        cleaned,
-        connectionMode,
-        effectiveChosenRole
-      );
-      setIsNativeBgServiceActive(bgStarted);
-
-      setLocalIp(assignedIp);
-      roleRef.current = effectiveChosenRole;
-      setRole(effectiveChosenRole);
-      setMyCallsign(cleaned);
-      setIsSetupCompleted(true);
-    } finally {
-      setIsConnectingAuthSubmit(false);
+      sessionStorage.setItem(TACTICAL_AUTH_SESSION_KEY, verifiedPasscode);
+    } catch {
+      // Ignore storage quota errors
     }
+    setPasscodeError(null);
+    isPasscodeAuthenticatedRef.current = true;
+    setIsPasscodeAuthenticated(true);
+
+    const directSnap = directGroupManager.getSnapshot();
+    const effectiveChosenRole: NetworkRole =
+      connectionMode === 'OFFLINE_HOTSPOT' &&
+      offlineTransportType === 'WIFI_DIRECT' &&
+      directSnap.active &&
+      directSnap.role === 'MASTER'
+        ? 'MASTER'
+        : chosenRole;
+
+    const fallbackIp =
+      localIp !== DEFAULT_HOTSPOT_GATEWAY_IP
+        ? localIp
+        : `192.168.43.${Math.floor(102 + Math.random() * 50)}`;
+
+    // Masuk langsung ke layar utama PTT tanpa menunggu async audio/ICE IP detection
+    setLocalIp(fallbackIp);
+    roleRef.current = effectiveChosenRole;
+    setRole(effectiveChosenRole);
+    setMyCallsign(cleaned);
+    setIsSetupCompleted(true);
+
+    // Jalankan warmup enkripsi, audio mic/VOX, IP LAN & Foreground Service di background
+    void (async () => {
+      try {
+        const clusterSecret = buildClusterSecret(verifiedPasscode, channel);
+        await Promise.all([
+          getOrDeriveTacticalAesKey(clusterSecret),
+          getOrComputeClusterTag(clusterSecret),
+        ]);
+      } catch {
+        // Ignore crypto warmup error
+      }
+      try {
+        await ensureWebAudioVoxGraph();
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getAudioTracks().forEach((track) => {
+            track.enabled = voxEnabledRef.current;
+          });
+        }
+      } catch {
+        // Ignore mic warmup error
+      }
+      try {
+        const bridgeLocalIp = await invokeGetLocalHotspotIp();
+        const realLanIp = bridgeLocalIp || (await detectLocalHotspotIpWebRTC());
+        if (realLanIp) {
+          detectedLanIpRef.current = realLanIp;
+          setLocalIp(realLanIp);
+        }
+      } catch {
+        // Ignore IP detection error
+      }
+      try {
+        const bgStarted = invokeStartForegroundPTTService(
+          cleaned,
+          connectionMode,
+          effectiveChosenRole
+        );
+        setIsNativeBgServiceActive(bgStarted);
+      } catch {
+        // Ignore foreground service error
+      }
+    })();
   };
 
   // Open Edit Name modal
@@ -7860,24 +7871,28 @@ export default function App() {
             >
               <span
                 className={`px-1.5 py-0.5 rounded-sm border font-extrabold tracking-wide whitespace-nowrap ${
-                  electionStatus.role === 'MASTER'
+                  connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
+                    ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
+                    : electionStatus.role === 'MASTER'
                     ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
                     : electionStatus.role === 'CLIENT'
                     ? 'bg-emerald-950/65 border-emerald-400/75 text-emerald-300'
                     : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
                 }`}
               >
-                NET ROLE:{' '}
-                {connectionMode === 'OFFLINE_HOTSPOT' &&
-                offlineTransportType === 'WIFI_DIRECT' &&
-                directGroupState.isAutoTakeoverMaster &&
-                electionStatus.role === 'MASTER'
-                  ? 'MASTER (AUTO-TAKEOVER)'
-                  : electionStatus.role === 'MASTER'
-                  ? 'MASTER (AUTO)'
-                  : electionStatus.role === 'CLIENT'
-                  ? 'CLIENT (SYNCED)'
-                  : 'PROBING...'}
+                {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
+                  ? directGroupState.role === 'MASTER'
+                    ? 'HOST P2P (192.168.49.1)'
+                    : directGroupState.role === 'CLIENT'
+                    ? 'JOIN P2P (192.168.49.x)'
+                    : 'WIFI-DIRECT SIAP'
+                  : `NET ROLE: ${
+                      electionStatus.role === 'MASTER'
+                        ? 'MASTER (AUTO)'
+                        : electionStatus.role === 'CLIENT'
+                        ? 'CLIENT (SYNCED)'
+                        : 'PROBING...'
+                    }`}
               </span>
               <span className="truncate text-right">
                 PEERS: <strong className="text-white">{activeChannelPeers.length}</strong> •{' '}
@@ -7889,17 +7904,6 @@ export default function App() {
                 ({detectedLanIpRef.current || localIp})
               </span>
             </button>
-
-            {connectionMode === 'OFFLINE_HOTSPOT' &&
-              offlineTransportType === 'WIFI_DIRECT' &&
-              directGroupState.takeoverBanner && (
-                <div
-                  role="status"
-                  className="w-full px-2 py-1 rounded-md bg-amber-950/90 border border-amber-400 text-amber-200 font-tactical text-[10px] font-extrabold tracking-wide text-center truncate"
-                >
-                  {directGroupState.takeoverBanner}
-                </div>
-              )}
           </section>
 
           {/* 3. PANEL CHANNEL & KONTROL CEPAT (DIAL PUTAR - LAYAR DIGITAL - KEEP/BARCODE) */}
@@ -8924,7 +8928,7 @@ export default function App() {
                     <div className="p-3 rounded-xl bg-[#03192e] border border-[#00E5FF]/60 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-extrabold text-[#00E5FF]">
-                          WI-FI DIRECT ZERO-HOTSPOT (PORT {DIRECT_GROUP_PORT})
+                          WI-FI DIRECT P2P (UDP PORT {DIRECT_GROUP_PORT})
                         </span>
                         <span className="font-telemetry text-[10px] font-bold text-sky-200">
                           CH {String(channel).padStart(2, '0')}
@@ -8934,9 +8938,7 @@ export default function App() {
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          onClick={() => {
-                            void handleCreateDirectMasterGroup();
-                          }}
+                          onClick={handleCreateDirectMasterGroup}
                           className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 ${
                             directGroupState.role === 'MASTER' || directGroupActionMode === 'MASTER'
                               ? 'bg-[#00E5FF]/20 border-[#00E5FF] text-white'
@@ -8945,21 +8947,19 @@ export default function App() {
                         >
                           <div className="flex items-center justify-between gap-1">
                             <Crown className="w-4 h-4 text-[#00E5FF]" />
-                            <span className="font-telemetry text-[9px] text-[#00E5FF]">:8765</span>
+                            <span className="font-telemetry text-[9px] text-[#00E5FF]">192.168.49.1</span>
                           </div>
                           <div>
                             <div className="font-extrabold text-[11px] leading-tight">BUAT GRUP</div>
                             <div className="text-[9.5px] font-bold text-[#00E5FF] leading-tight">
-                              (AUTO MASTER)
+                              HOST P2P (:8765)
                             </div>
                           </div>
                         </button>
 
                         <button
                           type="button"
-                          onClick={() => {
-                            void handleJoinDirectClientGroup();
-                          }}
+                          onClick={handleJoinDirectClientGroup}
                           className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 ${
                             directGroupState.role === 'CLIENT' || directGroupActionMode === 'CLIENT'
                               ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white'
@@ -8968,12 +8968,12 @@ export default function App() {
                         >
                           <div className="flex items-center justify-between gap-1">
                             <Users className="w-4 h-4 text-[#00E5FF]" />
-                            <span className="font-telemetry text-[9px] text-sky-300">AUTO P2P</span>
+                            <span className="font-telemetry text-[9px] text-sky-300">192.168.49.x</span>
                           </div>
                           <div>
                             <div className="font-extrabold text-[11px] leading-tight">GABUNG GRUP</div>
                             <div className="text-[9.5px] font-bold text-[#00E5FF] leading-tight">
-                              (AUTO CLIENT)
+                              JOIN P2P (:8765)
                             </div>
                           </div>
                         </button>
@@ -8995,12 +8995,6 @@ export default function App() {
                         </div>
                       )}
 
-                      {directGroupState.takeoverBanner && (
-                        <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/90 border border-amber-400 text-amber-200 text-[10.5px] font-extrabold text-center">
-                          {directGroupState.takeoverBanner}
-                        </div>
-                      )}
-
                       {directGroupState.active && (
                         <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF]">
                           <div className="min-w-0">
@@ -9010,8 +9004,8 @@ export default function App() {
                             </div>
                             <div className="font-telemetry text-[10px] text-sky-200/85 mt-0.5">
                               {directGroupState.role === 'MASTER'
-                                ? `${directGroupState.isAutoTakeoverMaster ? 'MASTER (AUTO-TAKEOVER)' : 'MASTER (AUTO)'} • Relay ${directGroupState.groupOwnerIp}:${directGroupState.port}`
-                                : `CLIENT • Rank Suksesi #${directGroupState.myRank} • Master ${directGroupState.masterCallsign || '...'}`}
+                                ? `HOST P2P • ${directGroupState.groupOwnerIp}:${directGroupState.port}`
+                                : `CLIENT P2P • Target ${directGroupState.groupOwnerIp}:${directGroupState.port}`}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -9027,9 +9021,7 @@ export default function App() {
                             )}
                             <button
                               type="button"
-                              onClick={() => {
-                                void handleLeaveDirectGroup();
-                              }}
+                              onClick={handleLeaveDirectGroup}
                               className="px-2.5 py-1 rounded bg-[#071529] border border-red-400/60 text-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                             >
                               <LogOut className="w-3 h-3" />
@@ -9052,14 +9044,14 @@ export default function App() {
                           )}
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="font-telemetry text-[10px] font-extrabold text-[#00E5FF]">
-                              BADGE GRUP • {directGroupState.groupOwnerIp}:{directGroupState.port}
+                              GRUP P2P • {directGroupState.groupOwnerIp}:{directGroupState.port}
                             </div>
                             <div className="text-[11.5px] font-extrabold text-white">
                               CH {String(channel).padStart(2, '0')} • SANDI:{' '}
                               {(activePasscodeRef.current || PASSCODE_HARIAN).toUpperCase()}
                             </div>
                             <div className="text-[10px] text-sky-200/80 leading-tight">
-                              Semua audio terenkripsi AES-256-GCM melalui Star-Relay Master.
+                              Semua HP bisa langsung tekan PTT / VOX untuk TX &amp; RX simetris (AES-256-GCM).
                             </div>
                           </div>
                         </div>
@@ -9117,17 +9109,7 @@ export default function App() {
                         AUTO-ELECTION &amp; FAILOVER STATUS
                       </div>
                       <div className="font-extrabold text-white">
-                        NET ROLE:{' '}
-                        {connectionMode === 'OFFLINE_HOTSPOT' &&
-                        offlineTransportType === 'WIFI_DIRECT' &&
-                        directGroupState.isAutoTakeoverMaster &&
-                        electionStatus.role === 'MASTER'
-                          ? 'MASTER (AUTO-TAKEOVER)'
-                          : electionStatus.role === 'MASTER'
-                          ? 'MASTER (AUTO)'
-                          : electionStatus.role === 'CLIENT'
-                          ? 'CLIENT (SYNCED)'
-                          : 'PROBING...'}
+                        {permanentRoleLabel}
                       </div>
                       {electionStatus.masterCallsign && (
                         <div className="text-[10px] text-sky-200/85">

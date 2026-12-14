@@ -290,13 +290,13 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                         }`}
                       />
                       <span className="font-telemetry text-[9px] font-bold text-[#00E5FF]">
-                        :8765
+                        192.168.49.1
                       </span>
                     </div>
                     <div>
                       <div className="text-[11px] font-extrabold leading-tight">BUAT GRUP</div>
                       <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
-                        (AUTO MASTER)
+                        HOST P2P (:8765)
                       </div>
                     </div>
                   </button>
@@ -317,13 +317,13 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                         }`}
                       />
                       <span className="font-telemetry text-[9px] font-bold text-sky-300">
-                        AUTO P2P
+                        192.168.49.x
                       </span>
                     </div>
                     <div>
                       <div className="text-[11px] font-extrabold leading-tight">GABUNG GRUP</div>
                       <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
-                        (AUTO CLIENT)
+                        JOIN P2P (:8765)
                       </div>
                     </div>
                   </button>
@@ -334,13 +334,6 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center gap-2">
                     <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
                     <span className="leading-snug">{directGroupState.errorAlert}</span>
-                  </div>
-                )}
-
-                {/* Status Grup & Banner Failover Non-Blocking */}
-                {directGroupState.takeoverBanner && (
-                  <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/90 border border-amber-400 text-amber-200 text-[10.5px] font-extrabold text-center">
-                    {directGroupState.takeoverBanner}
                   </div>
                 )}
 
@@ -389,13 +382,13 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                     )}
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="font-telemetry text-[10px] font-extrabold text-[#00E5FF]">
-                        BADGE GRUP MASTER • {directGroupState.groupOwnerIp}:{directGroupState.port}
+                        GRUP HOST P2P • {directGroupState.groupOwnerIp}:{directGroupState.port}
                       </div>
                       <div className="text-[11px] font-extrabold text-white">
                         CH {String(channel).padStart(2, '0')} • SANDI: {displayPasscode}
                       </div>
                       <div className="text-[10px] text-sky-200/80 leading-tight">
-                        Perangkat lain cukup pilih CH &amp; Sandi yang sama lalu tekan GABUNG GRUP.
+                        Perangkat lain pilih Wi-Fi Direct lalu tekan GABUNG GRUP.
                       </div>
                     </div>
                   </div>
