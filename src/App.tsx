@@ -583,7 +583,39 @@ const MiniWidgetMicLevelText = React.memo(function MiniWidgetMicLevelText() {
   return <span ref={spanRef}>MIC: {liveAudioMeterStore.getSnapshot().voxInputLevel}%</span>;
 });
 
-export default function App() {
+class TacticalErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; errorMsg: string }> {
+  state = { hasError: false, errorMsg: '' };
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMsg: error?.message || 'Unknown UI Error' };
+  }
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error('TacticalErrorBoundary caught error:', error, errorInfo);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-[100dvh] w-full bg-[#0A162B] text-white flex flex-col items-center justify-center p-4">
+          <div className="tactical-panel rounded-2xl p-6 border-2 border-red-500 max-w-md w-full space-y-3 text-center">
+            <h2 className="text-lg font-bold text-red-400 font-tactical">DUAL-COMM RECOVERY SYSTEM</h2>
+            <p className="text-xs text-sky-200">Terjadi pemulihan antarmuka taktis: {this.state.errorMsg}</p>
+            <button
+              onClick={() => {
+                this.setState({ hasError: false, errorMsg: '' });
+                window.location.reload();
+              }}
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold text-xs cursor-pointer"
+            >
+              Muat Ulang Sesi Taktis
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function App() {
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
   // Read URL invite parameters once on boot (supports both #hash and ?query)
@@ -9979,3 +10011,6 @@ npx cap open android`}
     </div>
   );
 }
+
+export default App;
+

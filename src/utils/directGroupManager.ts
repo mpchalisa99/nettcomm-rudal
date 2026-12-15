@@ -438,7 +438,7 @@ class DirectGroupManager {
       masterId: this.masterId,
       masterCallsign: this.masterCallsign,
       statusMessage: this.statusMessage,
-      roster: list,
+      roster: Array.isArray(list) ? list : [],
       nativePluginAvailable: hasNativeDirectGroupPlugin(),
     };
   }
