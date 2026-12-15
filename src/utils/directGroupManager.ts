@@ -168,7 +168,7 @@ interface NativeDirectGroupPlugin {
   addListener?: (
     eventName: string,
     listenerFunc: (data: Record<string, unknown>) => void
-  ) => Promise<NativePluginListenerHandle>;
+  ) => NativePluginListenerHandle;
 }
 
 function registerCapacitorPlugin<T>(pluginName: string): T | null {
@@ -182,7 +182,16 @@ function registerCapacitorPlugin<T>(pluginName: string): T | null {
     // Fallback to registered Plugins map
   }
   const existing = window.Capacitor.Plugins?.[pluginName];
-  return (existing as T | undefined) || null;
+  if (existing) return existing as T;
+
+  // Fallback stub if plugin is not registered on web
+  return {
+    addListener: (_eventName: string, _listenerFunc: (data: Record<string, unknown>) => void): NativePluginListenerHandle => {
+      return {
+        remove: async () => {},
+      };
+    },
+  } as unknown as T;
 }
 
 const directGroupPluginProxy = (): NativeDirectGroupPlugin | null =>
@@ -247,17 +256,19 @@ class DirectGroupManager {
       this.nativeEventListenerAttached = true;
       const plugin = directGroupPluginProxy();
       if (plugin?.addListener && !this.nativeAudioListenerHandle) {
-        void plugin
-          .addListener('onAudioRx', (payload) => {
+        try {
+          const handle = plugin.addListener('onAudioRx', (payload) => {
             const b64 = typeof payload?.data === 'string' ? payload.data : '';
             if (b64 && this.isActive) {
               this.enqueueIncomingEncryptedBase64(b64);
             }
-          })
-          .then((handle) => {
+          });
+          if (handle && typeof handle.remove === 'function') {
             this.nativeAudioListenerHandle = handle;
-          })
-          .catch(() => {});
+          }
+        } catch {
+          // Ignore listener attach error
+        }
       }
     }
   }
