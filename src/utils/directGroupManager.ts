@@ -148,6 +148,7 @@ export interface DirectGroupCallbacks {
   onControlEvent: (ev: DirectGroupControlEvent) => void;
   onChatEvent: (ev: DirectGroupChatEvent) => void;
   onErrorAlert?: (message: string) => void;
+  onPeerRosterUpdated?: (peers: Array<{ ip: string; callsign: string }>) => void;
 }
 
 interface NativePluginListenerHandle {
@@ -266,6 +267,17 @@ class DirectGroupManager {
           if (handle && typeof handle.remove === 'function') {
             this.nativeAudioListenerHandle = handle;
           }
+          plugin.addListener('onPeerUpdated', (payload) => {
+            const count = Number(payload?.count || 1);
+            const peers = (payload?.peers as Array<{ ip: string; callsign: string }>) || [];
+            if (this.callbacks?.onPeerRosterUpdated) {
+              this.callbacks.onPeerRosterUpdated(peers);
+            }
+            this.statusMessage = `TERHUBUNG (${count} HP) • SIAP TX/RX`;
+            this.isConnected = true;
+            this.isConnecting = false;
+            this.emitState();
+          });
         } catch {
           // Ignore listener attach error
         }

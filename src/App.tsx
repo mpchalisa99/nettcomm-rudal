@@ -1353,6 +1353,30 @@ function App() {
         setDirectGroupActionMode(null);
         directGroupActionModeRef.current = null;
       },
+      onPeerRosterUpdated: (peers: Array<{ ip: string; callsign: string }>) => {
+        const snap = directGroupManager.getSnapshot();
+        const existingMap = new Map(membersRef.current.map((m) => [m.id, m]));
+        const nextMembers: TacticalMember[] = [];
+
+        for (const p of peers) {
+          nextMembers.push({
+            id: `p2p-${p.ip}`,
+            callsign: p.callsign,
+            ip: p.ip,
+            role: 'CLIENT',
+            statusText: 'TERHUBUNG • SIAP TX/RX',
+            isTargeted: existingMap.get(`p2p-${p.ip}`)?.isTargeted ?? true,
+            isTalking: false,
+            pingMs: 12,
+            channel: snap.channel,
+            peerId: p.ip,
+            lastSeen: Date.now(),
+          });
+        }
+        membersRef.current = nextMembers;
+        setMembers(nextMembers);
+        setConnectedPeersCount(nextMembers.length);
+      },
       onStateChanged: (snapshot) => {
         setDirectGroupState(snapshot);
         if (!snapshot.active) return;

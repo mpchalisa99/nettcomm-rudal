@@ -72,6 +72,7 @@ public class DirectGroupPlugin extends Plugin {
     public static final String DEFAULT_GROUP_OWNER_IP = "192.168.49.1";
     public static final String P2P_SUBNET_BROADCAST_IP = "192.168.49.255";
     private static final int MAX_UDP_PACKET_BYTES = 8192;
+    private static final long CLIENT_IP_TTL_MS = 30000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object p2pLock = new Object();
@@ -83,6 +84,7 @@ public class DirectGroupPlugin extends Plugin {
     private volatile DatagramSocket udpSocket;
     private Thread rxThread;
     private Thread txThread;
+    private Thread beaconThread;
 
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel wifiP2pChannel;
@@ -95,6 +97,9 @@ public class DirectGroupPlugin extends Plugin {
     private volatile String currentRole = "IDLE";
     private volatile String targetChannelName = "CH12";
     private volatile String statusMessage = "Siap Wi-Fi Direct P2P (:8765)";
+
+    private final ConcurrentHashMap<String, Long> knownClientIps = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> knownPeersMap = new ConcurrentHashMap<>();
 
     @Override
     public void load() {
@@ -560,6 +565,28 @@ public class DirectGroupPlugin extends Plugin {
         }
     }
 
+    private String findP2pLocalIp() {
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        String host = addr.getHostAddress();
+                        if (host != null && host.startsWith("192.168.49.")) {
+                            return host.trim();
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private void startUdpTransportAsync() {
         bgExecutor.execute(new Runnable() {
             @Override
@@ -585,13 +612,22 @@ public class DirectGroupPlugin extends Plugin {
             }
             stopUdpTransportSync();
             try {
-                DatagramSocket sock = new DatagramSocket(null);
-                sock.setReuseAddress(true);
-                sock.setBroadcast(true);
-                try {
-                    sock.bind(new InetSocketAddress("0.0.0.0", DIRECT_GROUP_PORT));
-                } catch (Exception e) {
-                    sock.bind(new InetSocketAddress(0));
+                DatagramSocket sock;
+                String p2pIp = findP2pLocalIp();
+                if (p2pIp != null) {
+                    sock = new DatagramSocket(null);
+                    sock.setReuseAddress(true);
+                    sock.setBroadcast(true);
+                    sock.bind(new InetSocketAddress(InetAddress.getByName(p2pIp), DIRECT_GROUP_PORT));
+                } else {
+                    sock = new DatagramSocket(null);
+                    sock.setReuseAddress(true);
+                    sock.setBroadcast(true);
+                    try {
+                        sock.bind(new InetSocketAddress("0.0.0.0", DIRECT_GROUP_PORT));
+                    } catch (Exception e) {
+                        sock.bind(new InetSocketAddress(0));
+                    }
                 }
                 udpSocket = sock;
                 udpRunning.set(true);
@@ -613,6 +649,8 @@ public class DirectGroupPlugin extends Plugin {
                 }, "Direct-RX");
                 rxThread.setDaemon(true);
                 rxThread.start();
+
+                startBeaconLoop();
             } catch (Exception ignored) {
             }
         }
@@ -634,6 +672,74 @@ public class DirectGroupPlugin extends Plugin {
         }
     }
 
+    private void startBeaconLoop() {
+        if (beaconThread != null && beaconThread.isAlive()) return;
+        beaconThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (udpRunning.get()) {
+                    try {
+                        Thread.sleep(1000L);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    if (!udpRunning.get()) break;
+
+                    String localIp = findP2pLocalIp();
+                    if (localIp == null) localIp = groupOwnerAddress;
+                    String helloMsg = "DUALCOMM_HELLO|" + Build.MODEL + "|" + localIp;
+                    byte[] payload = helloMsg.getBytes(StandardCharsets.UTF_8);
+
+                    DatagramSocket sock = udpSocket;
+                    if (sock != null && !sock.isClosed()) {
+                        try {
+                            InetAddress bcast = InetAddress.getByName(P2P_SUBNET_BROADCAST_IP);
+                            sock.send(new DatagramPacket(payload, payload.length, bcast, DIRECT_GROUP_PORT));
+                        } catch (Exception ignored) {
+                        }
+
+                        if (!DEFAULT_GROUP_OWNER_IP.equals(localIp)) {
+                            try {
+                                InetAddress goAddr = InetAddress.getByName(DEFAULT_GROUP_OWNER_IP);
+                                sock.send(new DatagramPacket(payload, payload.length, goAddr, DIRECT_GROUP_PORT));
+                            } catch (Exception ignored) {
+                            }
+                        }
+
+                        if (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localIp)) {
+                            long now = System.currentTimeMillis();
+                            for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
+                                String clientIp = entry.getKey();
+                                if (now - entry.getValue() < CLIENT_IP_TTL_MS && !clientIp.equals(localIp)) {
+                                    try {
+                                        InetAddress cAddr = InetAddress.getByName(clientIp);
+                                        sock.send(new DatagramPacket(payload, payload.length, cAddr, DIRECT_GROUP_PORT));
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean stale peers
+                    long now = System.currentTimeMillis();
+                    boolean rosterChanged = false;
+                    for (Map.Entry<String, Long> entry : knownPeersMap.entrySet()) {
+                        if (now - entry.getValue() > 10000L) {
+                            knownPeersMap.remove(entry.getKey());
+                            rosterChanged = true;
+                        }
+                    }
+                    if (rosterChanged) {
+                        emitPeerRosterUpdate();
+                    }
+                }
+            }
+        }, "Direct-Beacon");
+        beaconThread.setDaemon(true);
+        beaconThread.start();
+    }
+
     private void udpTxLoop() {
         while (udpRunning.get()) {
             byte[] payload;
@@ -650,6 +756,18 @@ public class DirectGroupPlugin extends Plugin {
                 InetAddress bcastAddr = InetAddress.getByName(P2P_SUBNET_BROADCAST_IP);
                 sock.send(new DatagramPacket(payload, payload.length, bcastAddr, DIRECT_GROUP_PORT));
             } catch (Exception ignored) {
+            }
+
+            if (!isGroupOwner) {
+                try {
+                    InetAddress goAddr = InetAddress.getByName(groupOwnerAddress);
+                    sock.send(new DatagramPacket(payload, payload.length, goAddr, DIRECT_GROUP_PORT));
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (isGroupOwner) {
+                relayToKnownClients(sock, payload, null);
             }
         }
     }
@@ -671,6 +789,29 @@ public class DirectGroupPlugin extends Plugin {
                 byte[] payload = new byte[len];
                 System.arraycopy(packet.getData(), 0, payload, 0, len);
 
+                String str = new String(payload, 0, Math.min(len, 256), StandardCharsets.UTF_8);
+                if (str.startsWith("DUALCOMM_HELLO|")) {
+                    String[] parts = str.split("\\|");
+                    if (parts.length >= 3) {
+                        String peerIp = parts[2];
+                        String localIp = findP2pLocalIp();
+                        if (peerIp != null && !peerIp.equals(localIp)) {
+                            knownPeersMap.put(peerIp, System.currentTimeMillis());
+                            knownClientIps.put(peerIp, System.currentTimeMillis());
+                            if (isGroupOwner) {
+                                relayToKnownClients(sock, payload, peerIp);
+                            }
+                            emitPeerRosterUpdate();
+                        }
+                    }
+                    continue;
+                }
+
+                if (isGroupOwner && !senderIp.isEmpty() && senderIp.startsWith("192.168.49.")) {
+                    knownClientIps.put(senderIp, System.currentTimeMillis());
+                    relayToKnownClients(sock, payload, senderIp);
+                }
+
                 JSObject rxData = new JSObject();
                 rxData.put("data", Base64.encodeToString(payload, Base64.NO_WRAP));
                 rxData.put("senderIp", senderIp);
@@ -678,6 +819,46 @@ public class DirectGroupPlugin extends Plugin {
             } catch (Exception e) {
                 if (!udpRunning.get()) break;
             }
+        }
+    }
+
+    private void relayToKnownClients(DatagramSocket sock, byte[] payload, String excludeIp) {
+        if (knownClientIps.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
+            String clientIp = entry.getKey();
+            Long seenAt = entry.getValue();
+            if (seenAt == null || now - seenAt > CLIENT_IP_TTL_MS) {
+                knownClientIps.remove(clientIp);
+                continue;
+            }
+            if (excludeIp != null && excludeIp.equals(clientIp)) {
+                continue;
+            }
+            try {
+                InetAddress target = InetAddress.getByName(clientIp);
+                sock.send(new DatagramPacket(payload, payload.length, target, DIRECT_GROUP_PORT));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void emitPeerRosterUpdate() {
+        try {
+            JSArray peerArray = new JSArray();
+            int count = 1; // self
+            for (String ip : knownPeersMap.keySet()) {
+                JSObject p = new JSObject();
+                p.put("ip", ip);
+                p.put("callsign", "UNIT-" + ip.substring(ip.lastIndexOf('.') + 1));
+                peerArray.put(p);
+                count++;
+            }
+            JSObject data = new JSObject();
+            data.put("peers", peerArray);
+            data.put("count", count);
+            notifyListeners("onPeerUpdated", data);
+        } catch (Exception ignored) {
         }
     }
 
