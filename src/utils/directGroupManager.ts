@@ -78,6 +78,7 @@ export type DirectGroupModeRole = 'IDLE' | 'MASTER' | 'CLIENT';
 export interface DirectGroupRosterMember {
   id: string;
   callsign: string;
+  ip?: string;
   channel?: number;
   joinedAt: number;
   batteryLevel: number;
@@ -94,6 +95,7 @@ export interface DirectGroupStateSnapshot {
   isConnected: boolean;
   errorAlert: string | null;
   groupOwnerIp: string;
+  localIp: string;
   port: number;
   channel: number;
   masterId: string | null;
@@ -159,12 +161,27 @@ interface NativeDirectGroupPlugin {
   checkPermissions?: () => Promise<{ granted: boolean; wifiDirectSupported: boolean }>;
   requestDirectPermissions?: () => Promise<{ granted: boolean }>;
   getGroupState?: () => Promise<Record<string, unknown>>;
-  createMasterGroup?: (options: { channelName: string; passcode: string }) => Promise<Record<string, unknown>>;
-  joinMasterGroup?: (options: { channelName: string; passcode: string }) => Promise<Record<string, unknown>>;
+  autoConnectOffline?: (options: {
+    channelName: string;
+    passcode: string;
+    stationId?: string;
+  }) => Promise<Record<string, unknown>>;
+  createMasterGroup?: (options: {
+    channelName: string;
+    passcode: string;
+    stationId?: string;
+  }) => Promise<Record<string, unknown>>;
+  joinMasterGroup?: (options: {
+    channelName: string;
+    passcode: string;
+    stationId?: string;
+  }) => Promise<Record<string, unknown>>;
   leaveGroup?: () => Promise<Record<string, unknown>>;
   sendPacket?: (options: {
     data?: string;
     text?: string;
+    stationId?: string;
+    channelName?: string;
   }) => Promise<{ ok: boolean; port: number; targetIp: string }>;
   addListener?: (
     eventName: string,
@@ -195,7 +212,7 @@ function registerCapacitorPlugin<T>(pluginName: string): T | null {
   } as unknown as T;
 }
 
-const directGroupPluginProxy = (): NativeDirectGroupPlugin | null =>
+export const directGroupPluginProxy = (): NativeDirectGroupPlugin | null =>
   registerCapacitorPlugin<NativeDirectGroupPlugin>('DirectGroup');
 
 export function hasNativeDirectGroupPlugin(): boolean {
@@ -231,6 +248,7 @@ class DirectGroupManager {
   private cachedChannel = 12;
   private cachedPasscode = PASSCODE_HARIAN;
   private groupOwnerIp = DIRECT_GROUP_GO_IP;
+  private localIp = '';
   private masterId: string | null = null;
   private masterCallsign: string | null = null;
   private statusMessage = 'Siap Wi-Fi Direct P2P (:8765)';
@@ -246,7 +264,7 @@ class DirectGroupManager {
   private rxChain: Promise<void> = Promise.resolve();
   private sessionGen = 0;
   private nativeEventListenerAttached = false;
-  private nativeAudioListenerHandle: NativePluginListenerHandle | null = null;
+  private nativeListenerHandles: NativePluginListenerHandle[] = [];
 
   attach(callbacks: DirectGroupCallbacks): void {
     this.callbacks = callbacks;
@@ -256,28 +274,54 @@ class DirectGroupManager {
       window.addEventListener('tacticalDirectGroupEvent', this.onNativeDirectGroupEvent);
       this.nativeEventListenerAttached = true;
       const plugin = directGroupPluginProxy();
-      if (plugin?.addListener && !this.nativeAudioListenerHandle) {
+      if (plugin?.addListener && this.nativeListenerHandles.length === 0) {
         try {
-          const handle = plugin.addListener('onAudioRx', (payload) => {
+          const audioHandle = plugin.addListener('onAudioRx', (payload) => {
             const b64 = typeof payload?.data === 'string' ? payload.data : '';
             if (b64 && this.isActive) {
               this.enqueueIncomingEncryptedBase64(b64);
             }
           });
-          if (handle && typeof handle.remove === 'function') {
-            this.nativeAudioListenerHandle = handle;
+          if (audioHandle && typeof audioHandle.remove === 'function') {
+            this.nativeListenerHandles.push(audioHandle);
           }
-          plugin.addListener('onPeerUpdated', (payload) => {
-            const count = Number(payload?.count || 1);
-            const peers = (payload?.peers as Array<{ ip: string; callsign: string }>) || [];
-            if (this.callbacks?.onPeerRosterUpdated) {
-              this.callbacks.onPeerRosterUpdated(peers);
+
+          const peerHandle = plugin.addListener('onPeerUpdated', (payload) => {
+            if (!this.callbacks) return;
+            const rawPeers = Array.isArray(payload?.peers) ? payload.peers : [];
+            if (payload?.isConnected === true || rawPeers.length > 0) {
+              this.isActive = true;
             }
-            this.statusMessage = `TERHUBUNG (${count} HP) • SIAP TX/RX`;
-            this.isConnected = true;
-            this.isConnecting = false;
-            this.emitState();
+            if (!this.isActive) return;
+            this.handleNativePeersUpdated(payload || {});
           });
+          if (peerHandle && typeof peerHandle.remove === 'function') {
+            this.nativeListenerHandles.push(peerHandle);
+          }
+
+          const stateHandle = plugin.addListener('onStateChanged', (payload) => {
+            if (!this.callbacks || !payload) return;
+            if (payload.isConnected === true || payload.active === true) {
+              this.isActive = true;
+            }
+            if (!this.isActive) return;
+            this.applyNativeState(payload);
+          });
+          if (stateHandle && typeof stateHandle.remove === 'function') {
+            this.nativeListenerHandles.push(stateHandle);
+          }
+
+          const p2pStatusHandle = plugin.addListener('onP2pStatusChanged', (payload) => {
+            if (!this.callbacks || !payload) return;
+            if (payload.isConnected === true || payload.active === true) {
+              this.isActive = true;
+            }
+            if (!this.isActive) return;
+            this.applyNativeState(payload);
+          });
+          if (p2pStatusHandle && typeof p2pStatusHandle.remove === 'function') {
+            this.nativeListenerHandles.push(p2pStatusHandle);
+          }
         } catch {
           // Ignore listener attach error
         }
@@ -285,14 +329,44 @@ class DirectGroupManager {
     }
   }
 
+  ingestExternalPeers(payload: Record<string, unknown>): void {
+    const rawPeers = Array.isArray(payload?.peers) ? payload.peers : [];
+    if (payload?.isConnected === true || rawPeers.length > 0) {
+      this.isActive = true;
+    }
+    if (!this.isActive) return;
+    this.handleNativePeersUpdated(payload || {});
+  }
+
+  ingestExternalStatus(payload: Record<string, unknown>): void {
+    if (!payload) return;
+    if (payload.isConnected === true || payload.active === true) {
+      this.isActive = true;
+    }
+    if (payload.active === false && payload.isConnected === false && payload.role === 'IDLE') {
+      this.isActive = false;
+      this.isConnected = false;
+      this.isConnecting = false;
+      this.role = 'IDLE';
+      this.peersById.clear();
+      this.callbacks?.onRosterSynced([], null, []);
+      this.emitState();
+      return;
+    }
+    if (!this.isActive) return;
+    this.applyNativeState(payload);
+  }
+
   detach(): void {
     if (this.nativeEventListenerAttached && typeof window !== 'undefined') {
       window.removeEventListener('tacticalDirectGroupEvent', this.onNativeDirectGroupEvent);
       this.nativeEventListenerAttached = false;
     }
-    if (this.nativeAudioListenerHandle) {
-      void this.nativeAudioListenerHandle.remove().catch(() => {});
-      this.nativeAudioListenerHandle = null;
+    if (this.nativeListenerHandles.length > 0) {
+      for (const handle of this.nativeListenerHandles) {
+        void handle.remove().catch(() => {});
+      }
+      this.nativeListenerHandles = [];
     }
     this.callbacks = null;
   }
@@ -300,22 +374,163 @@ class DirectGroupManager {
   private onNativeDirectGroupEvent = (ev: Event): void => {
     const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
     if (!detail || !this.isActive || !this.callbacks) return;
+    this.applyNativeState(detail);
+  };
 
-    const goIp = String(detail.groupOwnerAddress || '').trim();
+  private applyNativeState(detail: Record<string, unknown>): void {
+    const goIp = String(detail.groupOwnerAddress || detail.ip || '').trim();
     if (goIp && goIp !== '0.0.0.0') {
       this.groupOwnerIp = goIp;
     }
+
+    const reportedLocalIp = String(detail.localIp || '').trim();
+    if (reportedLocalIp && reportedLocalIp !== '0.0.0.0') {
+      this.localIp = reportedLocalIp;
+    }
+
+    const nativeConnected = detail.isConnected === true;
+    const isGroupOwner = detail.isGroupOwner === true;
+    const nativeRole = String(detail.role || '').trim().toUpperCase();
+
     if (typeof detail.isConnected === 'boolean') {
-      this.isConnected = detail.isConnected;
-      if (detail.isConnected) {
+      this.isConnected = nativeConnected;
+      if (nativeConnected) {
         this.isConnecting = false;
+      } else if (detail.isScanning === true || nativeRole === 'SCANNING') {
+        this.isConnecting = true;
       }
     }
-    if (typeof detail.statusMessage === 'string' && detail.statusMessage.trim()) {
-      this.statusMessage = detail.statusMessage;
+
+    // Tetapkan peran HANYA dari konfirmasi WifiP2pInfo nyata (HOST vs CLIENT), jangan menebak sebelum groupFormed
+    if (nativeConnected) {
+      if (isGroupOwner || nativeRole === 'MASTER') {
+        this.role = 'MASTER';
+        this.masterId = this.callbacks?.myId || null;
+        this.masterCallsign = this.callbacks?.myCallsign || null;
+        if (!this.localIp) {
+          this.localIp = this.groupOwnerIp || DIRECT_GROUP_GO_IP;
+        }
+      } else {
+        this.role = 'CLIENT';
+      }
+    } else if (nativeRole === 'CLIENT') {
+      this.role = 'CLIENT';
+    } else if (nativeRole === 'SCANNING' || nativeRole === 'IDLE') {
+      this.role = 'IDLE';
     }
+
+    if (typeof detail.statusMessage === 'string' && detail.statusMessage.trim()) {
+      const rosterCount = this.getRosterList().length;
+      if (rosterCount > 0 && nativeConnected) {
+        this.statusMessage = `TERHUBUNG (${rosterCount + 1} HP) • SIAP TX/RX`;
+      } else {
+        this.statusMessage = detail.statusMessage.trim();
+      }
+    }
+
     this.emitState();
-  };
+  }
+
+  private handleNativePeersUpdated(payload: Record<string, unknown>): void {
+    if (!this.isActive || !this.callbacks) return;
+    const rawPeers = Array.isArray(payload.peers)
+      ? (payload.peers as Array<{
+          ip?: unknown;
+          stationId?: unknown;
+          callsign?: unknown;
+          channel?: unknown;
+          role?: unknown;
+        }>)
+      : [];
+
+    const now = Date.now();
+    const incomingNativeIds = new Set<string>();
+    const currentChannelStr = String(this.cachedChannel);
+
+    for (const raw of rawPeers) {
+      const peerIp = String(raw?.ip || '').trim();
+      if (!peerIp || peerIp === this.localIp) continue;
+      const peerChannelRaw = String(raw?.channel || '').replace(/[^0-9]/g, '');
+      if (peerChannelRaw && peerChannelRaw !== currentChannelStr) continue;
+
+      const rawName = String(raw?.stationId || raw?.callsign || '').trim().toUpperCase();
+      const callsign = (rawName || `UNIT-${peerIp.split('.').pop() || 'P2P'}`).slice(0, 14);
+      const nativeRole: 'MASTER' | 'CLIENT' =
+        String(raw?.role || '').toUpperCase() === 'MASTER' || peerIp === DIRECT_GROUP_GO_IP
+          ? 'MASTER'
+          : 'CLIENT';
+
+      // Cocokkan dengan entri presence terenkripsi agar satu HP tidak muncul ganda di slot #02/#03
+      let matchedExistingKey: string | null = null;
+      for (const [key, member] of this.peersById.entries()) {
+        if (
+          member.ip === peerIp ||
+          (member.callsign === callsign && !key.startsWith('p2p-'))
+        ) {
+          matchedExistingKey = key;
+          break;
+        }
+      }
+
+      if (matchedExistingKey) {
+        const existing = this.peersById.get(matchedExistingKey)!;
+        this.peersById.set(matchedExistingKey, {
+          ...existing,
+          callsign,
+          ip: peerIp,
+          channel: this.cachedChannel,
+          role: nativeRole,
+          lastSeenAt: now,
+        });
+        // Hapus alias p2p- lama bila sudah digabung ke ID perangkat
+        const aliasId = `p2p-${peerIp}`;
+        if (matchedExistingKey !== aliasId) {
+          this.peersById.delete(aliasId);
+        }
+        incomingNativeIds.add(matchedExistingKey);
+      } else {
+        const nativeId = `p2p-${peerIp}`;
+        const existing = this.peersById.get(nativeId);
+        this.peersById.set(nativeId, {
+          id: nativeId,
+          callsign,
+          ip: peerIp,
+          channel: this.cachedChannel,
+          joinedAt: existing?.joinedAt ?? now,
+          batteryLevel: existing?.batteryLevel ?? 100,
+          rank: 1,
+          speaking: existing?.speaking ?? false,
+          role: nativeRole,
+          lastSeenAt: now,
+        });
+        incomingNativeIds.add(nativeId);
+      }
+
+      if (nativeRole === 'MASTER') {
+        this.masterCallsign = callsign;
+        this.groupOwnerIp = peerIp;
+      }
+    }
+
+    // Bersihkan peer native-only yang sudah tidak dilaporkan oleh beacon UDP
+    for (const key of Array.from(this.peersById.keys())) {
+      if (key.startsWith('p2p-') && !incomingNativeIds.has(key)) {
+        this.peersById.delete(key);
+      }
+    }
+
+    const roster = this.getRosterList();
+    if (roster.length > 0) {
+      this.isConnected = true;
+      this.isConnecting = false;
+      this.statusMessage = `TERHUBUNG (${roster.length + 1} HP) • SIAP TX/RX`;
+    } else if (this.isConnected) {
+      this.statusMessage = 'TERHUBUNG • MENUNGGU REKAN...';
+    }
+
+    this.callbacks?.onRosterSynced(roster, null, []);
+    this.emitState();
+  }
 
   async createMasterGroup(channel: number, passcode: string): Promise<void> {
     if (!this.callbacks) return;
@@ -352,13 +567,9 @@ class DirectGroupManager {
         const res = await plugin.createMasterGroup({
           channelName: `CH${channel}`,
           passcode: this.cachedPasscode,
+          stationId: this.callbacks.myCallsign,
         });
-        const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
-        this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
-        this.isConnected = true;
-        this.isConnecting = false;
-        this.statusMessage = `MASTER P2P aktif (${this.groupOwnerIp}:${DIRECT_GROUP_PORT})`;
-        this.emitState();
+        this.applyNativeState(res);
       } catch (err) {
         this.abortWithNativeError(extractNativeErrorMessage(err));
         return;
@@ -374,17 +585,18 @@ class DirectGroupManager {
     this.sessionGen += 1;
     this.clearErrorAlertSilent();
     this.isActive = true;
-    this.role = 'CLIENT';
+    this.role = 'IDLE';
     this.isConnecting = true;
     this.isConnected = false;
     this.cachedChannel = channel;
     this.cachedPasscode = (passcode || PASSCODE_HARIAN).trim().toUpperCase();
     this.groupOwnerIp = DIRECT_GROUP_GO_IP;
+    this.localIp = '';
     this.masterId = null;
     this.masterCallsign = null;
     this.peersById.clear();
     this.seenAudioSeqBySender.clear();
-    this.statusMessage = `Menyambung P2P (${DIRECT_GROUP_GO_IP}:${DIRECT_GROUP_PORT})...`;
+    this.statusMessage = `MENCARI REKAN (CH ${String(channel).padStart(2, '0')})...`;
     this.setupTransportLoops();
     this.emitState();
 
@@ -403,20 +615,19 @@ class DirectGroupManager {
         const res = await plugin.joinMasterGroup({
           channelName: `CH${channel}`,
           passcode: this.cachedPasscode,
+          stationId: this.callbacks.myCallsign,
         });
-        const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
-        if (reportedIp) this.groupOwnerIp = reportedIp;
-        this.isConnected = Boolean(res?.isConnected);
-        this.isConnecting = !this.isConnected;
-        this.statusMessage = this.isConnected
-          ? `Terhubung P2P (${this.groupOwnerIp}:${DIRECT_GROUP_PORT})`
-          : `Memindai grup P2P (CH ${String(channel).padStart(2, '0')})...`;
-        this.emitState();
+        if (res && res.success === false && typeof res.message === 'string') {
+          this.abortWithNativeError(res.message);
+          return;
+        }
+        this.applyNativeState(res || {});
       } catch (err) {
         this.abortWithNativeError(extractNativeErrorMessage(err));
         return;
       }
     } else {
+      this.role = 'CLIENT';
       this.isConnected = true;
       this.isConnecting = false;
       this.statusMessage = `Siap TX/RX P2P (:${DIRECT_GROUP_PORT})`;
@@ -429,75 +640,70 @@ class DirectGroupManager {
   async autoConnectOffline(channel: number, passcode: string): Promise<void> {
     if (!this.callbacks) return;
     this.resetTransport();
-    this.sessionGen += 1;
+    const myGen = ++this.sessionGen;
     this.clearErrorAlertSilent();
     this.isActive = true;
-    this.role = 'CLIENT';
+    this.role = 'IDLE';
     this.isConnecting = true;
     this.isConnected = false;
     this.cachedChannel = channel;
     this.cachedPasscode = (passcode || PASSCODE_HARIAN).trim().toUpperCase();
+    this.groupOwnerIp = DIRECT_GROUP_GO_IP;
+    this.localIp = '';
+    this.masterId = null;
+    this.masterCallsign = null;
+    this.peersById.clear();
+    this.seenAudioSeqBySender.clear();
     this.statusMessage = 'MENCARI REKAN...';
     this.setupTransportLoops();
     this.emitState();
 
     void this.warmCrypto();
 
+    const isNative = Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
     const isPluginAvail = typeof window !== 'undefined' && (window.Capacitor as any)?.isPluginAvailable?.('DirectGroup');
-    if (!isPluginAvail && window.Capacitor?.isNativePlatform?.()) {
+    if (!isPluginAvail && isNative) {
       this.statusMessage = 'Plugin DirectGroup belum terpasang di APK';
       this.emitState();
       return;
     }
 
     const plugin = directGroupPluginProxy();
-    if (plugin?.joinMasterGroup) {
+    if (plugin?.autoConnectOffline) {
       try {
-        const res = await plugin.joinMasterGroup({
+        const res = await plugin.autoConnectOffline({
           channelName: `CH${channel}`,
           passcode: this.cachedPasscode,
+          stationId: this.callbacks.myCallsign,
         });
+        if (myGen !== this.sessionGen || !this.isActive) return;
         if (res && res.success === false && typeof res.message === 'string') {
           this.abortWithNativeError(res.message);
           return;
         }
-      } catch (err) {
-        // ignore join error for scan phase
-      }
-    }
-
-    await new Promise((r) => setTimeout(r, 2500));
-
-    if (this.isActive && !this.isConnected) {
-      this.role = 'MASTER';
-      this.statusMessage = 'MEMBENTUK GRUP OFFLINE...';
-      this.emitState();
-      if (plugin?.createMasterGroup) {
-        try {
-          const res = await plugin.createMasterGroup({
-            channelName: `CH${channel}`,
-            passcode: this.cachedPasscode,
-          });
-          if (res && res.success === false && typeof res.message === 'string') {
-            this.abortWithNativeError(res.message);
-            return;
-          }
-          const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
-          this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
-          this.isConnected = true;
-          this.isConnecting = false;
-          this.statusMessage = 'TERHUBUNG • SIAP TX/RX';
-          this.emitState();
-        } catch (err) {
-          this.abortWithNativeError(extractNativeErrorMessage(err));
-          return;
+        if (res) {
+          this.applyNativeState(res);
         }
+      } catch (err) {
+        if (myGen !== this.sessionGen || !this.isActive) return;
+        this.abortWithNativeError(extractNativeErrorMessage(err));
+        return;
       }
-    } else if (this.isConnected) {
-      this.statusMessage = 'TERHUBUNG • SIAP TX/RX';
-      this.emitState();
+      this.sendPresencePacket();
+      return;
     }
 
+    // Fallback Web Preview saja (jika dijalankan di browser non-APK)
+    await new Promise((r) => setTimeout(r, 5000));
+    if (myGen !== this.sessionGen || !this.isActive) return;
+    if (!this.isConnected && this.peersById.size === 0) {
+      this.role = 'MASTER';
+      this.localIp = DIRECT_GROUP_GO_IP;
+      this.isConnected = true;
+      this.isConnecting = false;
+      this.statusMessage = 'TERHUBUNG • MENUNGGU REKAN...';
+      this.emitState();
+    }
     this.sendPresencePacket();
   }
 
@@ -507,6 +713,9 @@ class DirectGroupManager {
     this.role = 'IDLE';
     this.isConnecting = false;
     this.isConnected = false;
+    this.localIp = '';
+    this.masterId = null;
+    this.masterCallsign = null;
     this.peersById.clear();
     this.seenAudioSeqBySender.clear();
     this.resetTransport();
@@ -521,6 +730,7 @@ class DirectGroupManager {
     }
 
     this.statusMessage = 'Siap Wi-Fi Direct P2P (:8765)';
+    this.callbacks?.onRosterSynced([], null, []);
     this.emitState();
   }
 
@@ -545,6 +755,7 @@ class DirectGroupManager {
       isConnected: this.isConnected,
       errorAlert: this.errorAlert,
       groupOwnerIp: this.groupOwnerIp,
+      localIp: this.localIp,
       port: DIRECT_GROUP_PORT,
       channel: this.cachedChannel,
       masterId: this.masterId,
@@ -784,7 +995,11 @@ class DirectGroupManager {
     const plugin = directGroupPluginProxy();
     if (plugin?.sendPacket) {
       try {
-        void plugin.sendPacket({ data: b64 });
+        void plugin.sendPacket({
+          data: b64,
+          stationId: this.callbacks?.myCallsign,
+          channelName: `CH${this.cachedChannel}`,
+        });
       } catch {
         // Ignore UDP queue error
       }
@@ -855,11 +1070,22 @@ class DirectGroupManager {
           this.isConnecting = false;
         }
 
+        // Gabungkan jika sebelumnya sudah tercatat sebagai p2p-<ip> dari beacon UDP native
+        let existingIp: string | undefined;
+        for (const [key, peer] of this.peersById.entries()) {
+          if (key.startsWith('p2p-') && peer.callsign === senderCs) {
+            existingIp = peer.ip;
+            this.peersById.delete(key);
+          }
+        }
+        const prevEntry = this.peersById.get(senderId);
+
         this.peersById.set(senderId, {
           id: senderId,
           callsign: senderCs,
+          ip: prevEntry?.ip || existingIp || (remoteRole === 'MASTER' ? this.groupOwnerIp : undefined),
           channel: this.cachedChannel,
-          joinedAt: now,
+          joinedAt: prevEntry?.joinedAt ?? now,
           batteryLevel: 100,
           rank: 1,
           speaking: Boolean(data.speaking),
@@ -867,6 +1093,11 @@ class DirectGroupManager {
           lastSeenAt: now,
         });
         const roster = this.getRosterList();
+        if (roster.length > 0) {
+          this.isConnected = true;
+          this.isConnecting = false;
+          this.statusMessage = `TERHUBUNG (${roster.length + 1} HP) • SIAP TX/RX`;
+        }
         this.callbacks.onRosterSynced(roster, null, []);
         this.emitState();
       } catch {

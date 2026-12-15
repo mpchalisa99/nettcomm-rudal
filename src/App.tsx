@@ -140,6 +140,7 @@ import {
 } from './utils/udpMeshService';
 import {
   directGroupManager,
+  directGroupPluginProxy,
   DirectGroupStateSnapshot,
   DirectGroupRosterMember,
   DIRECT_GROUP_GO_IP,
@@ -809,6 +810,32 @@ function App() {
   const [directGroupState, setDirectGroupState] = useState<DirectGroupStateSnapshot>(() =>
     directGroupManager.getSnapshot()
   );
+  const [p2pPeers, setP2pPeers] = useState<
+    Array<{
+      id: string;
+      ip: string;
+      stationId: string;
+      callsign: string;
+      channel?: number;
+      role: 'MASTER' | 'CLIENT';
+      lastSeenAt: number;
+    }>
+  >([]);
+  const [p2pStatus, setP2pStatus] = useState<{
+    active: boolean;
+    isConnected: boolean;
+    role: string;
+    localIp: string;
+    groupOwnerAddress: string;
+    statusMessage: string;
+  }>({
+    active: false,
+    isConnected: false,
+    role: 'IDLE',
+    localIp: '',
+    groupOwnerAddress: DIRECT_GROUP_GO_IP,
+    statusMessage: '',
+  });
   const [directGroupActionMode, setDirectGroupActionMode] = useState<'MASTER' | 'CLIENT' | null>(null);
   const directGroupActionModeRef = useRef<'MASTER' | 'CLIENT' | null>(null);
   useEffect(() => {
@@ -816,6 +843,113 @@ function App() {
   }, [directGroupActionMode]);
   const [directGroupQrDataUrl, setDirectGroupQrDataUrl] = useState<string>('');
   const [showConnectDirectQr, setShowConnectDirectQr] = useState<boolean>(true);
+
+  // Top-level Capacitor DirectGroup listeners (never inside modal — closing "Cari HP & Cara Terhubung" never drops P2P state/peers)
+  useEffect(() => {
+    const plugin = directGroupPluginProxy();
+    if (!plugin?.addListener) return;
+
+    const applyStatusPayload = (payload: Record<string, unknown>) => {
+      if (!payload) return;
+      const isConn = payload.isConnected === true;
+      const isAct = payload.active === true || isConn;
+      const roleStr = String(payload.role || 'IDLE').trim().toUpperCase();
+      const localIpStr = String(payload.localIp || '').trim();
+      const goIpStr = String(payload.groupOwnerAddress || payload.ip || DIRECT_GROUP_GO_IP).trim();
+      const msgStr = String(payload.statusMessage || '').trim();
+
+      setP2pStatus({
+        active: isAct,
+        isConnected: isConn,
+        role: roleStr,
+        localIp: localIpStr,
+        groupOwnerAddress: goIpStr || DIRECT_GROUP_GO_IP,
+        statusMessage: msgStr,
+      });
+
+      if (!isAct && !isConn && roleStr === 'IDLE') {
+        setP2pPeers([]);
+      }
+      directGroupManager.ingestExternalStatus(payload);
+    };
+
+    const peerHandle = plugin.addListener('onPeerUpdated', (payload) => {
+      const data = (payload || {}) as Record<string, unknown>;
+      const rawPeers = Array.isArray(data.peers)
+        ? (data.peers as Array<{
+            ip?: unknown;
+            stationId?: unknown;
+            callsign?: unknown;
+            channel?: unknown;
+            role?: unknown;
+          }>)
+        : [];
+      const now = Date.now();
+      const normalized = rawPeers
+        .map((p) => {
+          const ip = String(p?.ip || '').trim();
+          const rawName = String(p?.stationId || p?.callsign || '').trim().toUpperCase();
+          const callsign = (rawName || (ip ? `UNIT-${ip.split('.').pop()}` : 'UNIT-P2P')).slice(0, 14);
+          const chDigits = String(p?.channel || '').replace(/[^0-9]/g, '');
+          const peerRole: 'MASTER' | 'CLIENT' =
+            String(p?.role || '').toUpperCase() === 'MASTER' || ip === DIRECT_GROUP_GO_IP
+              ? 'MASTER'
+              : 'CLIENT';
+          return {
+            id: ip ? `p2p-${ip}` : `p2p-${callsign}`,
+            ip: ip || DIRECT_GROUP_GO_IP,
+            stationId: callsign,
+            callsign,
+            channel: chDigits ? Number(chDigits) : undefined,
+            role: peerRole,
+            lastSeenAt: now,
+          };
+        })
+        .filter((p) => Boolean(p.callsign));
+
+      setP2pPeers(normalized);
+
+      if (data.isConnected === true || normalized.length > 0) {
+        setP2pStatus((prev) => ({
+          ...prev,
+          active: true,
+          isConnected: true,
+          role: String(data.role || prev.role || 'CLIENT').toUpperCase(),
+          statusMessage:
+            String(data.statusMessage || '').trim() ||
+            `TERHUBUNG (${normalized.length + 1} HP) • SIAP TX/RX`,
+        }));
+      }
+
+      directGroupManager.ingestExternalPeers(data);
+    });
+
+    const p2pStatusHandle = plugin.addListener('onP2pStatusChanged', applyStatusPayload);
+    const legacyStateHandle = plugin.addListener('onStateChanged', applyStatusPayload);
+
+    if (plugin.getGroupState) {
+      void plugin
+        .getGroupState()
+        .then((initial) => {
+          if (initial && (initial.active === true || initial.isConnected === true)) {
+            applyStatusPayload(initial);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      if (peerHandle && typeof peerHandle.remove === 'function') {
+        void peerHandle.remove().catch(() => {});
+      }
+      if (p2pStatusHandle && typeof p2pStatusHandle.remove === 'function') {
+        void p2pStatusHandle.remove().catch(() => {});
+      }
+      if (legacyStateHandle && typeof legacyStateHandle.remove === 'function') {
+        void legacyStateHandle.remove().catch(() => {});
+      }
+    };
+  }, []);
 
   // Autentikasi Passcode Operasional Harian (100% lokal di perangkat via Web Crypto PBKDF2 + AES-256-GCM)
   const [isPasscodeAuthenticated, setIsPasscodeAuthenticated] = useState<boolean>(() => {
@@ -1353,30 +1487,6 @@ function App() {
         setDirectGroupActionMode(null);
         directGroupActionModeRef.current = null;
       },
-      onPeerRosterUpdated: (peers: Array<{ ip: string; callsign: string }>) => {
-        const snap = directGroupManager.getSnapshot();
-        const existingMap = new Map(membersRef.current.map((m) => [m.id, m]));
-        const nextMembers: TacticalMember[] = [];
-
-        for (const p of peers) {
-          nextMembers.push({
-            id: `p2p-${p.ip}`,
-            callsign: p.callsign,
-            ip: p.ip,
-            role: 'CLIENT',
-            statusText: 'TERHUBUNG • SIAP TX/RX',
-            isTargeted: existingMap.get(`p2p-${p.ip}`)?.isTargeted ?? true,
-            isTalking: false,
-            pingMs: 12,
-            channel: snap.channel,
-            peerId: p.ip,
-            lastSeen: Date.now(),
-          });
-        }
-        membersRef.current = nextMembers;
-        setMembers(nextMembers);
-        setConnectedPeersCount(nextMembers.length);
-      },
       onStateChanged: (snapshot) => {
         setDirectGroupState(snapshot);
         if (!snapshot.active) return;
@@ -1384,7 +1494,7 @@ function App() {
         setElectionStatus((prev) => ({
           ...prev,
           role:
-            snapshot.role === 'MASTER'
+            snapshot.isConnected && snapshot.role === 'MASTER'
               ? 'MASTER'
               : snapshot.role === 'CLIENT'
               ? 'CLIENT'
@@ -1395,7 +1505,7 @@ function App() {
           peerCount: snapshot.roster.length,
         }));
 
-        if (snapshot.role === 'MASTER') {
+        if (snapshot.isConnected && snapshot.role === 'MASTER') {
           roleRef.current = 'MASTER';
           setRole((prev) => (prev === 'MASTER' ? prev : 'MASTER'));
           const goIp = snapshot.groupOwnerIp || DIRECT_GROUP_GO_IP;
@@ -1404,6 +1514,9 @@ function App() {
         } else if (snapshot.role === 'CLIENT') {
           roleRef.current = 'CLIENT';
           setRole((prev) => (prev === 'CLIENT' ? prev : 'CLIENT'));
+          if (snapshot.localIp) {
+            setLocalIp((prev) => (prev === snapshot.localIp ? prev : snapshot.localIp));
+          }
         }
       },
       onRosterSynced: (roster: DirectGroupRosterMember[]) => {
@@ -1418,9 +1531,13 @@ function App() {
           nextMembers.push({
             id: p.id,
             callsign: p.callsign,
-            ip: DIRECT_GROUP_GO_IP,
+            ip: p.ip || DIRECT_GROUP_GO_IP,
             role: p.role,
-            statusText: p.speaking ? 'BICARA • P2P' : p.role === 'MASTER' ? 'HOST P2P' : 'P2P AKTIF',
+            statusText: p.speaking
+              ? 'BICARA • P2P'
+              : p.role === 'MASTER'
+              ? 'HOST P2P'
+              : 'TERHUBUNG • SIAP TX/RX',
             isTargeted: existingMap.get(p.id)?.isTargeted ?? true,
             isTalking: p.speaking,
             pingMs: 12,
@@ -1574,6 +1691,15 @@ function App() {
     setDirectGroupActionMode(null);
     directGroupActionModeRef.current = null;
     void directGroupManager.leaveGroup();
+    setP2pPeers([]);
+    setP2pStatus({
+      active: false,
+      isConnected: false,
+      role: 'IDLE',
+      localIp: '',
+      groupOwnerAddress: DIRECT_GROUP_GO_IP,
+      statusMessage: '',
+    });
     setMembers([]);
     membersRef.current = [];
     setConnectedPeersCount(0);
@@ -3645,12 +3771,8 @@ function App() {
         .toUpperCase();
       directGroupManager.updateSessionCredentials(channelRef.current, effectivePass, myCallsign);
 
-      if (!directGroupManager.getSnapshot().active) {
-        if (directGroupActionModeRef.current === 'MASTER') {
-          void directGroupManager.createMasterGroup(channelRef.current, effectivePass);
-        } else if (directGroupActionModeRef.current === 'CLIENT') {
-          void directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
-        }
+      if (!directGroupManager.getSnapshot().active && directGroupActionModeRef.current) {
+        void directGroupManager.autoConnectOffline(channelRef.current, effectivePass);
       }
 
       const handleDirectBeforeUnload = () => {
@@ -4315,14 +4437,31 @@ function App() {
     setIsNativeBgServiceActive(started);
   }, [isPasscodeAuthenticated, isSetupCompleted, myCallsign, connectionMode, role]);
 
+  const effectiveDirectConnected =
+    directGroupState.isConnected || p2pStatus.isConnected;
+  const effectiveDirectActive =
+    directGroupState.active || p2pStatus.active || effectiveDirectConnected;
+  const effectiveDirectRole =
+    directGroupState.role !== 'IDLE'
+      ? directGroupState.role
+      : p2pStatus.role === 'MASTER'
+      ? 'MASTER'
+      : p2pStatus.role === 'CLIENT'
+      ? 'CLIENT'
+      : 'IDLE';
+  const effectiveDirectLocalIp =
+    directGroupState.localIp || p2pStatus.localIp || '';
+
   // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Wi-Fi)
   const isMasterDevice = electionStatus.role === 'MASTER' || role === 'MASTER';
   const permanentRoleLabel =
     connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
-      ? directGroupState.role === 'MASTER'
+      ? effectiveDirectConnected && effectiveDirectRole === 'MASTER'
         ? 'HOST P2P (192.168.49.1)'
-        : directGroupState.role === 'CLIENT'
-        ? 'JOIN P2P (192.168.49.x)'
+        : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
+        ? `CLIENT P2P (${effectiveDirectLocalIp || '192.168.49.x'})`
+        : effectiveDirectActive
+        ? 'MENCARI REKAN...'
         : 'WIFI-DIRECT SIAP'
       : electionStatus.role === 'PROBING'
       ? 'PROBING...'
@@ -6427,6 +6566,15 @@ function App() {
       setDirectGroupActionMode(null);
       directGroupActionModeRef.current = null;
       void directGroupManager.leaveGroup();
+      setP2pPeers([]);
+      setP2pStatus({
+        active: false,
+        isConnected: false,
+        role: 'IDLE',
+        localIp: '',
+        groupOwnerAddress: DIRECT_GROUP_GO_IP,
+        statusMessage: '',
+      });
     } catch {
       // Ignore
     }
@@ -6779,7 +6927,66 @@ function App() {
   const isHighLatency = pingMs > 150;
   // Filter real peers strictly by currentChannel without closing sockets
   const activeChannelPeers = members.filter((m) => m.channel === channel);
-  const targetedClientsCount = activeChannelPeers.filter(
+  const isWifiDirectMode =
+    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT';
+  const isP2pClientConnected =
+    isWifiDirectMode &&
+    ((effectiveDirectConnected && effectiveDirectRole === 'CLIENT') ||
+      p2pStatus.statusMessage.toUpperCase().includes('CLIENT') ||
+      directGroupState.statusMessage.toUpperCase().includes('CLIENT'));
+  const hudPeers: TacticalMember[] = (() => {
+    if (!isWifiDirectMode) return activeChannelPeers;
+    const merged: TacticalMember[] = [...activeChannelPeers];
+    for (const p of p2pPeers) {
+      if (p.channel !== undefined && p.channel !== channel) continue;
+      const alreadyPresent = merged.some(
+        (m) =>
+          (p.ip && m.ip === p.ip) ||
+          m.callsign.toUpperCase() === p.callsign.toUpperCase() ||
+          m.id === p.id
+      );
+      if (!alreadyPresent) {
+        merged.push({
+          id: p.id,
+          callsign: p.callsign,
+          ip: p.ip,
+          role: p.role,
+          statusText: p.role === 'MASTER' ? 'HOST P2P' : 'TERHUBUNG • SIAP TX/RX',
+          isTargeted: true,
+          isTalking: false,
+          pingMs: 12,
+          channel,
+          peerId: p.ip,
+          lastSeen: p.lastSeenAt,
+        });
+      }
+    }
+    if (merged.length === 0 && isP2pClientConnected) {
+      merged.push({
+        id: 'p2p-host-pending',
+        callsign: 'HOST-P2P',
+        ip: p2pStatus.groupOwnerAddress || directGroupState.groupOwnerIp || DIRECT_GROUP_GO_IP,
+        role: 'MASTER',
+        statusText: 'TERHUBUNG • SIAP TX/RX',
+        isTargeted: true,
+        isTalking: false,
+        pingMs: 12,
+        channel,
+        peerId: DIRECT_GROUP_GO_IP,
+        lastSeen: Date.now(),
+      });
+    }
+    return merged;
+  })();
+  const wifiDirectTotalDevices =
+    hudPeers.length > 0
+      ? hudPeers.length + 1
+      : isP2pClientConnected
+      ? 2
+      : 1;
+  const wifiDirectReadyConnected =
+    isWifiDirectMode && (hudPeers.length > 0 || isP2pClientConnected || effectiveDirectConnected);
+  const targetedClientsCount = hudPeers.filter(
     (m) => talkAll || m.isTargeted
   ).length;
 
@@ -7913,8 +8120,12 @@ function App() {
             >
               <span
                 className={`px-1.5 py-0.5 rounded-sm border font-extrabold tracking-wide whitespace-nowrap ${
-                  connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
-                    ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
+                  isWifiDirectMode
+                    ? effectiveDirectConnected && effectiveDirectRole === 'MASTER'
+                      ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
+                      : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
+                      ? 'bg-emerald-950/65 border-emerald-400/75 text-emerald-300'
+                      : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
                     : electionStatus.role === 'MASTER'
                     ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
                     : electionStatus.role === 'CLIENT'
@@ -7922,11 +8133,13 @@ function App() {
                     : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
                 }`}
               >
-                {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
-                  ? directGroupState.role === 'MASTER'
+                {isWifiDirectMode
+                  ? effectiveDirectConnected && effectiveDirectRole === 'MASTER'
                     ? 'HOST P2P (192.168.49.1)'
-                    : directGroupState.role === 'CLIENT'
-                    ? 'JOIN P2P (192.168.49.x)'
+                    : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
+                    ? `CLIENT P2P (${effectiveDirectLocalIp || '192.168.49.x'})`
+                    : effectiveDirectActive
+                    ? 'MENCARI REKAN...'
                     : 'WIFI-DIRECT SIAP'
                   : `NET ROLE: ${
                       electionStatus.role === 'MASTER'
@@ -7937,13 +8150,17 @@ function App() {
                     }`}
               </span>
               <span className="truncate text-right">
-                PEERS: <strong className="text-white">{activeChannelPeers.length}</strong> •{' '}
+                PEERS: <strong className="text-white">{hudPeers.length}</strong> •{' '}
                 {connectionMode === 'ONLINE_INTERNET'
                   ? 'INTERNET'
                   : offlineTransportType === 'WIFI_DIRECT'
                   ? 'WIFI-DIRECT'
                   : 'LAN AUTO'}{' '}
-                ({detectedLanIpRef.current || localIp})
+                (
+                {isWifiDirectMode
+                  ? effectiveDirectLocalIp || detectedLanIpRef.current || localIp
+                  : detectedLanIpRef.current || localIp}
+                )
               </span>
             </button>
           </section>
@@ -7973,7 +8190,7 @@ function App() {
                 CHANNEL <span className="text-[#7DD3FC]">{String(channel).padStart(2, '0')}</span>
               </div>
               <div className="font-telemetry text-[9px] font-bold text-sky-200/90 truncate mt-0.5 leading-none">
-                {permanentRoleLabel} • <span className="text-[#38BDF8]">{activeChannelPeers.length} ONLINE</span>
+                {permanentRoleLabel} • <span className="text-[#38BDF8]">{hudPeers.length} ONLINE</span>
               </div>
             </button>
 
@@ -8135,9 +8352,29 @@ function App() {
               className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
               title="Ketuk untuk melihat daftar 20 User Aktif"
             >
-              <RefreshCw className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-              <span className="text-[11px] font-bold text-white truncate">
-                {activeChannelPeers.length > 0
+              <RefreshCw
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  wifiDirectReadyConnected && (hudPeers.length > 0 || isP2pClientConnected)
+                    ? 'text-emerald-400'
+                    : 'text-[#38BDF8]'
+                }`}
+              />
+              <span
+                className={`text-[11px] font-bold truncate ${
+                  isWifiDirectMode && (hudPeers.length > 0 || isP2pClientConnected)
+                    ? 'text-emerald-400'
+                    : 'text-white'
+                }`}
+              >
+                {isWifiDirectMode
+                  ? hudPeers.length > 0 || isP2pClientConnected
+                    ? `TERHUBUNG (${wifiDirectTotalDevices} HP) • SIAP TX/RX`
+                    : effectiveDirectConnected
+                    ? 'TERHUBUNG • MENUNGGU REKAN...'
+                    : effectiveDirectActive
+                    ? 'MENCARI REKAN...'
+                    : 'Mencari Anggota...'
+                  : activeChannelPeers.length > 0
                   ? `${activeChannelPeers.length} Anggota Aktif`
                   : 'Mencari Anggota...'}
               </span>
@@ -8212,7 +8449,7 @@ function App() {
                     isSpeaking: isTransmitting,
                     isTargeted: true,
                   },
-                  ...activeChannelPeers.slice(0, 19).map((m) => ({
+                  ...hudPeers.slice(0, 19).map((m) => ({
                     id: m.id,
                     callsign: m.callsign,
                     isSelf: false,
@@ -8784,7 +9021,7 @@ function App() {
                   <div className="flex items-center justify-between text-[11px] text-sky-200">
                     <span>Ketuk anggota untuk target bicara khusus:</span>
                     <span className="font-bold text-[#38BDF8]">
-                      {activeChannelPeers.length}/20 Aktif
+                      {hudPeers.length}/20 Aktif
                     </span>
                   </div>
 
@@ -8793,7 +9030,7 @@ function App() {
                     className="grid gap-1.5"
                   >
                     {Array.from({ length: 20 }).map((_, idx) => {
-                      const member = activeChannelPeers[idx];
+                      const member = hudPeers[idx];
                       if (!member) {
                         return (
                           <div
@@ -9016,13 +9253,15 @@ function App() {
                               <span className="leading-snug break-words">{directGroupState.statusMessage}</span>
                             </div>
                             <div className="font-telemetry text-[10px] text-sky-200/85 mt-0.5">
-                              {directGroupState.role === 'MASTER'
-                                ? 'P2P HOST AKTIF'
-                                : 'P2P CLIENT TERHUBUNG'}
+                              {directGroupState.isConnected && directGroupState.role === 'MASTER'
+                                ? 'P2P HOST AKTIF (192.168.49.1)'
+                                : directGroupState.isConnected && directGroupState.role === 'CLIENT'
+                                ? `P2P CLIENT TERHUBUNG (${directGroupState.localIp || '192.168.49.x'})`
+                                : 'MEMINDAI JARINGAN P2P...'}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            {directGroupState.role === 'MASTER' && (
+                            {directGroupState.isConnected && directGroupState.role === 'MASTER' && (
                               <button
                                 type="button"
                                 onClick={() => setShowConnectDirectQr((v) => !v)}
@@ -9044,7 +9283,7 @@ function App() {
                         </div>
                       )}
 
-                      {directGroupState.role === 'MASTER' && (
+                      {directGroupState.isConnected && directGroupState.role === 'MASTER' && (
                         <div className="p-2.5 rounded-lg bg-[#071529] border border-[#2563EB]/60 flex items-center gap-3">
                           {showConnectDirectQr && directGroupQrDataUrl && (
                             <div className="p-1 rounded-lg bg-white shrink-0">

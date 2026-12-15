@@ -104,9 +104,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   const effectivePasscode = isPasscodeAuthenticated ? PASSCODE_HARIAN : passcodeInput;
   const displayPasscode = (effectivePasscode || PASSCODE_HARIAN).trim().toUpperCase();
   const isMasterSelected =
-    directGroupState.role === 'MASTER' || directGroupActionMode === 'MASTER';
-  const isClientSelected =
-    directGroupState.role === 'CLIENT' || directGroupActionMode === 'CLIENT';
+    directGroupState.isConnected && directGroupState.role === 'MASTER';
 
   const selectNetworkChoice = (choice: 'WIFI_DIRECT' | 'WIFI_BERSAMA' | 'ONLINE') => {
     if (choice === 'WIFI_DIRECT') {
@@ -302,7 +300,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      {directGroupState.role === 'MASTER' && (
+                      {isMasterSelected && (
                         <button
                           type="button"
                           onClick={() => setShowQrBadge((v) => !v)}
@@ -325,7 +323,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 )}
 
                 {/* Badge Channel/Passcode + QR Code Opsional saat Master membuat grup */}
-                {(isMasterSelected || directGroupState.role === 'MASTER') && (
+                {isMasterSelected && (
                   <div className="p-2 rounded-lg bg-[#0c203d] border border-[#2563EB]/60 flex items-center gap-2.5">
                     {showQrBadge && directGroupQrDataUrl && (
                       <div className="p-1 rounded-lg bg-white shrink-0">
@@ -344,7 +342,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                         CH {String(channel).padStart(2, '0')} • SANDI: {displayPasscode}
                       </div>
                       <div className="text-[10px] text-sky-200/80 leading-tight">
-                        Perangkat lain pilih Wi-Fi Direct lalu tekan GABUNG GRUP.
+                        Perangkat lain pilih Wi-Fi Direct lalu tekan HUBUNGKAN OFFLINE.
                       </div>
                     </div>
                   </div>
