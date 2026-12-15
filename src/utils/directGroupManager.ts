@@ -414,6 +414,81 @@ class DirectGroupManager {
     this.sendPresencePacket();
   }
 
+  async autoConnectOffline(channel: number, passcode: string): Promise<void> {
+    if (!this.callbacks) return;
+    this.resetTransport();
+    this.sessionGen += 1;
+    this.clearErrorAlertSilent();
+    this.isActive = true;
+    this.role = 'CLIENT';
+    this.isConnecting = true;
+    this.isConnected = false;
+    this.cachedChannel = channel;
+    this.cachedPasscode = (passcode || PASSCODE_HARIAN).trim().toUpperCase();
+    this.statusMessage = 'MENCARI REKAN...';
+    this.setupTransportLoops();
+    this.emitState();
+
+    void this.warmCrypto();
+
+    const isPluginAvail = typeof window !== 'undefined' && (window.Capacitor as any)?.isPluginAvailable?.('DirectGroup');
+    if (!isPluginAvail && window.Capacitor?.isNativePlatform?.()) {
+      this.statusMessage = 'Plugin DirectGroup belum terpasang di APK';
+      this.emitState();
+      return;
+    }
+
+    const plugin = directGroupPluginProxy();
+    if (plugin?.joinMasterGroup) {
+      try {
+        const res = await plugin.joinMasterGroup({
+          channelName: `CH${channel}`,
+          passcode: this.cachedPasscode,
+        });
+        if (res && res.success === false && typeof res.message === 'string') {
+          this.abortWithNativeError(res.message);
+          return;
+        }
+      } catch (err) {
+        // ignore join error for scan phase
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 2500));
+
+    if (this.isActive && !this.isConnected) {
+      this.role = 'MASTER';
+      this.statusMessage = 'MEMBENTUK GRUP OFFLINE...';
+      this.emitState();
+      if (plugin?.createMasterGroup) {
+        try {
+          const res = await plugin.createMasterGroup({
+            channelName: `CH${channel}`,
+            passcode: this.cachedPasscode,
+          });
+          if (res && res.success === false && typeof res.message === 'string') {
+            this.abortWithNativeError(res.message);
+            return;
+          }
+          const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
+          this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
+          this.isConnected = true;
+          this.isConnecting = false;
+          this.statusMessage = 'TERHUBUNG • SIAP TX/RX';
+          this.emitState();
+        } catch (err) {
+          this.abortWithNativeError(extractNativeErrorMessage(err));
+          return;
+        }
+      }
+    } else if (this.isConnected) {
+      this.statusMessage = 'TERHUBUNG • SIAP TX/RX';
+      this.emitState();
+    }
+
+    this.sendPresencePacket();
+  }
+
   async leaveGroup(): Promise<void> {
     this.sessionGen += 1;
     this.isActive = false;

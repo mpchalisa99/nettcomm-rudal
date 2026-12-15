@@ -246,6 +246,14 @@ public class DirectGroupPlugin extends Plugin {
     @SuppressLint("MissingPermission")
     private void proceedCreateMasterGroup(final PluginCall call) {
         try {
+            if (!isWifiEnabled()) {
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "ERROR: Nyalakan Wi-Fi & GPS HP terlebih dahulu");
+                call.resolve(err);
+                return;
+            }
+
             String rawCh = call.getString("channelName");
             targetChannelName = rawCh != null ? rawCh : "CH12";
 
@@ -271,6 +279,7 @@ public class DirectGroupPlugin extends Plugin {
             isGroupOwner = true;
             isScanning = false;
             groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
+            statusMessage = "MEMBENTUK GRUP OFFLINE...";
             startUdpTransportAsync();
 
             mgr.createGroup(ch, new WifiP2pManager.ActionListener() {
@@ -279,6 +288,7 @@ public class DirectGroupPlugin extends Plugin {
                     isConnected = true;
                     isGroupOwner = true;
                     groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
+                    statusMessage = "TERHUBUNG • SIAP TX/RX";
                     JSObject res = buildStateObject(null);
                     res.put("success", true);
                     res.put("role", "MASTER");
@@ -291,6 +301,7 @@ public class DirectGroupPlugin extends Plugin {
                     isConnected = true;
                     isGroupOwner = true;
                     groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
+                    statusMessage = "TERHUBUNG • SIAP TX/RX";
                     JSObject res = buildStateObject(null);
                     res.put("success", true);
                     res.put("role", "MASTER");
@@ -310,6 +321,14 @@ public class DirectGroupPlugin extends Plugin {
     @SuppressLint("MissingPermission")
     private void proceedJoinMasterGroup(final PluginCall call) {
         try {
+            if (!isWifiEnabled()) {
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "ERROR: Nyalakan Wi-Fi & GPS HP terlebih dahulu");
+                call.resolve(err);
+                return;
+            }
+
             String rawCh = call.getString("channelName");
             targetChannelName = rawCh != null ? rawCh : "CH12";
 
@@ -334,9 +353,15 @@ public class DirectGroupPlugin extends Plugin {
             currentRole = "CLIENT";
             isGroupOwner = false;
             isScanning = true;
+            statusMessage = "MEMINDAI HOST P2P...";
             startUdpTransportAsync();
 
-            mgr.discoverPeers(ch, null);
+            mgr.discoverPeers(ch, new WifiP2pManager.ActionListener() {
+                @Override
+                public void onSuccess() {}
+                @Override
+                public void onFailure(int reason) {}
+            });
 
             JSObject res = buildStateObject(null);
             res.put("success", true);
@@ -360,6 +385,7 @@ public class DirectGroupPlugin extends Plugin {
             isScanning = false;
             isConnected = false;
             isGroupOwner = false;
+            statusMessage = "Siap Wi-Fi Direct P2P (:8765)";
             stopUdpTransportAsync();
             JSObject res = new JSObject();
             res.put("success", true);
@@ -446,8 +472,63 @@ public class DirectGroupPlugin extends Plugin {
             Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
 
             BroadcastReceiver receiver = new BroadcastReceiver() {
+                @SuppressLint("MissingPermission")
                 @Override
                 public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    String action = intent.getAction();
+                    if (action == null) return;
+                    final WifiP2pManager mgr = wifiP2pManager;
+                    final WifiP2pManager.Channel ch = wifiP2pChannel;
+                    if (mgr == null || ch == null) return;
+
+                    if (WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION.equals(action)) {
+                        if (!hasDirectRuntimePermissions()) return;
+                        try {
+                            mgr.requestPeers(ch, new WifiP2pManager.PeerListListener() {
+                                @Override
+                                public void onPeersAvailable(WifiP2pDeviceList peerList) {
+                                    if (peerList == null || peerList.getDeviceList() == null) return;
+                                    if ("CLIENT".equals(currentRole) && !isConnected && isScanning) {
+                                        for (WifiP2pDevice device : peerList.getDeviceList()) {
+                                            if (device != null && device.deviceAddress != null) {
+                                                WifiP2pConfig config = new WifiP2pConfig();
+                                                config.deviceAddress = device.deviceAddress;
+                                                config.wps.setup = WpsInfo.PBC;
+                                                statusMessage = "Menghubungkan ke " + device.deviceName + "...";
+                                                emitStateChanged("CONNECTING");
+                                                mgr.connect(ch, config, new WifiP2pManager.ActionListener() {
+                                                    @Override
+                                                    public void onSuccess() {}
+                                                    @Override
+                                                    public void onFailure(int reason) {}
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        } catch (Exception ignored) {
+                        }
+                    } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)) {
+                        try {
+                            mgr.requestConnectionInfo(ch, new WifiP2pManager.ConnectionInfoListener() {
+                                @Override
+                                public void onConnectionInfoAvailable(WifiP2pInfo info) {
+                                    if (info != null && info.groupFormed) {
+                                        isConnected = true;
+                                        isGroupOwner = info.isGroupOwner;
+                                        String ownerIp = info.groupOwnerAddress != null ? info.groupOwnerAddress.getHostAddress() : null;
+                                        groupOwnerAddress = (ownerIp != null && !ownerIp.isEmpty() && !"0.0.0.0".equals(ownerIp)) ? ownerIp : DEFAULT_GROUP_OWNER_IP;
+                                        statusMessage = "TERHUBUNG • SIAP TX/RX";
+                                        emitStateChanged("CONNECTED");
+                                    }
+                                }
+                            });
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             };
 
@@ -622,8 +703,11 @@ public class DirectGroupPlugin extends Plugin {
         Context ctx = getContext();
         if (ctx == null) return true;
         Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-        WifiManager wm = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
-        return wm != null && wm.isWifiEnabled();
+        WifiManager wm = (WifiManager) appCtx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wm != null) {
+            return wm.isWifiEnabled();
+        }
+        return true;
     }
 
     private boolean isLocationEnabled() {

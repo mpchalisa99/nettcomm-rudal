@@ -1546,23 +1546,21 @@ function App() {
     [isSetupCompleted, passcodeInput, myCallsign, setupCallsignInput]
   );
 
-  const handleCreateDirectMasterGroup = useCallback(() => {
-    const effectivePass = (
-      (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
-      PASSCODE_HARIAN
-    )
-      .trim()
-      .toUpperCase();
-    setConnectionMode('OFFLINE_HOTSPOT');
-    setOfflineTransportType('WIFI_DIRECT');
-    setDirectGroupActionMode('MASTER');
-    directGroupActionModeRef.current = 'MASTER';
-    attachDirectGroupWithCallbacks();
-    void directGroupManager.createMasterGroup(channelRef.current, effectivePass);
-    enterMainHudFromDirectIfAuthorized('MASTER');
-  }, [passcodeInput, attachDirectGroupWithCallbacks, enterMainHudFromDirectIfAuthorized]);
+  const handleLeaveDirectGroup = useCallback(() => {
+    setDirectGroupActionMode(null);
+    directGroupActionModeRef.current = null;
+    void directGroupManager.leaveGroup();
+    setMembers([]);
+    membersRef.current = [];
+    setConnectedPeersCount(0);
+    releaseRemotePttLockRef.current(undefined, undefined, true);
+  }, []);
 
-  const handleJoinDirectClientGroup = useCallback(() => {
+  const handleToggleOfflineConnect = useCallback(() => {
+    if (directGroupState.active) {
+      handleLeaveDirectGroup();
+      return;
+    }
     const effectivePass = (
       (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
       PASSCODE_HARIAN
@@ -1574,19 +1572,9 @@ function App() {
     setDirectGroupActionMode('CLIENT');
     directGroupActionModeRef.current = 'CLIENT';
     attachDirectGroupWithCallbacks();
-    void directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
-    enterMainHudFromDirectIfAuthorized('CLIENT');
-  }, [passcodeInput, attachDirectGroupWithCallbacks, enterMainHudFromDirectIfAuthorized]);
-
-  const handleLeaveDirectGroup = useCallback(() => {
-    setDirectGroupActionMode(null);
-    directGroupActionModeRef.current = null;
-    void directGroupManager.leaveGroup();
-    setMembers([]);
-    membersRef.current = [];
-    setConnectedPeersCount(0);
-    releaseRemotePttLockRef.current(undefined, undefined, true);
-  }, []);
+    void directGroupManager.autoConnectOffline(channelRef.current, effectivePass);
+    setActiveBottomModal(null);
+  }, [passcodeInput, attachDirectGroupWithCallbacks, directGroupState.active, handleLeaveDirectGroup]);
 
   // Generate QR Code opsional untuk Badge Grup Wi-Fi Direct Master (Channel + Passcode + 192.168.49.1:8765)
   useEffect(() => {
@@ -7581,11 +7569,8 @@ function App() {
         directGroupState={directGroupState}
         directGroupActionMode={directGroupActionMode}
         directGroupQrDataUrl={directGroupQrDataUrl}
-        onCreateDirectMasterGroup={() => {
-          void handleCreateDirectMasterGroup();
-        }}
-        onJoinDirectClientGroup={() => {
-          void handleJoinDirectClientGroup();
+        onToggleOfflineConnect={() => {
+          void handleToggleOfflineConnect();
         }}
         onLeaveDirectGroup={() => {
           void handleLeaveDirectGroup();
@@ -8968,47 +8953,18 @@ function App() {
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-2">
                         <button
                           type="button"
-                          onClick={handleCreateDirectMasterGroup}
-                          className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 ${
-                            directGroupState.role === 'MASTER' || directGroupActionMode === 'MASTER'
-                              ? 'bg-[#00E5FF]/20 border-[#00E5FF] text-white'
-                              : 'bg-[#071529] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
+                          onClick={handleToggleOfflineConnect}
+                          className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
+                            directGroupState.active
+                              ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
+                              : 'cyan-btn-glow text-[#02182b]'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-1">
-                            <Crown className="w-4 h-4 text-[#00E5FF]" />
-                            <span className="font-telemetry text-[9px] text-[#00E5FF]">192.168.49.1</span>
-                          </div>
-                          <div>
-                            <div className="font-extrabold text-[11px] leading-tight">BUAT GRUP</div>
-                            <div className="text-[9.5px] font-bold text-[#00E5FF] leading-tight">
-                              HOST P2P (:8765)
-                            </div>
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleJoinDirectClientGroup}
-                          className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 ${
-                            directGroupState.role === 'CLIENT' || directGroupActionMode === 'CLIENT'
-                              ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white'
-                              : 'bg-[#071529] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <Users className="w-4 h-4 text-[#00E5FF]" />
-                            <span className="font-telemetry text-[9px] text-sky-300">192.168.49.x</span>
-                          </div>
-                          <div>
-                            <div className="font-extrabold text-[11px] leading-tight">GABUNG GRUP</div>
-                            <div className="text-[9.5px] font-bold text-[#00E5FF] leading-tight">
-                              JOIN P2P (:8765)
-                            </div>
-                          </div>
+                          <Wifi className="w-4 h-4" />
+                          <span>{directGroupState.active ? 'PUTUSKAN OFFLINE' : 'HUBUNGKAN OFFLINE'}</span>
                         </button>
                       </div>
 
@@ -9016,7 +8972,7 @@ function App() {
                         <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                            <span className="leading-snug">{directGroupState.errorAlert}</span>
+                            <span className="leading-snug break-words">{directGroupState.errorAlert}</span>
                           </div>
                           <button
                             type="button"
@@ -9029,16 +8985,16 @@ function App() {
                       )}
 
                       {directGroupState.active && (
-                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF]">
-                          <div className="min-w-0">
-                            <div className="text-[#00E5FF] font-bold flex items-center gap-1.5 truncate">
+                        <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-[#0d2a56] border border-[#00E5FF]">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[#00E5FF] font-bold flex items-center gap-1.5">
                               <CheckCircle2 className="w-4 h-4 shrink-0" />
-                              <span className="truncate">{directGroupState.statusMessage}</span>
+                              <span className="leading-snug break-words">{directGroupState.statusMessage}</span>
                             </div>
                             <div className="font-telemetry text-[10px] text-sky-200/85 mt-0.5">
                               {directGroupState.role === 'MASTER'
-                                ? `HOST P2P • ${directGroupState.groupOwnerIp}:${directGroupState.port}`
-                                : `CLIENT P2P • Target ${directGroupState.groupOwnerIp}:${directGroupState.port}`}
+                                ? 'P2P HOST AKTIF'
+                                : 'P2P CLIENT TERHUBUNG'}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">

@@ -33,8 +33,7 @@ interface TacticalAuthScreenProps {
   directGroupState: DirectGroupStateSnapshot;
   directGroupActionMode: 'MASTER' | 'CLIENT' | null;
   directGroupQrDataUrl: string;
-  onCreateDirectMasterGroup: () => void;
-  onJoinDirectClientGroup: () => void;
+  onToggleOfflineConnect: () => void;
   onLeaveDirectGroup: () => void;
   setupRole?: NetworkRole;
   onChangeSetupRole?: (role: NetworkRole) => void;
@@ -73,8 +72,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   directGroupState,
   directGroupActionMode,
   directGroupQrDataUrl,
-  onCreateDirectMasterGroup,
-  onJoinDirectClientGroup,
+  onToggleOfflineConnect,
   onLeaveDirectGroup,
   isPasscodeAuthenticated,
   passcodeInput,
@@ -272,60 +270,18 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   </div>
                 </div>
 
-                {/* Dua Tombol Taktis Utama */}
-                <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-2">
                   <button
                     type="button"
-                    onClick={onCreateDirectMasterGroup}
-                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 transition-all ${
-                      isMasterSelected
-                        ? 'bg-[#00E5FF]/20 border-[#00E5FF] text-white shadow-[0_0_12px_rgba(0,229,255,0.25)]'
-                        : 'bg-[#0c203d] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
+                    onClick={onToggleOfflineConnect}
+                    className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
+                      directGroupState.active
+                        ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
+                        : 'cyan-btn-glow text-[#02182b]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <Crown
-                        className={`w-4 h-4 shrink-0 ${
-                          isMasterSelected ? 'text-[#00E5FF]' : 'text-sky-300'
-                        }`}
-                      />
-                      <span className="font-telemetry text-[9px] font-bold text-[#00E5FF]">
-                        192.168.49.1
-                      </span>
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-extrabold leading-tight">BUAT GRUP</div>
-                      <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
-                        HOST P2P (:8765)
-                      </div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onJoinDirectClientGroup}
-                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 transition-all ${
-                      isClientSelected
-                        ? 'bg-[#2563EB]/35 border-[#00E5FF] text-white shadow-[0_0_12px_rgba(37,99,235,0.3)]'
-                        : 'bg-[#0c203d] border-[#2563EB]/70 hover:border-[#00E5FF] text-sky-100'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <Users
-                        className={`w-4 h-4 shrink-0 ${
-                          isClientSelected ? 'text-[#00E5FF]' : 'text-sky-300'
-                        }`}
-                      />
-                      <span className="font-telemetry text-[9px] font-bold text-sky-300">
-                        192.168.49.x
-                      </span>
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-extrabold leading-tight">GABUNG GRUP</div>
-                      <div className="text-[9px] font-bold text-[#00E5FF] leading-tight">
-                        JOIN P2P (:8765)
-                      </div>
-                    </div>
+                    <Wifi className="w-4 h-4" />
+                    <span>{directGroupState.active ? 'PUTUSKAN OFFLINE' : 'HUBUNGKAN OFFLINE'}</span>
                   </button>
                 </div>
 
@@ -333,15 +289,15 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 {directGroupState.errorAlert && (
                   <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center gap-2">
                     <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                    <span className="leading-snug">{directGroupState.errorAlert}</span>
+                    <span className="leading-snug break-words">{directGroupState.errorAlert}</span>
                   </div>
                 )}
 
                 {directGroupState.active && (
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0d2a56] border border-[#00E5FF]/80 text-[11px]">
-                    <div className="min-w-0 flex items-center gap-1.5">
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF]/80 text-[11px]">
+                    <div className="min-w-0 flex-1 flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-[#00E5FF] shrink-0" />
-                      <span className="text-white font-bold truncate">
+                      <span className="text-white font-bold leading-snug break-words">
                         {directGroupState.statusMessage}
                       </span>
                     </div>
