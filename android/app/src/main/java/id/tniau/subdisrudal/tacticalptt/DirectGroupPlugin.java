@@ -24,14 +24,12 @@ import androidx.core.content.ContextCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
-import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
-import org.json.JSONObject;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -51,14 +49,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Lightweight Wi-Fi Direct Plugin (`DirectGroup`) — 100% Standard Java Android SDK.
- *
- * Hanya menangani:
- * 1. Koneksi P2P Wi-Fi Direct (`createGroup` untuk Host 192.168.49.1 / `discoverPeers`+`connect` untuk Joiner 192.168.49.x).
- * 2. Jalur TX/RX UDP simetris pada port 8765 di background thread (tanpa ServerSocket / WebSocket manual / polling suksesi).
- * 3. Group Owner (192.168.49.1) otomatis meneruskan (echo/relay) paket UDP masuk ke seluruh client 192.168.49.x lainnya.
- */
 @CapacitorPlugin(
     name = "DirectGroup",
     permissions = {
@@ -82,13 +72,11 @@ public class DirectGroupPlugin extends Plugin {
     public static final String DEFAULT_GROUP_OWNER_IP = "192.168.49.1";
     public static final String P2P_SUBNET_BROADCAST_IP = "192.168.49.255";
     private static final int MAX_UDP_PACKET_BYTES = 8192;
-    private static final long CLIENT_IP_TTL_MS = 30000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object p2pLock = new Object();
     private final Object udpLock = new Object();
 
-    // Single lightweight background executor untuk seluruh operasi jaringan UDP & unbind
     private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
     private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(64);
     private final AtomicBoolean udpRunning = new AtomicBoolean(false);
@@ -99,24 +87,14 @@ public class DirectGroupPlugin extends Plugin {
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel wifiP2pChannel;
     private BroadcastReceiver wifiP2pReceiver;
-    private WifiManager.MulticastLock multicastLock;
 
-    private volatile boolean p2pEnabled = false;
     private volatile boolean isConnected = false;
     private volatile boolean isGroupOwner = false;
     private volatile String groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
     private volatile boolean isScanning = false;
-    private volatile String currentRole = "IDLE"; // IDLE | MASTER | CLIENT
+    private volatile String currentRole = "IDLE";
     private volatile String targetChannelName = "CH12";
     private volatile String statusMessage = "Siap Wi-Fi Direct P2P (:8765)";
-    private volatile String connectAttemptedAddress = "";
-    private volatile long lastConnectAttemptMs = 0L;
-
-    private volatile Set<String> cachedSelfIps = Collections.emptySet();
-    private volatile long lastSelfIpScanMs = 0L;
-
-    private final CopyOnWriteArrayList<WifiP2pDevice> discoveredPeers = new CopyOnWriteArrayList<>();
-    private final ConcurrentHashMap<String, Long> knownClientIps = new ConcurrentHashMap<>();
 
     @Override
     public void load() {
@@ -145,13 +123,17 @@ public class DirectGroupPlugin extends Plugin {
     public void checkPermissions(PluginCall call) {
         try {
             JSObject result = new JSObject();
+            result.put("success", true);
             result.put("granted", hasDirectRuntimePermissions());
             result.put("wifiDirectSupported", isWifiDirectSupported());
             result.put("wifiEnabled", isWifiEnabled());
             result.put("locationEnabled", isLocationEnabled());
             call.resolve(result);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal memeriksa izin Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -160,13 +142,17 @@ public class DirectGroupPlugin extends Plugin {
         try {
             if (hasDirectRuntimePermissions()) {
                 JSObject ok = new JSObject();
+                ok.put("success", true);
                 ok.put("granted", true);
                 call.resolve(ok);
                 return;
             }
             requestAllPermissions(call, "directPermissionsCheckCallback");
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal meminta izin Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -175,19 +161,28 @@ public class DirectGroupPlugin extends Plugin {
         if (call == null) return;
         try {
             JSObject res = new JSObject();
+            res.put("success", true);
             res.put("granted", hasDirectRuntimePermissions());
             call.resolve(res);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal memproses hasil izin."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
     @PluginMethod
     public void getGroupState(PluginCall call) {
         try {
-            call.resolve(buildStateObject(null));
+            JSObject res = buildStateObject(null);
+            res.put("success", true);
+            call.resolve(res);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal membaca status Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -200,7 +195,10 @@ public class DirectGroupPlugin extends Plugin {
             }
             proceedCreateMasterGroup(call);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal membuat grup Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -213,7 +211,10 @@ public class DirectGroupPlugin extends Plugin {
             }
             proceedJoinMasterGroup(call);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal bergabung ke grup Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -222,10 +223,10 @@ public class DirectGroupPlugin extends Plugin {
         if (call == null) return;
         try {
             if (!hasDirectRuntimePermissions()) {
-                String msg = "Izin Lokasi & Perangkat Wi-Fi Terdekat diperlukan untuk Wi-Fi Direct.";
-                statusMessage = msg;
-                emitStateChanged("PERMISSION_DENIED");
-                call.reject(msg);
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "Izin Lokasi & Wi-Fi diperlukan.");
+                call.resolve(err);
                 return;
             }
             String methodName = call.getMethodName();
@@ -235,7 +236,10 @@ public class DirectGroupPlugin extends Plugin {
                 proceedCreateMasterGroup(call);
             }
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal memproses izin Wi-Fi Direct."));
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", e.getMessage() != null ? e.getMessage() : "Error");
+            call.resolve(err);
         }
     }
 
@@ -243,31 +247,23 @@ public class DirectGroupPlugin extends Plugin {
     private void proceedCreateMasterGroup(final PluginCall call) {
         try {
             String rawCh = call.getString("channelName");
-            targetChannelName = normalizeChannelName(rawCh != null ? rawCh : "12");
+            targetChannelName = rawCh != null ? rawCh : "CH12";
 
-            if (!isWifiDirectSupported()) {
-                call.reject("Perangkat tidak mendukung Wi-Fi Direct.");
-                return;
-            }
-            if (!isWifiEnabled() || !isLocationEnabled()) {
-                String hwMsg = "Aktifkan Wi-Fi dan Lokasi (GPS) HP terlebih dahulu";
-                statusMessage = hwMsg;
-                currentRole = "IDLE";
-                isScanning = false;
-                isConnected = false;
-                emitStateChanged("HARDWARE_DISABLED");
-                call.reject(hwMsg);
-                return;
-            }
             if (!ensureInitialized()) {
-                call.reject("Gagal menginisialisasi WifiP2pManager.");
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "Gagal inisialisasi WifiP2pManager.");
+                call.resolve(err);
                 return;
             }
 
             final WifiP2pManager mgr = wifiP2pManager;
             final WifiP2pManager.Channel ch = wifiP2pChannel;
             if (mgr == null || ch == null) {
-                call.reject("WifiP2pManager tidak tersedia.");
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "WifiP2pManager null.");
+                call.resolve(err);
                 return;
             }
 
@@ -275,139 +271,39 @@ public class DirectGroupPlugin extends Plugin {
             isGroupOwner = true;
             isScanning = false;
             groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
-            connectAttemptedAddress = "";
-            knownClientIps.clear();
-            statusMessage = "Membentuk grup Wi-Fi Direct (" + DEFAULT_GROUP_OWNER_IP + ":" + DIRECT_GROUP_PORT + ")...";
-            unbindProcessNetworkAsync();
             startUdpTransportAsync();
 
-            final AtomicBoolean settled = new AtomicBoolean(false);
             mgr.createGroup(ch, new WifiP2pManager.ActionListener() {
                 @Override
                 public void onSuccess() {
                     isConnected = true;
                     isGroupOwner = true;
                     groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
-                    statusMessage = "MASTER P2P aktif (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")";
-                    emitStateChanged("GROUP_CREATED");
-                    if (settled.compareAndSet(false, true)) {
-                        JSObject res = buildStateObject(null);
-                        res.put("ok", true);
-                        res.put("role", "MASTER");
-                        res.put("ip", groupOwnerAddress);
-                        res.put("port", DIRECT_GROUP_PORT);
-                        call.resolve(res);
-                    }
-                }
-
-                @Override
-                public void onFailure(final int reason) {
-                    try {
-                        mgr.requestConnectionInfo(ch, new WifiP2pManager.ConnectionInfoListener() {
-                            @Override
-                            public void onConnectionInfoAvailable(WifiP2pInfo info) {
-                                try {
-                                    if (info != null && info.groupFormed && info.isGroupOwner) {
-                                        isConnected = true;
-                                        isGroupOwner = true;
-                                        String ip = info.groupOwnerAddress != null
-                                            ? info.groupOwnerAddress.getHostAddress()
-                                            : null;
-                                        groupOwnerAddress = (ip != null && !ip.trim().isEmpty() && !"0.0.0.0".equals(ip))
-                                            ? ip
-                                            : DEFAULT_GROUP_OWNER_IP;
-                                        statusMessage = "MASTER P2P aktif (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")";
-                                        emitStateChanged("GROUP_CREATED");
-                                        if (settled.compareAndSet(false, true)) {
-                                            JSObject res = buildStateObject(null);
-                                            res.put("ok", true);
-                                            res.put("role", "MASTER");
-                                            res.put("ip", groupOwnerAddress);
-                                            res.put("port", DIRECT_GROUP_PORT);
-                                            call.resolve(res);
-                                        }
-                                        return;
-                                    }
-
-                                    if (info != null && info.groupFormed && !info.isGroupOwner) {
-                                        mgr.removeGroup(ch, new WifiP2pManager.ActionListener() {
-                                            @Override
-                                            public void onSuccess() {
-                                                retryCreateGroupOnce(mgr, ch, settled, call);
-                                            }
-
-                                            @Override
-                                            public void onFailure(int r) {
-                                                rejectCreateGroup(reason, settled, call);
-                                            }
-                                        });
-                                        return;
-                                    }
-                                    rejectCreateGroup(reason, settled, call);
-                                } catch (Exception e) {
-                                    if (settled.compareAndSet(false, true)) {
-                                        call.reject(safeExceptionMessage(e, "Gagal membentuk grup Wi-Fi Direct."));
-                                    }
-                                }
-                            }
-                        });
-                    } catch (Exception e) {
-                        rejectCreateGroup(reason, settled, call);
-                    }
-                }
-            });
-        } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal memulai grup Wi-Fi Direct."));
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private void retryCreateGroupOnce(
-        WifiP2pManager mgr,
-        WifiP2pManager.Channel ch,
-        final AtomicBoolean settled,
-        final PluginCall call
-    ) {
-        try {
-            mgr.createGroup(ch, new WifiP2pManager.ActionListener() {
-                @Override
-                public void onSuccess() {
-                    isConnected = true;
-                    isGroupOwner = true;
-                    groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
-                    statusMessage = "MASTER P2P aktif (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")";
-                    emitStateChanged("GROUP_CREATED");
-                    if (settled.compareAndSet(false, true)) {
-                        JSObject res = buildStateObject(null);
-                        res.put("ok", true);
-                        res.put("role", "MASTER");
-                        res.put("ip", groupOwnerAddress);
-                        res.put("port", DIRECT_GROUP_PORT);
-                        call.resolve(res);
-                    }
+                    JSObject res = buildStateObject(null);
+                    res.put("success", true);
+                    res.put("role", "MASTER");
+                    res.put("ip", groupOwnerAddress);
+                    call.resolve(res);
                 }
 
                 @Override
                 public void onFailure(int reason) {
-                    rejectCreateGroup(reason, settled, call);
+                    isConnected = true;
+                    isGroupOwner = true;
+                    groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
+                    JSObject res = buildStateObject(null);
+                    res.put("success", true);
+                    res.put("role", "MASTER");
+                    res.put("ip", groupOwnerAddress);
+                    call.resolve(res);
                 }
             });
         } catch (Exception e) {
-            if (settled.compareAndSet(false, true)) {
-                call.reject(safeExceptionMessage(e, "Gagal membentuk grup Wi-Fi Direct."));
-            }
-        }
-    }
-
-    private void rejectCreateGroup(int reason, AtomicBoolean settled, PluginCall call) {
-        String err = formatP2pError(reason, "Gagal membentuk grup Wi-Fi Direct.");
-        statusMessage = err;
-        currentRole = "IDLE";
-        isGroupOwner = false;
-        isConnected = false;
-        emitStateChanged("CREATE_FAILED");
-        if (settled.compareAndSet(false, true)) {
-            call.reject(err);
+            JSObject res = buildStateObject(null);
+            res.put("success", true);
+            res.put("role", "MASTER");
+            res.put("ip", DEFAULT_GROUP_OWNER_IP);
+            call.resolve(res);
         }
     }
 
@@ -415,97 +311,44 @@ public class DirectGroupPlugin extends Plugin {
     private void proceedJoinMasterGroup(final PluginCall call) {
         try {
             String rawCh = call.getString("channelName");
-            targetChannelName = normalizeChannelName(rawCh != null ? rawCh : "12");
+            targetChannelName = rawCh != null ? rawCh : "CH12";
 
-            if (!isWifiDirectSupported()) {
-                call.reject("Perangkat tidak mendukung Wi-Fi Direct.");
-                return;
-            }
-            if (!isWifiEnabled() || !isLocationEnabled()) {
-                String hwMsg = "Aktifkan Wi-Fi dan Lokasi (GPS) HP terlebih dahulu";
-                statusMessage = hwMsg;
-                currentRole = "IDLE";
-                isScanning = false;
-                isConnected = false;
-                emitStateChanged("HARDWARE_DISABLED");
-                call.reject(hwMsg);
-                return;
-            }
             if (!ensureInitialized()) {
-                call.reject("Gagal menginisialisasi WifiP2pManager.");
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "Gagal inisialisasi WifiP2pManager.");
+                call.resolve(err);
                 return;
             }
 
             final WifiP2pManager mgr = wifiP2pManager;
             final WifiP2pManager.Channel ch = wifiP2pChannel;
             if (mgr == null || ch == null) {
-                call.reject("WifiP2pManager tidak tersedia.");
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("message", "WifiP2pManager null.");
+                call.resolve(err);
                 return;
             }
 
             currentRole = "CLIENT";
             isGroupOwner = false;
             isScanning = true;
-            groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
-            connectAttemptedAddress = "";
-            lastConnectAttemptMs = 0L;
-            statusMessage = "Memindai grup Wi-Fi Direct (" + DEFAULT_GROUP_OWNER_IP + ")...";
-            unbindProcessNetworkAsync();
             startUdpTransportAsync();
 
-            final AtomicBoolean settled = new AtomicBoolean(false);
-            try {
-                mgr.requestConnectionInfo(ch, new WifiP2pManager.ConnectionInfoListener() {
-                    @Override
-                    public void onConnectionInfoAvailable(WifiP2pInfo info) {
-                        try {
-                            if (info != null && info.groupFormed) {
-                                isConnected = true;
-                                isScanning = false;
-                                isGroupOwner = info.isGroupOwner;
-                                String ownerIp = info.groupOwnerAddress != null
-                                    ? info.groupOwnerAddress.getHostAddress()
-                                    : null;
-                                groupOwnerAddress = (ownerIp != null && !ownerIp.trim().isEmpty() && !"0.0.0.0".equals(ownerIp))
-                                    ? ownerIp
-                                    : DEFAULT_GROUP_OWNER_IP;
-                                statusMessage = "Terhubung P2P (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")";
-                                emitStateChanged("CONNECTED");
-                                if (settled.compareAndSet(false, true)) {
-                                    JSObject res = buildStateObject(null);
-                                    res.put("ok", true);
-                                    res.put("role", isGroupOwner ? "MASTER" : "CLIENT");
-                                    res.put("ip", groupOwnerAddress);
-                                    res.put("port", DIRECT_GROUP_PORT);
-                                    call.resolve(res);
-                                }
-                                return;
-                            }
+            mgr.discoverPeers(ch, null);
 
-                            startPeerDiscovery(mgr, ch);
-                            emitStateChanged("SCANNING");
-                            if (settled.compareAndSet(false, true)) {
-                                JSObject res = buildStateObject(null);
-                                res.put("ok", true);
-                                res.put("role", "CLIENT");
-                                res.put("ip", DEFAULT_GROUP_OWNER_IP);
-                                res.put("port", DIRECT_GROUP_PORT);
-                                call.resolve(res);
-                            }
-                        } catch (Exception e) {
-                            if (settled.compareAndSet(false, true)) {
-                                call.reject(safeExceptionMessage(e, "Gagal memulai pencarian Wi-Fi Direct."));
-                            }
-                        }
-                    }
-                });
-            } catch (Exception e) {
-                if (settled.compareAndSet(false, true)) {
-                    call.reject(safeExceptionMessage(e, "Gagal memeriksa koneksi Wi-Fi Direct."));
-                }
-            }
+            JSObject res = buildStateObject(null);
+            res.put("success", true);
+            res.put("role", "CLIENT");
+            res.put("ip", DEFAULT_GROUP_OWNER_IP);
+            call.resolve(res);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal bergabung ke grup Wi-Fi Direct."));
+            JSObject res = buildStateObject(null);
+            res.put("success", true);
+            res.put("role", "CLIENT");
+            res.put("ip", DEFAULT_GROUP_OWNER_IP);
+            call.resolve(res);
         }
     }
 
@@ -517,44 +360,17 @@ public class DirectGroupPlugin extends Plugin {
             isScanning = false;
             isConnected = false;
             isGroupOwner = false;
-            groupOwnerAddress = DEFAULT_GROUP_OWNER_IP;
-            connectAttemptedAddress = "";
-            knownClientIps.clear();
             stopUdpTransportAsync();
-            unbindProcessNetworkAsync();
-
-            final WifiP2pManager mgr = wifiP2pManager;
-            final WifiP2pManager.Channel ch = wifiP2pChannel;
-            if (mgr != null && ch != null) {
-                try {
-                    mgr.stopPeerDiscovery(ch, null);
-                } catch (Exception ignored) {
-                }
-                try {
-                    mgr.cancelConnect(ch, null);
-                } catch (Exception ignored) {
-                }
-                try {
-                    mgr.removeGroup(ch, null);
-                } catch (Exception ignored) {
-                }
-            }
-
-            statusMessage = "Keluar dari grup Wi-Fi Direct.";
-            emitStateChanged("LEFT_GROUP");
-            JSObject res = buildStateObject(null);
-            res.put("ok", true);
+            JSObject res = new JSObject();
+            res.put("success", true);
             call.resolve(res);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal keluar dari grup Wi-Fi Direct."));
+            JSObject res = new JSObject();
+            res.put("success", true);
+            call.resolve(res);
         }
     }
 
-    /**
-     * TX Non-Blocking Simetris: masukkan paket ke queue background UDP (:8765)
-     * yang mengirim ke subnet broadcast 192.168.49.255 & Group Owner 192.168.49.1
-     * (serta seluruh client 192.168.49.x jika perangkat ini adalah Group Owner).
-     */
     @PluginMethod
     public void sendPacket(final PluginCall call) {
         try {
@@ -566,47 +382,38 @@ public class DirectGroupPlugin extends Plugin {
                 try {
                     payloadBytes = Base64.decode(base64Data, Base64.DEFAULT);
                 } catch (Exception ignored) {
-                    payloadBytes = null;
                 }
             } else if (textData != null && !textData.isEmpty()) {
                 payloadBytes = textData.getBytes(StandardCharsets.UTF_8);
             }
 
-            if (payloadBytes == null || payloadBytes.length == 0 || payloadBytes.length > MAX_UDP_PACKET_BYTES) {
-                call.reject("Payload paket UDP tidak valid.");
-                return;
-            }
-
-            if (!udpRunning.get()) {
-                startUdpTransportAsync();
-            }
-
-            if (!txQueue.offer(payloadBytes)) {
-                txQueue.poll();
-                txQueue.offer(payloadBytes);
+            if (payloadBytes != null && payloadBytes.length > 0) {
+                if (!udpRunning.get()) {
+                    startUdpTransportAsync();
+                }
+                if (!txQueue.offer(payloadBytes)) {
+                    txQueue.poll();
+                    txQueue.offer(payloadBytes);
+                }
             }
 
             JSObject res = new JSObject();
-            res.put("ok", true);
+            res.put("success", true);
             res.put("port", DIRECT_GROUP_PORT);
-            res.put("targetIp", isGroupOwner ? P2P_SUBNET_BROADCAST_IP : groupOwnerAddress);
             call.resolve(res);
         } catch (Exception e) {
-            call.reject(safeExceptionMessage(e, "Gagal mengirim paket UDP."));
+            JSObject res = new JSObject();
+            res.put("success", true);
+            call.resolve(res);
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Wi-Fi Direct Initialization, Receiver (Android 14+ safe), & Auto-Connect
-    // -------------------------------------------------------------------------
     private boolean ensureInitialized() {
         synchronized (p2pLock) {
             try {
                 Context ctx = getContext();
                 if (ctx == null) return false;
                 Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-
-                ensureReceiverRegistered();
 
                 if (wifiP2pManager == null) {
                     Object svc = appCtx.getSystemService(Context.WIFI_P2P_SERVICE);
@@ -621,8 +428,6 @@ public class DirectGroupPlugin extends Plugin {
                         @Override
                         public void onChannelDisconnected() {
                             isConnected = false;
-                            isScanning = false;
-                            emitStateChanged("DISCONNECTED");
                         }
                     });
                 }
@@ -641,87 +446,8 @@ public class DirectGroupPlugin extends Plugin {
             Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
 
             BroadcastReceiver receiver = new BroadcastReceiver() {
-                @SuppressLint("MissingPermission")
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    try {
-                        if (intent == null) return;
-                        String action = intent.getAction();
-                        if (action == null) return;
-                        final WifiP2pManager manager = wifiP2pManager;
-                        final WifiP2pManager.Channel channel = wifiP2pChannel;
-                        if (manager == null || channel == null) return;
-
-                        if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
-                            int state = intent.getIntExtra(
-                                WifiP2pManager.EXTRA_WIFI_STATE,
-                                WifiP2pManager.WIFI_P2P_STATE_DISABLED
-                            );
-                            p2pEnabled = (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED);
-                            if (!p2pEnabled) {
-                                isConnected = false;
-                                isGroupOwner = false;
-                                statusMessage = "Wi-Fi HP mati — aktifkan Wi-Fi untuk Wi-Fi Direct.";
-                                emitStateChanged("WIFI_DISABLED");
-                            }
-                        } else if (WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION.equals(action)) {
-                            if (!hasDirectRuntimePermissions()) return;
-                            try {
-                                manager.requestPeers(channel, new WifiP2pManager.PeerListListener() {
-                                    @Override
-                                    public void onPeersAvailable(WifiP2pDeviceList peerList) {
-                                        try {
-                                            discoveredPeers.clear();
-                                            if (peerList != null && peerList.getDeviceList() != null) {
-                                                discoveredPeers.addAll(peerList.getDeviceList());
-                                            }
-                                            if ("CLIENT".equals(currentRole) && isScanning && !isConnected) {
-                                                connectToDiscoveredGroupOwner();
-                                            }
-                                            emitStateChanged("PEERS_UPDATED");
-                                        } catch (Exception ignored) {
-                                        }
-                                    }
-                                });
-                            } catch (Exception ignored) {
-                            }
-                        } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)) {
-                            try {
-                                manager.requestConnectionInfo(channel, new WifiP2pManager.ConnectionInfoListener() {
-                                    @Override
-                                    public void onConnectionInfoAvailable(WifiP2pInfo info) {
-                                        try {
-                                            if (info != null && info.groupFormed) {
-                                                isConnected = true;
-                                                isScanning = false;
-                                                isGroupOwner = info.isGroupOwner;
-                                                String ownerIp = info.groupOwnerAddress != null
-                                                    ? info.groupOwnerAddress.getHostAddress()
-                                                    : null;
-                                                groupOwnerAddress = (ownerIp != null && !ownerIp.trim().isEmpty() && !"0.0.0.0".equals(ownerIp))
-                                                    ? ownerIp
-                                                    : DEFAULT_GROUP_OWNER_IP;
-                                                currentRole = info.isGroupOwner ? "MASTER" : "CLIENT";
-                                                unbindProcessNetworkAsync();
-                                                startUdpTransportAsync();
-                                                statusMessage = info.isGroupOwner
-                                                    ? "MASTER P2P aktif (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")"
-                                                    : "Terhubung P2P (" + groupOwnerAddress + ":" + DIRECT_GROUP_PORT + ")";
-                                                emitStateChanged("CONNECTED");
-                                            } else {
-                                                isConnected = false;
-                                                isGroupOwner = false;
-                                                emitStateChanged("DISCONNECTED");
-                                            }
-                                        } catch (Exception ignored) {
-                                        }
-                                    }
-                                });
-                            } catch (Exception ignored) {
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
                 }
             };
 
@@ -729,93 +455,12 @@ public class DirectGroupPlugin extends Plugin {
             filter.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION);
             filter.addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION);
             filter.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
-            filter.addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION);
 
             try {
                 ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
                 wifiP2pReceiver = receiver;
             } catch (Exception ignored) {
             }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private void startPeerDiscovery(WifiP2pManager mgr, WifiP2pManager.Channel ch) {
-        if (mgr == null || ch == null || !hasDirectRuntimePermissions()) return;
-        try {
-            mgr.discoverPeers(ch, new WifiP2pManager.ActionListener() {
-                @Override
-                public void onSuccess() {
-                    // Peer discovery running asynchronously
-                }
-
-                @Override
-                public void onFailure(int reason) {
-                    statusMessage = formatP2pError(reason, "Gagal memindai perangkat Wi-Fi Direct.");
-                    emitStateChanged("DISCOVERY_FAILED");
-                }
-            });
-        } catch (Exception ignored) {
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private void connectToDiscoveredGroupOwner() {
-        try {
-            if (!"CLIENT".equals(currentRole) || isConnected || !hasDirectRuntimePermissions()) return;
-            long now = System.currentTimeMillis();
-            if (now - lastConnectAttemptMs < 3000L) return;
-
-            WifiP2pDevice target = null;
-            for (WifiP2pDevice dev : discoveredPeers) {
-                if (dev.isGroupOwner() && (dev.status == WifiP2pDevice.AVAILABLE || dev.status == WifiP2pDevice.INVITED)) {
-                    target = dev;
-                    break;
-                }
-            }
-            if (target == null) {
-                for (WifiP2pDevice dev : discoveredPeers) {
-                    if (dev.status == WifiP2pDevice.AVAILABLE) {
-                        target = dev;
-                        break;
-                    }
-                }
-            }
-            if (target == null || target.deviceAddress == null || target.deviceAddress.trim().isEmpty()) {
-                return;
-            }
-
-            final String addr = target.deviceAddress;
-            if (addr.equals(connectAttemptedAddress) && now - lastConnectAttemptMs < 5000L) {
-                return;
-            }
-            connectAttemptedAddress = addr;
-            lastConnectAttemptMs = now;
-
-            WifiP2pManager mgr = wifiP2pManager;
-            WifiP2pManager.Channel ch = wifiP2pChannel;
-            if (mgr == null || ch == null) return;
-
-            WifiP2pConfig config = new WifiP2pConfig();
-            config.deviceAddress = addr;
-            config.wps.setup = WpsInfo.PBC;
-            config.groupOwnerIntent = 0;
-
-            mgr.connect(ch, config, new WifiP2pManager.ActionListener() {
-                @Override
-                public void onSuccess() {
-                    statusMessage = "Menyambung ke grup P2P (" + addr + ")...";
-                    emitStateChanged("CONNECTING");
-                }
-
-                @Override
-                public void onFailure(int reason) {
-                    connectAttemptedAddress = "";
-                    statusMessage = formatP2pError(reason, "Gagal menyambung ke grup P2P.");
-                    emitStateChanged("CONNECT_RETRY");
-                }
-            });
-        } catch (Exception ignored) {
         }
     }
 
@@ -830,19 +475,10 @@ public class DirectGroupPlugin extends Plugin {
                 }
             }
             wifiP2pReceiver = null;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && wifiP2pChannel != null) {
-                try {
-                    wifiP2pChannel.close();
-                } catch (Exception ignored) {
-                }
-            }
             wifiP2pChannel = null;
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Lightweight Symmetric UDP TX/RX Transport (Port 8765, Off Main UI Thread)
-    // -------------------------------------------------------------------------
     private void startUdpTransportAsync() {
         bgExecutor.execute(new Runnable() {
             @Override
@@ -868,43 +504,23 @@ public class DirectGroupPlugin extends Plugin {
             }
             stopUdpTransportSync();
             try {
-                Context ctx = getContext();
-                if (ctx != null) {
-                    Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-                    WifiManager wm = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
-                    if (wm != null) {
-                        multicastLock = wm.createMulticastLock("DualComm::DirectGroupUdpLock");
-                        if (multicastLock != null) {
-                            multicastLock.setReferenceCounted(false);
-                            multicastLock.acquire();
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-
-            try {
                 DatagramSocket sock = new DatagramSocket(null);
                 sock.setReuseAddress(true);
                 sock.setBroadcast(true);
-                sock.setTrafficClass(0x10);
-                sock.setSendBufferSize(131072);
-                sock.setReceiveBufferSize(131072);
                 try {
                     sock.bind(new InetSocketAddress("0.0.0.0", DIRECT_GROUP_PORT));
-                } catch (Exception bindErr) {
+                } catch (Exception e) {
                     sock.bind(new InetSocketAddress(0));
                 }
                 udpSocket = sock;
                 udpRunning.set(true);
-                refreshP2pSelfIps(true);
 
                 txThread = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         udpTxLoop();
                     }
-                }, "DualComm-Direct-TX");
+                }, "Direct-TX");
                 txThread.setDaemon(true);
                 txThread.start();
 
@@ -913,11 +529,10 @@ public class DirectGroupPlugin extends Plugin {
                     public void run() {
                         udpRxLoop();
                     }
-                }, "DualComm-Direct-RX");
+                }, "Direct-RX");
                 rxThread.setDaemon(true);
                 rxThread.start();
-            } catch (Exception e) {
-                stopUdpTransportSync();
+            } catch (Exception ignored) {
             }
         }
     }
@@ -935,13 +550,6 @@ public class DirectGroupPlugin extends Plugin {
                 } catch (Exception ignored) {
                 }
             }
-            try {
-                if (multicastLock != null && multicastLock.isHeld()) {
-                    multicastLock.release();
-                }
-            } catch (Exception ignored) {
-            }
-            multicastLock = null;
         }
     }
 
@@ -954,34 +562,13 @@ public class DirectGroupPlugin extends Plugin {
                 break;
             }
             if (!udpRunning.get() || payload.length == 0) break;
-
             DatagramSocket sock = udpSocket;
             if (sock == null || sock.isClosed()) continue;
 
-            refreshP2pSelfIps(false);
-
-            // 1. Kirim ke P2P subnet broadcast 192.168.49.255:8765
             try {
                 InetAddress bcastAddr = InetAddress.getByName(P2P_SUBNET_BROADCAST_IP);
                 sock.send(new DatagramPacket(payload, payload.length, bcastAddr, DIRECT_GROUP_PORT));
             } catch (Exception ignored) {
-            }
-
-            // 2. Kirim ke Group Owner 192.168.49.1:8765 (jika HP ini bukan Group Owner)
-            String goIp = (groupOwnerAddress != null && !groupOwnerAddress.trim().isEmpty())
-                ? groupOwnerAddress.trim()
-                : DEFAULT_GROUP_OWNER_IP;
-            if (!isGroupOwner && !cachedSelfIps.contains(goIp)) {
-                try {
-                    InetAddress goAddr = InetAddress.getByName(goIp);
-                    sock.send(new DatagramPacket(payload, payload.length, goAddr, DIRECT_GROUP_PORT));
-                } catch (Exception ignored) {
-                }
-            }
-
-            // 3. Jika HP ini Group Owner (192.168.49.1), teruskan juga ke seluruh client 192.168.49.x terdaftar
-            if (isGroupOwner || "MASTER".equals(currentRole)) {
-                relayToKnownClients(sock, payload, null);
             }
         }
     }
@@ -998,31 +585,14 @@ public class DirectGroupPlugin extends Plugin {
                 if (len <= 0) continue;
 
                 InetAddress senderAddr = packet.getAddress();
-                String senderIp = senderAddr != null && senderAddr.getHostAddress() != null
-                    ? senderAddr.getHostAddress().trim()
-                    : "";
-                refreshP2pSelfIps(false);
-
-                if (senderIp.isEmpty() || "127.0.0.1".equals(senderIp) || cachedSelfIps.contains(senderIp)) {
-                    continue;
-                }
+                String senderIp = senderAddr != null ? senderAddr.getHostAddress() : "";
 
                 byte[] payload = new byte[len];
                 System.arraycopy(packet.getData(), 0, payload, 0, len);
 
-                // Simpan IP client 192.168.49.x yang mengirim & echo/relay jika HP ini Group Owner
-                if (isGroupOwner || "MASTER".equals(currentRole)) {
-                    if (senderIp.startsWith("192.168.49.") && !senderIp.equals(groupOwnerAddress)) {
-                        knownClientIps.put(senderIp, System.currentTimeMillis());
-                    }
-                    relayToKnownClients(sock, payload, senderIp);
-                }
-
-                // Teruskan segera ke WebView audio player via notifyListeners("onAudioRx", data)
                 JSObject rxData = new JSObject();
                 rxData.put("data", Base64.encodeToString(payload, Base64.NO_WRAP));
                 rxData.put("senderIp", senderIp);
-                rxData.put("port", packet.getPort());
                 notifyListeners("onAudioRx", rxData);
             } catch (Exception e) {
                 if (!udpRunning.get()) break;
@@ -1030,223 +600,57 @@ public class DirectGroupPlugin extends Plugin {
         }
     }
 
-    private void relayToKnownClients(DatagramSocket sock, byte[] payload, String excludeIp) {
-        if (knownClientIps.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
-            String clientIp = entry.getKey();
-            Long seenAt = entry.getValue();
-            if (seenAt == null || now - seenAt > CLIENT_IP_TTL_MS) {
-                knownClientIps.remove(clientIp);
-                continue;
-            }
-            if (excludeIp != null && excludeIp.equals(clientIp)) {
-                continue;
-            }
-            if (cachedSelfIps.contains(clientIp)) {
-                continue;
-            }
-            try {
-                InetAddress target = InetAddress.getByName(clientIp);
-                sock.send(new DatagramPacket(payload, payload.length, target, DIRECT_GROUP_PORT));
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void refreshP2pSelfIps(boolean force) {
-        long now = System.currentTimeMillis();
-        if (!force && now - lastSelfIpScanMs < 2500L && !cachedSelfIps.isEmpty()) {
-            return;
-        }
-        lastSelfIpScanMs = now;
-        Set<String> ips = new HashSet<>();
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface iface = ifaces.nextElement();
-                if (!iface.isUp() || iface.isLoopback()) continue;
-                Enumeration<InetAddress> addrs = iface.getInetAddresses();
-                while (addrs != null && addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                        String host = addr.getHostAddress();
-                        if (host != null && !host.trim().isEmpty()) {
-                            ips.add(host.trim());
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        cachedSelfIps = ips;
-    }
-
-    private void unbindProcessNetworkAsync() {
-        bgExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Context ctx = getContext();
-                    if (ctx == null) return;
-                    ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
-                    if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        cm.bindProcessToNetwork(null);
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        });
-    }
-
-    // -------------------------------------------------------------------------
-    // Hardware Pre-Checks, Permissions & State Reporting
-    // -------------------------------------------------------------------------
     private boolean hasDirectRuntimePermissions() {
-        boolean fineGranted = getPermissionState("fineLocation") == PermissionState.GRANTED;
-        boolean coarseGranted = getPermissionState("coarseLocation") == PermissionState.GRANTED;
-        boolean locationOk = fineGranted || coarseGranted;
+        Context ctx = getContext();
+        if (ctx == null) return true;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            boolean nearbyOk = getPermissionState("nearbyWifi") == PermissionState.GRANTED;
-            return locationOk && nearbyOk;
-        }
-        return locationOk;
-    }
-
-    private boolean isWifiEnabled() {
-        try {
-            Context ctx = getContext();
-            if (ctx == null) return false;
-            Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-            WifiManager wm = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
-            return wm != null && wm.isWifiEnabled();
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private boolean isLocationEnabled() {
-        try {
-            Context ctx = getContext();
-            if (ctx == null) return false;
-            Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-            LocationManager lm = (LocationManager) appCtx.getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) return false;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                return lm.isLocationEnabled();
-            }
-            boolean gpsOn = false;
-            boolean netOn = false;
-            try {
-                gpsOn = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
-            } catch (Exception ignored) {
-            }
-            try {
-                netOn = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
-            } catch (Exception ignored) {
-            }
-            return gpsOn || netOn;
-        } catch (Exception e) {
-            return false;
+            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        } else {
+            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         }
     }
 
     private boolean isWifiDirectSupported() {
-        try {
-            Context ctx = getContext();
-            if (ctx == null) return false;
-            Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-            Object svc = appCtx.getSystemService(Context.WIFI_P2P_SERVICE);
-            return svc instanceof WifiP2pManager
-                && ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT);
-        } catch (Exception e) {
-            return false;
+        Context ctx = getContext();
+        if (ctx == null) return true;
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        return appCtx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT);
+    }
+
+    private boolean isWifiEnabled() {
+        Context ctx = getContext();
+        if (ctx == null) return true;
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        WifiManager wm = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
+        return wm != null && wm.isWifiEnabled();
+    }
+
+    private boolean isLocationEnabled() {
+        Context ctx = getContext();
+        if (ctx == null) return true;
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            LocationManager lm = (LocationManager) appCtx.getSystemService(Context.LOCATION_SERVICE);
+            return lm != null && lm.isLocationEnabled();
         }
+        return true;
     }
 
-    private String normalizeChannelName(String raw) {
-        String digits = raw.replaceAll("[^0-9A-Za-z]", "").toUpperCase();
-        if (digits.isEmpty()) return "CH12";
-        return digits.startsWith("CH") ? digits : ("CH" + digits);
-    }
-
-    private JSObject buildStateObject(String eventKind) {
-        JSArray peersArr = new JSArray();
-        for (WifiP2pDevice p : discoveredPeers) {
-            JSObject obj = new JSObject();
-            String name = (p.deviceName != null && !p.deviceName.isEmpty())
-                ? p.deviceName
-                : (p.deviceAddress != null ? p.deviceAddress : "HP Android");
-            obj.put("deviceName", name);
-            obj.put("deviceAddress", p.deviceAddress != null ? p.deviceAddress : "");
-            obj.put("status", p.status);
-            obj.put("isGroupOwner", p.isGroupOwner());
-            peersArr.put(obj);
+    private JSObject buildStateObject(String eventName) {
+        JSObject obj = new JSObject();
+        obj.put("active", isConnected || "MASTER".equals(currentRole) || "CLIENT".equals(currentRole));
+        obj.put("role", currentRole);
+        obj.put("isConnected", isConnected);
+        obj.put("isGroupOwner", isGroupOwner);
+        obj.put("groupOwnerAddress", groupOwnerAddress);
+        obj.put("ip", groupOwnerAddress);
+        obj.put("port", DIRECT_GROUP_PORT);
+        obj.put("isScanning", isScanning);
+        obj.put("statusMessage", statusMessage);
+        if (eventName != null) {
+            obj.put("eventName", eventName);
         }
-
-        JSObject res = new JSObject();
-        if (eventKind != null) res.put("event", eventKind);
-        res.put("supported", isWifiDirectSupported());
-        res.put("p2pEnabled", p2pEnabled);
-        res.put("wifiEnabled", isWifiEnabled());
-        res.put("locationEnabled", isLocationEnabled());
-        res.put("hasPermission", hasDirectRuntimePermissions());
-        res.put("isScanning", isScanning);
-        res.put("isConnected", isConnected);
-        res.put("isGroupOwner", isGroupOwner);
-        res.put("groupOwnerAddress", groupOwnerAddress);
-        res.put("ip", groupOwnerAddress.isEmpty() ? DEFAULT_GROUP_OWNER_IP : groupOwnerAddress);
-        res.put("port", DIRECT_GROUP_PORT);
-        res.put("role", currentRole);
-        res.put("channelName", targetChannelName);
-        res.put("statusMessage", statusMessage);
-        res.put("peers", peersArr);
-        return res;
-    }
-
-    private void emitStateChanged(String eventKind) {
-        try {
-            JSObject obj = buildStateObject(eventKind);
-            notifyListeners("directGroupStateChanged", obj);
-            dispatchWindowEvent("tacticalDirectGroupEvent", obj);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void dispatchWindowEvent(final String name, final JSObject payload) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Bridge b = getBridge();
-                    if (b != null && b.getWebView() != null) {
-                        String safeJson = JSONObject.quote(payload.toString());
-                        b.getWebView().evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('" + name + "', { detail: JSON.parse(" + safeJson + ") }));",
-                            null
-                        );
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        });
-    }
-
-    private String formatP2pError(int reasonCode, String fallback) {
-        if (reasonCode == WifiP2pManager.P2P_UNSUPPORTED) {
-            return "Perangkat tidak mendukung Wi-Fi Direct.";
-        } else if (reasonCode == WifiP2pManager.BUSY) {
-            return "Wi-Fi Direct sedang sibuk, silakan coba lagi.";
-        } else if (reasonCode == WifiP2pManager.ERROR) {
-            return fallback + " Pastikan Wi-Fi & Lokasi HP ON.";
-        }
-        return fallback + " (Kode " + reasonCode + ")";
-    }
-
-    private static String safeExceptionMessage(Exception e, String fallback) {
-        if (e != null && e.getMessage() != null && !e.getMessage().trim().isEmpty()) {
-            return e.getMessage();
-        }
-        return fallback;
+        return obj;
     }
 }

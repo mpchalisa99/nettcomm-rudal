@@ -583,31 +583,32 @@ const MiniWidgetMicLevelText = React.memo(function MiniWidgetMicLevelText() {
   return <span ref={spanRef}>MIC: {liveAudioMeterStore.getSnapshot().voxInputLevel}%</span>;
 });
 
-class TacticalErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; errorMsg: string }> {
-  state = { hasError: false, errorMsg: '' };
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: Error | null; errorInfo: React.ErrorInfo | null }> {
+  state = { hasError: false, error: null, errorInfo: null };
   static getDerivedStateFromError(error: Error) {
-    return { hasError: true, errorMsg: error?.message || 'Unknown UI Error' };
+    return { hasError: true, error };
   }
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
-    console.error('TacticalErrorBoundary caught error:', error, errorInfo);
+    this.setState({ error, errorInfo });
+    console.error('ErrorBoundary caught error:', error, errorInfo);
   }
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-[100dvh] w-full bg-[#0A162B] text-white flex flex-col items-center justify-center p-4">
-          <div className="tactical-panel rounded-2xl p-6 border-2 border-red-500 max-w-md w-full space-y-3 text-center">
-            <h2 className="text-lg font-bold text-red-400 font-tactical">DUAL-COMM RECOVERY SYSTEM</h2>
-            <p className="text-xs text-sky-200">Terjadi pemulihan antarmuka taktis: {this.state.errorMsg}</p>
-            <button
-              onClick={() => {
-                this.setState({ hasError: false, errorMsg: '' });
-                window.location.reload();
-              }}
-              className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold text-xs cursor-pointer"
-            >
-              Muat Ulang Sesi Taktis
-            </button>
-          </div>
+        <div className="min-h-[100dvh] w-full bg-[#08162e] text-red-400 p-6 flex flex-col font-mono overflow-y-auto">
+          <h2 className="text-xl font-bold mb-3 text-red-500 font-tactical">DUAL-COMM CRASH DIAGNOSTIC</h2>
+          <p className="text-sm text-amber-400 mb-3 font-bold">{(this.state.error as unknown as Error)?.message || 'Unknown runtime error'}</p>
+          <pre className="p-4 rounded-xl bg-[#020d1a] text-cyan-200 text-xs overflow-x-auto border border-red-500/30 whitespace-pre-wrap leading-relaxed max-h-[60vh] overflow-y-auto">
+            {(this.state.error as unknown as Error)?.stack || 'No stack trace available'}
+            {'\n\nComponent Stack:\n'}
+            {(this.state.errorInfo as unknown as React.ErrorInfo)?.componentStack || 'No component stack available'}
+          </pre>
+          <button
+            onClick={() => window.location.reload()}
+            className="mt-4 px-6 py-3 rounded-xl bg-[#38bdf8] text-[#02182b] font-bold text-sm cursor-pointer self-start shadow-[0_0_12px_#38bdf8]"
+          >
+            Muat Ulang Aplikasi Taktis
+          </button>
         </div>
       );
     }
@@ -10012,5 +10013,12 @@ npx cap open android`}
   );
 }
 
-export default App;
+export default function AppRoot() {
+  return (
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  );
+}
+
 

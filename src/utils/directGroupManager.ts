@@ -316,6 +316,13 @@ class DirectGroupManager {
 
     void this.warmCrypto();
 
+    const isPluginAvail = typeof window !== 'undefined' && (window.Capacitor as any)?.isPluginAvailable?.('DirectGroup');
+    if (!isPluginAvail && window.Capacitor?.isNativePlatform?.()) {
+      this.statusMessage = 'Plugin DirectGroup belum terpasang di APK';
+      this.emitState();
+      return;
+    }
+
     const plugin = directGroupPluginProxy();
     if (plugin?.createMasterGroup) {
       try {
@@ -323,7 +330,7 @@ class DirectGroupManager {
           channelName: `CH${channel}`,
           passcode: this.cachedPasscode,
         });
-        const reportedIp = String(res.groupOwnerAddress || res.ip || DIRECT_GROUP_GO_IP);
+        const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
         this.groupOwnerIp = reportedIp || DIRECT_GROUP_GO_IP;
         this.isConnected = true;
         this.isConnecting = false;
@@ -360,6 +367,13 @@ class DirectGroupManager {
 
     void this.warmCrypto();
 
+    const isPluginAvail = typeof window !== 'undefined' && (window.Capacitor as any)?.isPluginAvailable?.('DirectGroup');
+    if (!isPluginAvail && window.Capacitor?.isNativePlatform?.()) {
+      this.statusMessage = 'Plugin DirectGroup belum terpasang di APK';
+      this.emitState();
+      return;
+    }
+
     const plugin = directGroupPluginProxy();
     if (plugin?.joinMasterGroup) {
       try {
@@ -367,9 +381,9 @@ class DirectGroupManager {
           channelName: `CH${channel}`,
           passcode: this.cachedPasscode,
         });
-        const reportedIp = String(res.groupOwnerAddress || res.ip || DIRECT_GROUP_GO_IP);
+        const reportedIp = String(res?.groupOwnerAddress || res?.ip || DIRECT_GROUP_GO_IP);
         if (reportedIp) this.groupOwnerIp = reportedIp;
-        this.isConnected = Boolean(res.isConnected);
+        this.isConnected = Boolean(res?.isConnected);
         this.isConnecting = !this.isConnected;
         this.statusMessage = this.isConnected
           ? `Terhubung P2P (${this.groupOwnerIp}:${DIRECT_GROUP_PORT})`
