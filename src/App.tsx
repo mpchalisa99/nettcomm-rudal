@@ -1687,6 +1687,8 @@ function App() {
     [isSetupCompleted, passcodeInput, myCallsign, setupCallsignInput]
   );
 
+  const hotspotLanDisabledByUserRef = useRef<boolean>(false);
+
   const handleLeaveDirectGroup = useCallback(() => {
     setDirectGroupActionMode(null);
     directGroupActionModeRef.current = null;
@@ -1726,6 +1728,41 @@ function App() {
     setActiveBottomModal(null);
   }, [passcodeInput, attachDirectGroupWithCallbacks, directGroupState.active, handleLeaveDirectGroup]);
 
+  const handleToggleHotspotLanConnect = useCallback(() => {
+    const snap = directGroupManager.getSnapshot();
+    const isLanCurrentlyActive = snap.active && snap.transportMode === 'HOTSPOT_LAN';
+    if (isLanCurrentlyActive) {
+      hotspotLanDisabledByUserRef.current = true;
+      void directGroupManager.stopHotspotLan();
+      setP2pPeers([]);
+      setP2pStatus({
+        active: false,
+        isConnected: false,
+        role: 'IDLE',
+        localIp: '',
+        groupOwnerAddress: '',
+        statusMessage: 'Mode Hotspot / LAN nonaktif',
+      });
+      setMembers([]);
+      membersRef.current = [];
+      setConnectedPeersCount(0);
+      releaseRemotePttLockRef.current(undefined, undefined, true);
+      return;
+    }
+
+    hotspotLanDisabledByUserRef.current = false;
+    const effectivePass = (
+      (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
+      PASSCODE_HARIAN
+    )
+      .trim()
+      .toUpperCase();
+    setConnectionMode('OFFLINE_HOTSPOT');
+    setOfflineTransportType('HOTSPOT');
+    attachDirectGroupWithCallbacks();
+    void directGroupManager.startHotspotLan(channelRef.current, effectivePass);
+  }, [passcodeInput, attachDirectGroupWithCallbacks]);
+
   // Generate QR Code opsional untuk Badge Grup Wi-Fi Direct Master (Channel + Passcode + 192.168.49.1:8765)
   useEffect(() => {
     let active = true;
@@ -1759,11 +1796,11 @@ function App() {
     };
   }, [channel, myCallsign, setupCallsignInput, passcodeInput, isPasscodeAuthenticated]);
 
-  // Sinkronisasi kredensial Channel/Passcode Direct Group tanpa restart P2P jika grup sudah aktif
+  // Sinkronisasi kredensial Channel/Passcode Direct Group & Hotspot LAN tanpa restart grup jika sudah aktif
   useEffect(() => {
     if (
       connectionMode === 'OFFLINE_HOTSPOT' &&
-      offlineTransportType === 'WIFI_DIRECT' &&
+      (offlineTransportType === 'WIFI_DIRECT' || offlineTransportType === 'HOTSPOT') &&
       directGroupManager.getSnapshot().active
     ) {
       const effectivePass = (
@@ -1781,14 +1818,24 @@ function App() {
     }
   }, [channel, passcodeInput, myCallsign, setupCallsignInput, connectionMode, offlineTransportType]);
 
-  // Bersihkan grup Wi-Fi Direct bila pengguna berpindah ke Wi-Fi Bersama atau Mode Internet
+  // Bersihkan transport aktif bila pengguna berpindah antara Wi-Fi Direct, Wi-Fi Bersama, atau Mode Internet
   useEffect(() => {
-    if (
-      (connectionMode !== 'OFFLINE_HOTSPOT' || offlineTransportType !== 'WIFI_DIRECT') &&
-      directGroupManager.getSnapshot().active
-    ) {
+    const snap = directGroupManager.getSnapshot();
+    if (!snap.active) return;
+    if (connectionMode !== 'OFFLINE_HOTSPOT') {
+      setDirectGroupActionMode(null);
+      if (snap.transportMode === 'HOTSPOT_LAN') {
+        void directGroupManager.stopHotspotLan();
+      } else {
+        void directGroupManager.leaveGroup();
+      }
+      return;
+    }
+    if (offlineTransportType === 'HOTSPOT' && snap.transportMode === 'WIFI_DIRECT') {
       setDirectGroupActionMode(null);
       void directGroupManager.leaveGroup();
+    } else if (offlineTransportType === 'WIFI_DIRECT' && snap.transportMode === 'HOTSPOT_LAN') {
+      void directGroupManager.stopHotspotLan();
     }
   }, [connectionMode, offlineTransportType]);
 
@@ -2714,13 +2761,9 @@ function App() {
         pcmBuffer,
       });
 
-      // 0. Zero-Hotspot Wi-Fi Direct Star-Relay (:8765) vs Wi-Fi Bersama UDP Mesh
+      // 0. Zero-Hotspot Wi-Fi Direct & Wi-Fi Bersama Hotspot/LAN Star-Relay (:8765)
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-          directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
-        } else {
-          udpMeshService.sendAudio(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
-        }
+        directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
       }
 
       // 1. Local BroadcastChannel
@@ -2846,11 +2889,8 @@ function App() {
       const activeTopic = getCloudChannelTopic(channel);
       let anyNetworkDelivered = false;
 
-      // 0. Sinkronisasi kontrol mode HT/Conf & Talk All melalui Star-Relay saat mode Wi-Fi Direct
-      if (
-        connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
-        offlineTransportTypeRef.current === 'WIFI_DIRECT'
-      ) {
+      // 0. Sinkronisasi kontrol mode HT/Conf & Talk All melalui Star-Relay saat mode Offline (Wi-Fi Direct & Wi-Fi Bersama)
+      if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
         if (partial.type === 'COMM_MODE_SYNC' && partial.commMode) {
           directGroupManager.sendControl(channel, 'COMM_MODE_SYNC', {
             commMode: partial.commMode,
@@ -3796,240 +3836,49 @@ function App() {
     }
 
     // ------------------------------------------------------------------------
-    // BRANCH A2: MODE OFFLINE LAN • AUTO P2P (ZERO-MASTER VIA UDP BROADCAST)
+    // BRANCH A2: MODE WI-FI BERSAMA / HOTSPOT LAN (ZERO-CONFIG UDP :8765 + HOST ECHO)
     // ------------------------------------------------------------------------
     if (connectionMode === 'OFFLINE_HOTSPOT') {
       const rxSilenceTimers = udpRxSilenceTimersRef.current;
 
+      udpMeshService.stop();
       setIsHotspotLanHubConnected(true);
       setOfflineSignalingState('CONNECTED');
-      setOfflineSignalingMessage('OFFLINE LAN • AUTO P2P (UDP BROADCAST MESH)');
+      setOfflineSignalingMessage(`WIFI BERSAMA • HOTSPOT/LAN (:${DIRECT_GROUP_PORT})`);
       setPingMs(12);
       setPingDelta(1);
       ensureRxPlaybackGraph();
       syncRxSpeakerGain();
 
-      // Ambil IP Wi-Fi lokal untuk filter anti-pantul & informasi tampilan pasif
-      (async () => {
-        try {
-          const nativeLanIp =
-            window.AndroidUDP?.getLocalIpAddress?.() || (await invokeGetLocalHotspotIp());
-          const detectedIp = nativeLanIp || (await detectLocalHotspotIpWebRTC());
-          if (!isCancelled && detectedIp) {
-            detectedLanIpRef.current = detectedIp;
-            udpMeshService.registerSelfIp(detectedIp);
-            setLocalIp((prev) => (prev === detectedIp ? prev : detectedIp));
-          }
-        } catch {
-          // Ignore passive IP lookup error
-        }
-      })();
+      attachDirectGroupWithCallbacks();
+      const effectivePass = (
+        activePasscodeRef.current ||
+        PASSCODE_HARIAN
+      )
+        .trim()
+        .toUpperCase();
+      directGroupManager.updateSessionCredentials(channelRef.current, effectivePass, myCallsign);
 
-      lastUdpElectionChannelRef.current = channelRef.current;
+      const snap = directGroupManager.getSnapshot();
+      if (!hotspotLanDisabledByUserRef.current && (!snap.active || snap.transportMode !== 'HOTSPOT_LAN')) {
+        void directGroupManager.startHotspotLan(channelRef.current, effectivePass);
+      }
 
-      udpMeshService.start({
-        myId: myDeviceId,
-        myCallsign,
-        getChannel: () => channelRef.current,
-        getSpeaking: () => isTransmittingRef.current,
-        getPasscode: () => activePasscodeRef.current || PASSCODE_HARIAN,
-        getBatteryLevel: () => batteryLevelRef.current,
-        onElectionStateChanged: (status) => {
-          if (isCancelled) return;
-          setElectionStatus(status);
-          if (status.role === 'MASTER') {
-            roleRef.current = 'MASTER';
-            setRole((prev) => (prev === 'MASTER' ? prev : 'MASTER'));
-          } else {
-            roleRef.current = 'CLIENT';
-            setRole((prev) => (prev === 'CLIENT' ? prev : 'CLIENT'));
-          }
-        },
-        onMasterSyncState: (sync) => {
-          if (isCancelled) return;
-          if (commModeRef.current === 'PTT') {
-            if (sync.pttLock && sync.pttLock.ownerId !== myDeviceId) {
-              engageRemotePttLockRef.current(
-                sync.pttLock.ownerId,
-                sync.pttLock.ownerCallsign
-              );
-            } else if (!sync.pttLock && pttLockOwnerIdRef.current) {
-              releaseRemotePttLockRef.current(undefined, undefined, true);
-            }
-          }
-        },
-        onPeersChanged: (udpPeers: UdpMeshPeer[]) => {
-          if (isCancelled) return;
-          const existingMap = new Map(membersRef.current.map((m) => [m.id, m]));
-          const mapped: TacticalMember[] = udpPeers
-            .slice(0, UDP_MAX_GRID_USERS)
-            .map((p) => {
-              memberLastSeenMapRef.current.set(p.id, p.lastHeartbeatTs);
-              return {
-                id: p.id,
-                callsign: p.callsign,
-                ip: p.ip || 'LAN',
-                role: p.role === 'MASTER' ? 'MASTER' : 'CLIENT',
-                statusText: p.speaking
-                  ? 'BICARA • AUTO P2P'
-                  : p.role === 'MASTER'
-                  ? 'AUTO MASTER'
-                  : 'SYNCED • LAN',
-                isTargeted: existingMap.get(p.id)?.isTargeted ?? true,
-                isTalking: p.speaking,
-                pingMs: 12,
-                channel: p.channel,
-                peerId: p.id,
-                lastSeen: p.lastHeartbeatTs,
-              };
-            });
-
-          membersRef.current = mapped;
-          setMembers(mapped);
-          setConnectedPeersCount(mapped.length);
-
-          if (commModeRef.current === 'CONFERENCE') {
-            const activeCallsigns = mapped
-              .filter((m) => m.isTalking && m.channel === channelRef.current)
-              .map((m) => m.callsign);
-            setConferenceActiveSpeakers(activeCallsigns);
-          }
-        },
-        onControlPacket: (event) => {
-          if (isCancelled) return;
-          if (event.channel !== channelRef.current) return;
-          if (
-            event.senderId === myDeviceId ||
-            (detectedLanIpRef.current && event.senderIp === detectedLanIpRef.current)
-          ) {
-            return;
-          }
-          if (commModeRef.current !== 'PTT') return;
-          if (event.action === 'PTT_START') {
-            const isNewSpeaker = engageRemotePttLockRef.current(
-              event.senderId,
-              event.callsign
-            );
-            if (isNewSpeaker) {
-              playTacticalTone('rx');
-            }
-          } else if (event.action === 'PTT_STOP') {
-            releaseRemotePttLockRef.current(event.senderId, event.callsign);
-          }
-        },
-        onAudioPacket: (event) => {
-          if (isCancelled) return;
-          if (event.channelNumber !== channelRef.current) return;
-          if (
-            event.senderId === myDeviceId ||
-            (detectedLanIpRef.current && event.senderIp === detectedLanIpRef.current)
-          ) {
-            return;
-          }
-
-          udpRxSeqRef.current = (udpRxSeqRef.current + 1) >>> 0;
-          memberLastSeenMapRef.current.set(event.senderId, Date.now());
-
-          if (commModeRef.current === 'PTT') {
-            const prevTimer = rxSilenceTimers.get(event.senderId);
-            if (prevTimer) {
-              window.clearTimeout(prevTimer);
-              rxSilenceTimers.delete(event.senderId);
-            }
-            engageRemotePttLockRef.current(event.senderId, event.senderCallsign);
-          } else {
-            const prevTimer = rxSilenceTimers.get(event.senderId);
-            if (prevTimer) {
-              window.clearTimeout(prevTimer);
-            }
-            const silenceTimer = window.setTimeout(() => {
-              rxSilenceTimers.delete(event.senderId);
-              if (remoteActiveTxRef.current === event.senderCallsign) {
-                remoteActiveTxRef.current = null;
-              }
-              setIncomingSpeaker((curr) =>
-                curr === event.senderCallsign ? null : curr
-              );
-            }, 800);
-            rxSilenceTimers.set(event.senderId, silenceTimer);
-          }
-
-          binaryAudioHandlerRef.current({
-            channel: event.channelNumber,
-            isConferenceMode: commModeRef.current === 'CONFERENCE',
-            sampleRate: 16000,
-            seq: event.seqNum,
-            senderId: event.senderId,
-            callsign: event.senderCallsign,
-            pcmBuffer: event.pcmBuffer,
-          });
-        },
-        onChatPacket: (event) => {
-          if (isCancelled) return;
-          if (event.channel !== channelRef.current) return;
-
-          setChatMessages((prev) => {
-            if (prev.some((m) => m.id === event.id)) return prev;
-            return [
-              ...prev.slice(-119),
-              {
-                id: event.id,
-                senderId: event.senderId,
-                callsign: event.callsign,
-                channel: event.channel,
-                text: event.text,
-                timestamp: event.timestamp,
-                isSelf: false,
-              },
-            ];
-          });
-
-          if (activeBottomModalRef.current !== 'chat') {
-            setUnreadChatCount((c) => c + 1);
-            setPopupChatAlert({
-              id: event.id,
-              callsign: event.callsign,
-              text: event.text,
-              channel: event.channel,
-              timestamp: event.timestamp,
-            });
-            if (popupChatTimerRef.current) {
-              window.clearTimeout(popupChatTimerRef.current);
-            }
-            popupChatTimerRef.current = window.setTimeout(() => {
-              setPopupChatAlert(null);
-              popupChatTimerRef.current = null;
-            }, 5200);
-          }
-          playTacticalTone('rx');
-        },
-      });
-
-      const handleLanOnline = () => {
-        if (!isCancelled) {
-          udpMeshService.sendHeartbeat();
-        }
-      };
-      const handleUdpBeforeUnload = () => {
+      const handleLanBeforeUnload = () => {
         if (isMinimizedModeRef.current || keepAliveEnabledRef.current) return;
-        udpMeshService.sendGracefulLeave();
+        void directGroupManager.stopHotspotLan();
       };
-      window.addEventListener('online', handleLanOnline);
-      window.addEventListener('beforeunload', handleUdpBeforeUnload);
+      window.addEventListener('beforeunload', handleLanBeforeUnload);
 
       return () => {
         isCancelled = true;
-        lastUdpElectionChannelRef.current = null;
-        window.removeEventListener('online', handleLanOnline);
-        window.removeEventListener('beforeunload', handleUdpBeforeUnload);
+        window.removeEventListener('beforeunload', handleLanBeforeUnload);
         rxSilenceTimers.forEach((t) => window.clearTimeout(t));
         rxSilenceTimers.clear();
         if (popupChatTimerRef.current) {
           window.clearTimeout(popupChatTimerRef.current);
           popupChatTimerRef.current = null;
         }
-        udpMeshService.sendGracefulLeave();
-        udpMeshService.stop();
         broadcastChannelRef.current?.close();
         setIsHotspotLanHubConnected(false);
       };
@@ -4452,7 +4301,7 @@ function App() {
   const effectiveDirectLocalIp =
     directGroupState.localIp || p2pStatus.localIp || '';
 
-  // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Wi-Fi)
+  // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Wi-Fi / Hotspot LAN)
   const isMasterDevice = electionStatus.role === 'MASTER' || role === 'MASTER';
   const permanentRoleLabel =
     connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
@@ -4463,6 +4312,12 @@ function App() {
         : effectiveDirectActive
         ? 'MENCARI REKAN...'
         : 'WIFI-DIRECT SIAP'
+      : connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT'
+      ? effectiveDirectActive && effectiveDirectRole === 'MASTER'
+        ? `HOTSPOT HOST (${effectiveDirectLocalIp || 'LAN'})`
+        : effectiveDirectActive
+        ? `LAN CLIENT (${effectiveDirectLocalIp || 'LAN'})`
+        : 'WIFI BERSAMA NONAKTIF'
       : electionStatus.role === 'PROBING'
       ? 'PROBING...'
       : isMasterDevice
@@ -5049,11 +4904,7 @@ function App() {
         setChatInput('');
       }
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-          directGroupManager.sendChat(channel, rawText, chatMsgId);
-        } else {
-          udpMeshService.sendChat(channel, rawText, chatMsgId);
-        }
+        directGroupManager.sendChat(channel, rawText, chatMsgId);
       }
       broadcastMeshPacket({
         type: 'CHAT_MSG',
@@ -5101,12 +4952,7 @@ function App() {
       if (!isConference) {
         broadcastMeshPacket({ type: 'PTT_START' });
         if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-          if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-            directGroupManager.sendControl(channelRef.current, 'PTT_START');
-          } else {
-            udpMeshService.sendControl(channelRef.current, 'PTT_START');
-            udpMeshService.sendHeartbeat();
-          }
+          directGroupManager.sendControl(channelRef.current, 'PTT_START');
         }
       }
 
@@ -5581,12 +5427,7 @@ function App() {
       playTacticalTone('end');
       broadcastMeshPacket({ type: 'PTT_STOP' });
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-          directGroupManager.sendControl(channelRef.current, 'PTT_STOP');
-        } else {
-          udpMeshService.sendControl(channelRef.current, 'PTT_STOP');
-          udpMeshService.sendHeartbeat();
-        }
+        directGroupManager.sendControl(channelRef.current, 'PTT_STOP');
       }
       if (pttStopRetryTimerRef.current) {
         window.clearTimeout(pttStopRetryTimerRef.current);
@@ -5596,11 +5437,7 @@ function App() {
         if (!isTransmittingRef.current && commModeRef.current !== 'CONFERENCE') {
           broadcastMeshPacket({ type: 'PTT_STOP' });
           if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-            if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-              directGroupManager.sendControl(channelRef.current, 'PTT_STOP');
-            } else {
-              udpMeshService.sendControl(channelRef.current, 'PTT_STOP');
-            }
+            directGroupManager.sendControl(channelRef.current, 'PTT_STOP');
           }
         }
       }, 80);
@@ -6929,13 +6766,15 @@ function App() {
   const activeChannelPeers = members.filter((m) => m.channel === channel);
   const isWifiDirectMode =
     connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT';
+  const isHotspotLanMode =
+    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT';
   const isP2pClientConnected =
     isWifiDirectMode &&
     ((effectiveDirectConnected && effectiveDirectRole === 'CLIENT') ||
       p2pStatus.statusMessage.toUpperCase().includes('CLIENT') ||
       directGroupState.statusMessage.toUpperCase().includes('CLIENT'));
   const hudPeers: TacticalMember[] = (() => {
-    if (!isWifiDirectMode) return activeChannelPeers;
+    if (!isWifiDirectMode && !isHotspotLanMode) return activeChannelPeers;
     const merged: TacticalMember[] = [...activeChannelPeers];
     for (const p of p2pPeers) {
       if (p.channel !== undefined && p.channel !== channel) continue;
@@ -6951,7 +6790,12 @@ function App() {
           callsign: p.callsign,
           ip: p.ip,
           role: p.role,
-          statusText: p.role === 'MASTER' ? 'HOST P2P' : 'TERHUBUNG • SIAP TX/RX',
+          statusText:
+            p.role === 'MASTER'
+              ? isHotspotLanMode
+                ? 'HOTSPOT HOST'
+                : 'HOST P2P'
+              : 'TERHUBUNG • SIAP TX/RX',
           isTargeted: true,
           isTalking: false,
           pingMs: 12,
@@ -6984,8 +6828,10 @@ function App() {
       : isP2pClientConnected
       ? 2
       : 1;
+  const hotspotLanTotalDevices = hudPeers.length > 0 ? hudPeers.length + 1 : 1;
   const wifiDirectReadyConnected =
     isWifiDirectMode && (hudPeers.length > 0 || isP2pClientConnected || effectiveDirectConnected);
+  const hotspotLanReadyConnected = isHotspotLanMode && hudPeers.length > 0;
   const targetedClientsCount = hudPeers.filter(
     (m) => talkAll || m.isTargeted
   ).length;
@@ -7803,6 +7649,9 @@ function App() {
         onToggleOfflineConnect={() => {
           void handleToggleOfflineConnect();
         }}
+        onToggleHotspotLanConnect={() => {
+          void handleToggleHotspotLanConnect();
+        }}
         onLeaveDirectGroup={() => {
           void handleLeaveDirectGroup();
         }}
@@ -8126,6 +7975,12 @@ function App() {
                       : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
                       ? 'bg-emerald-950/65 border-emerald-400/75 text-emerald-300'
                       : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
+                    : isHotspotLanMode
+                    ? effectiveDirectActive && effectiveDirectRole === 'MASTER'
+                      ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
+                      : effectiveDirectActive
+                      ? 'bg-emerald-950/65 border-emerald-400/75 text-emerald-300'
+                      : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
                     : electionStatus.role === 'MASTER'
                     ? 'bg-[#082c4d] border-[#00E5FF]/80 text-[#00E5FF]'
                     : electionStatus.role === 'CLIENT'
@@ -8141,6 +7996,12 @@ function App() {
                     : effectiveDirectActive
                     ? 'MENCARI REKAN...'
                     : 'WIFI-DIRECT SIAP'
+                  : isHotspotLanMode
+                  ? effectiveDirectActive && effectiveDirectRole === 'MASTER'
+                    ? `HOTSPOT HOST (${effectiveDirectLocalIp || 'LAN'})`
+                    : effectiveDirectActive
+                    ? `LAN CLIENT (${effectiveDirectLocalIp || 'LAN'})`
+                    : 'WIFI BERSAMA NONAKTIF'
                   : `NET ROLE: ${
                       electionStatus.role === 'MASTER'
                         ? 'MASTER (AUTO)'
@@ -8155,9 +8016,9 @@ function App() {
                   ? 'INTERNET'
                   : offlineTransportType === 'WIFI_DIRECT'
                   ? 'WIFI-DIRECT'
-                  : 'LAN AUTO'}{' '}
+                  : 'WIFI BERSAMA'}{' '}
                 (
-                {isWifiDirectMode
+                {isWifiDirectMode || isHotspotLanMode
                   ? effectiveDirectLocalIp || detectedLanIpRef.current || localIp
                   : detectedLanIpRef.current || localIp}
                 )
@@ -8354,14 +8215,16 @@ function App() {
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 shrink-0 ${
-                  wifiDirectReadyConnected && (hudPeers.length > 0 || isP2pClientConnected)
+                  (wifiDirectReadyConnected && (hudPeers.length > 0 || isP2pClientConnected)) ||
+                  hotspotLanReadyConnected
                     ? 'text-emerald-400'
                     : 'text-[#38BDF8]'
                 }`}
               />
               <span
                 className={`text-[11px] font-bold truncate ${
-                  isWifiDirectMode && (hudPeers.length > 0 || isP2pClientConnected)
+                  (isWifiDirectMode && (hudPeers.length > 0 || isP2pClientConnected)) ||
+                  hotspotLanReadyConnected
                     ? 'text-emerald-400'
                     : 'text-white'
                 }`}
@@ -8373,6 +8236,10 @@ function App() {
                     ? 'TERHUBUNG • MENUNGGU REKAN...'
                     : effectiveDirectActive
                     ? 'MENCARI REKAN...'
+                    : 'Mencari Anggota...'
+                  : isHotspotLanMode
+                  ? hudPeers.length > 0
+                    ? `TERHUBUNG (${hotspotLanTotalDevices} HP) • SIAP TX/RX`
                     : 'Mencari Anggota...'
                   : activeChannelPeers.length > 0
                   ? `${activeChannelPeers.length} Anggota Aktif`
@@ -9312,13 +9179,51 @@ function App() {
                   )}
 
                   {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT' && (
-                    <div className="p-3 rounded-xl bg-[#03192e] border border-[#00E5FF]/60 space-y-2">
-                      <p className="text-sky-100 leading-snug">
-                        Pastikan semua HP tersambung ke jaringan Wi-Fi atau Hotspot yang sama. Tidak perlu tombol tambahan.
+                    <div className="p-3 rounded-xl bg-[#03192e] border border-[#00E5FF]/60 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-extrabold text-[#00E5FF]">
+                          WI-FI BERSAMA • HOTSPOT / LAN (PORT {DIRECT_GROUP_PORT})
+                        </span>
+                        <span className="font-telemetry text-[10px] font-bold text-sky-200">
+                          CH {String(channel).padStart(2, '0')}
+                        </span>
+                      </div>
+
+                      <p className="text-sky-100 leading-snug break-words">
+                        Pastikan semua HP tersambung ke Wi-Fi atau Hotspot yang sama tanpa internet. Tidak perlu IP manual atau pilih Host/Client.
                       </p>
-                      <div className="flex items-center gap-2 text-xs font-extrabold text-[#00E5FF]">
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>Terhubung • Siap Bicara</span>
+
+                      <button
+                        type="button"
+                        onClick={handleToggleHotspotLanConnect}
+                        className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
+                          directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                            ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
+                            : 'cyan-btn-glow text-[#02182b]'
+                        }`}
+                      >
+                        <Wifi className="w-4 h-4 shrink-0" />
+                        <span>
+                          {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                            ? 'NONAKTIFKAN'
+                            : 'AKTIFKAN MODE HOTSPOT / LAN'}
+                        </span>
+                      </button>
+
+                      <div className="px-3 py-2.5 rounded-lg bg-[#0d2a56] border border-[#00E5FF] space-y-1">
+                        <div className="flex items-start gap-2 text-xs font-extrabold text-[#00E5FF]">
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span className="leading-snug break-words">
+                            {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                              ? hudPeers.length > 0
+                                ? `TERHUBUNG (${hotspotLanTotalDevices} HP) • SIAP TX/RX`
+                                : directGroupState.statusMessage
+                              : 'Mode Hotspot / LAN siap diaktifkan'}
+                          </span>
+                        </div>
+                        <div className="font-telemetry text-[10px] text-sky-200/85 leading-snug break-words">
+                          IP Lokal: {effectiveDirectLocalIp || 'Deteksi otomatis saat aktif'} • Rekan: {hudPeers.length} HP • AES-256-GCM
+                        </div>
                       </div>
                     </div>
                   )}

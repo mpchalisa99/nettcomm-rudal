@@ -34,6 +34,7 @@ interface TacticalAuthScreenProps {
   directGroupActionMode: 'MASTER' | 'CLIENT' | null;
   directGroupQrDataUrl: string;
   onToggleOfflineConnect: () => void;
+  onToggleHotspotLanConnect: () => void;
   onLeaveDirectGroup: () => void;
   setupRole?: NetworkRole;
   onChangeSetupRole?: (role: NetworkRole) => void;
@@ -73,6 +74,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   directGroupActionMode,
   directGroupQrDataUrl,
   onToggleOfflineConnect,
+  onToggleHotspotLanConnect,
   onLeaveDirectGroup,
   isPasscodeAuthenticated,
   passcodeInput,
@@ -351,13 +353,35 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
             )}
 
             {selectedNetworkKey === 'WIFI_BERSAMA' && (
-              <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-1.5">
-                <p className="text-[11.5px] text-sky-100 leading-snug">
-                  Pastikan semua HP tersambung ke Wi-Fi atau Hotspot yang sama. Pemilihan Master &amp; Failover berjalan otomatis.
+              <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-2.5">
+                <p className="text-[11.5px] text-sky-100 leading-snug break-words">
+                  Sambungkan semua HP ke Wi-Fi atau Hotspot yang sama tanpa internet, lalu aktifkan di bawah.
                 </p>
-                <div className="flex items-center gap-2 text-xs font-extrabold text-[#00E5FF]">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>Terhubung • Auto-Master Siap (AES-256-GCM)</span>
+
+                <button
+                  type="button"
+                  onClick={onToggleHotspotLanConnect}
+                  className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
+                    directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                      ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
+                      : 'cyan-btn-glow text-[#02182b]'
+                  }`}
+                >
+                  <Wifi className="w-4 h-4 shrink-0" />
+                  <span>
+                    {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                      ? 'NONAKTIFKAN'
+                      : 'AKTIFKAN MODE HOTSPOT / LAN'}
+                  </span>
+                </button>
+
+                <div className="px-2.5 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF]/70 flex items-start gap-2 text-[11px]">
+                  <CheckCircle2 className="w-4 h-4 text-[#00E5FF] shrink-0 mt-0.5" />
+                  <span className="text-white font-bold leading-snug break-words">
+                    {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
+                      ? directGroupState.statusMessage
+                      : 'Siap Wi-Fi Bersama / Hotspot LAN (AES-256-GCM)'}
+                  </span>
                 </div>
               </div>
             )}

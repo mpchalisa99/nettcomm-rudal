@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.location.LocationManager;
+import android.net.DhcpInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WpsInfo;
 import android.net.wifi.p2p.WifiP2pConfig;
@@ -34,11 +35,15 @@ import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -76,6 +81,7 @@ public class DirectGroupPlugin extends Plugin {
     private static final int MAX_UDP_PACKET_BYTES = 8192;
     private static final long CLIENT_IP_TTL_MS = 30000L;
     private static final long PEER_TTL_MS = 8000L;
+    private static final long LAN_PEER_TTL_MS = 5000L;
     private static final long AUTO_SCAN_WINDOW_MS = 5000L;
 
     private static class PeerInfo {
@@ -119,6 +125,18 @@ public class DirectGroupPlugin extends Plugin {
     private volatile String targetChannelName = "12";
     private volatile String myStationId = Build.MODEL != null ? Build.MODEL : "UNIT-P2P";
     private volatile String statusMessage = "Siap Wi-Fi Direct P2P";
+
+    // Mode Wi-Fi Bersama / Hotspot / LAN (tanpa Wi-Fi Direct P2P)
+    private volatile boolean lanModeActive = false;
+    private volatile boolean isLanHotspotHost = false;
+    private volatile String lanLocalIp = "";
+    private volatile String lanBroadcastIp = "";
+    private volatile String lanGatewayIp = "";
+    private final List<String> lanBroadcastTargets = Collections.synchronizedList(new ArrayList<String>());
+    private final Object echoDedupLock = new Object();
+    private final long[] recentEchoHashes = new long[32];
+    private final long[] recentEchoTimes = new long[32];
+    private int recentEchoCursor = 0;
 
     private volatile int scanGeneration = 0;
     private Runnable scanTimeoutRunnable = null;
@@ -227,8 +245,81 @@ public class DirectGroupPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void startHotspotLan(final PluginCall call) {
+        try {
+            updateSessionMetadata(call);
+            cancelPendingScanTimeout();
+            ++scanGeneration;
+
+            lanModeActive = true;
+            isScanning = false;
+            hasDiscoveredPeers = false;
+            connectAttemptedAddress = "";
+            knownClientIps.clear();
+            knownPeersMap.clear();
+            discoveredPeers.clear();
+
+            refreshSelfIps(true);
+            detectLanNetworkInfo();
+
+            isConnected = true;
+            isGroupOwner = isLanHotspotHost;
+            currentRole = isLanHotspotHost ? "MASTER" : "CLIENT";
+            groupOwnerAddress = !lanGatewayIp.isEmpty() ? lanGatewayIp : (!lanLocalIp.isEmpty() ? lanLocalIp : "192.168.43.1");
+            statusMessage = lanLocalIp.isEmpty()
+                ? "Hotspot / LAN aktif — mencari jaringan Wi-Fi lokal..."
+                : "Hotspot / LAN aktif (" + lanLocalIp + ") — menunggu rekan...";
+
+            startUdpTransportAsync();
+            sendBeaconBurstAsync();
+            emitPeerRosterUpdate();
+            emitStateChanged("LAN_STARTED");
+
+            JSObject res = buildStateObject("LAN_STARTED");
+            res.put("success", true);
+            call.resolve(res);
+        } catch (Exception e) {
+            resolveFailure(call, safeExceptionMessage(e, "Gagal mengaktifkan mode Hotspot / LAN."));
+        }
+    }
+
+    @PluginMethod
+    public void stopHotspotLan(final PluginCall call) {
+        try {
+            lanModeActive = false;
+            isLanHotspotHost = false;
+            lanLocalIp = "";
+            lanBroadcastIp = "";
+            lanGatewayIp = "";
+            lanBroadcastTargets.clear();
+
+            currentRole = "IDLE";
+            isScanning = false;
+            isConnected = false;
+            isGroupOwner = false;
+            knownClientIps.clear();
+            knownPeersMap.clear();
+            statusMessage = "Mode Hotspot / LAN nonaktif";
+
+            stopUdpTransportAsync();
+            emitPeerRosterUpdate();
+            emitStateChanged("LAN_STOPPED");
+
+            JSObject res = buildStateObject("LAN_STOPPED");
+            res.put("success", true);
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = new JSObject();
+            res.put("success", true);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
     public void autoConnectOffline(final PluginCall call) {
         try {
+            lanModeActive = false;
+            isLanHotspotHost = false;
             if (!hasDirectRuntimePermissions()) {
                 requestAllPermissions(call, "permissionsCallback");
                 return;
@@ -242,6 +333,8 @@ public class DirectGroupPlugin extends Plugin {
     @PluginMethod
     public void createMasterGroup(final PluginCall call) {
         try {
+            lanModeActive = false;
+            isLanHotspotHost = false;
             if (!hasDirectRuntimePermissions()) {
                 requestAllPermissions(call, "permissionsCallback");
                 return;
@@ -255,6 +348,8 @@ public class DirectGroupPlugin extends Plugin {
     @PluginMethod
     public void joinMasterGroup(final PluginCall call) {
         try {
+            lanModeActive = false;
+            isLanHotspotHost = false;
             if (!hasDirectRuntimePermissions()) {
                 requestAllPermissions(call, "permissionsCallback");
                 return;
@@ -644,6 +739,12 @@ public class DirectGroupPlugin extends Plugin {
         try {
             cancelPendingScanTimeout();
             ++scanGeneration;
+            lanModeActive = false;
+            isLanHotspotHost = false;
+            lanLocalIp = "";
+            lanBroadcastIp = "";
+            lanGatewayIp = "";
+            lanBroadcastTargets.clear();
             currentRole = "IDLE";
             isScanning = false;
             isConnected = false;
@@ -1193,11 +1294,248 @@ public class DirectGroupPlugin extends Plugin {
         }
     }
 
+    private boolean isCellularOrP2pInterface(String ifaceName) {
+        if (ifaceName == null) return false;
+        String lower = ifaceName.toLowerCase(Locale.ROOT);
+        return lower.startsWith("p2p")
+            || lower.startsWith("rmnet")
+            || lower.startsWith("ccmni")
+            || lower.startsWith("tun")
+            || lower.startsWith("ppp")
+            || lower.startsWith("dummy")
+            || lower.startsWith("lo");
+    }
+
+    private boolean isLikelyHotspotInterface(String ifaceName) {
+        if (ifaceName == null) return false;
+        String lower = ifaceName.toLowerCase(Locale.ROOT);
+        return lower.startsWith("ap")
+            || lower.contains("softap")
+            || lower.contains("swlan")
+            || lower.contains("tether")
+            || lower.equals("wlan1")
+            || lower.equals("wlan2");
+    }
+
+    private boolean isPrivateLanIpv4(String ip) {
+        if (ip == null) return false;
+        if (ip.startsWith("192.168.") && !ip.startsWith("192.168.49.")) return true;
+        if (ip.startsWith("10.")) return true;
+        if (ip.startsWith("172.")) {
+            String[] parts = ip.split("\\.");
+            if (parts.length >= 2) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    private String computeBroadcastAddress(InetAddress addr, short prefixLen) {
+        try {
+            byte[] raw = addr.getAddress();
+            if (raw.length != 4) return "";
+            int prefix = prefixLen > 0 && prefixLen < 32 ? prefixLen : 24;
+            int ipInt = ((raw[0] & 0xFF) << 24)
+                | ((raw[1] & 0xFF) << 16)
+                | ((raw[2] & 0xFF) << 8)
+                | (raw[3] & 0xFF);
+            int mask = prefix == 0 ? 0 : (0xFFFFFFFF << (32 - prefix));
+            int bcast = ipInt | (~mask);
+            return ((bcast >>> 24) & 0xFF) + "."
+                + ((bcast >>> 16) & 0xFF) + "."
+                + ((bcast >>> 8) & 0xFF) + "."
+                + (bcast & 0xFF);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String intToIpv4LittleEndian(int ip) {
+        if (ip == 0) return "";
+        return (ip & 0xFF) + "."
+            + ((ip >> 8) & 0xFF) + "."
+            + ((ip >> 16) & 0xFF) + "."
+            + ((ip >> 24) & 0xFF);
+    }
+
+    private void detectLanNetworkInfo() {
+        String bestLocal = "";
+        String bestBroadcast = "";
+        String bestIface = "";
+        boolean detectedApHost = false;
+        List<String> discoveredBroadcasts = new ArrayList<>();
+
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                String ifaceName = iface.getName() != null ? iface.getName() : "";
+                if (isCellularOrP2pInterface(ifaceName)) continue;
+
+                boolean apIface = isLikelyHotspotInterface(ifaceName);
+                for (InterfaceAddress ia : iface.getInterfaceAddresses()) {
+                    InetAddress addr = ia.getAddress();
+                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) {
+                        continue;
+                    }
+                    String host = addr.getHostAddress();
+                    if (host == null) continue;
+                    host = host.trim();
+                    if (!isPrivateLanIpv4(host)) continue;
+
+                    String bcast = "";
+                    if (ia.getBroadcast() != null && ia.getBroadcast().getHostAddress() != null) {
+                        bcast = ia.getBroadcast().getHostAddress().trim();
+                    }
+                    if (bcast.isEmpty() || "0.0.0.0".equals(bcast)) {
+                        bcast = computeBroadcastAddress(addr, ia.getNetworkPrefixLength());
+                    }
+                    if (!bcast.isEmpty() && !discoveredBroadcasts.contains(bcast)) {
+                        discoveredBroadcasts.add(bcast);
+                    }
+
+                    boolean preferThis = bestLocal.isEmpty()
+                        || apIface
+                        || (host.startsWith("192.168.") && !bestLocal.startsWith("192.168."))
+                        || (host.endsWith(".1") && !bestLocal.endsWith(".1"));
+                    if (preferThis) {
+                        bestLocal = host;
+                        bestBroadcast = bcast;
+                        bestIface = ifaceName;
+                        if (apIface) {
+                            detectedApHost = true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        String dhcpGateway = "";
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                WifiManager wm = (WifiManager) appCtx.getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    DhcpInfo dhcp = wm.getDhcpInfo();
+                    if (dhcp != null && dhcp.gateway != 0) {
+                        String gw = intToIpv4LittleEndian(dhcp.gateway);
+                        if (isPrivateLanIpv4(gw)) {
+                            dhcpGateway = gw;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (!bestLocal.isEmpty() && bestLocal.endsWith(".1") && (dhcpGateway.isEmpty() || dhcpGateway.equals(bestLocal))) {
+            detectedApHost = true;
+        }
+        if (isLikelyHotspotInterface(bestIface)) {
+            detectedApHost = true;
+        }
+
+        if (bestBroadcast.isEmpty() && !bestLocal.isEmpty()) {
+            int lastDot = bestLocal.lastIndexOf('.');
+            if (lastDot > 0) {
+                bestBroadcast = bestLocal.substring(0, lastDot) + ".255";
+                if (!discoveredBroadcasts.contains(bestBroadcast)) {
+                    discoveredBroadcasts.add(bestBroadcast);
+                }
+            }
+        }
+        if (!discoveredBroadcasts.contains(GLOBAL_BROADCAST_IP)) {
+            discoveredBroadcasts.add(GLOBAL_BROADCAST_IP);
+        }
+
+        String resolvedGateway = "";
+        if (detectedApHost) {
+            resolvedGateway = bestLocal;
+        } else if (!dhcpGateway.isEmpty() && !dhcpGateway.equals(bestLocal)) {
+            resolvedGateway = dhcpGateway;
+        } else if (!bestLocal.isEmpty()) {
+            int lastDot = bestLocal.lastIndexOf('.');
+            if (lastDot > 0) {
+                String dotOne = bestLocal.substring(0, lastDot) + ".1";
+                if (!dotOne.equals(bestLocal)) {
+                    resolvedGateway = dotOne;
+                }
+            }
+        }
+
+        lanLocalIp = bestLocal;
+        lanBroadcastIp = bestBroadcast;
+        lanGatewayIp = resolvedGateway;
+        isLanHotspotHost = detectedApHost;
+        synchronized (lanBroadcastTargets) {
+            lanBroadcastTargets.clear();
+            lanBroadcastTargets.addAll(discoveredBroadcasts);
+        }
+    }
+
+    private boolean isDuplicateLanEcho(byte[] payload, String senderIp) {
+        long h = 1469598103934665603L;
+        if (senderIp != null) {
+            for (int i = 0; i < senderIp.length(); i++) {
+                h ^= senderIp.charAt(i);
+                h *= 1099511628211L;
+            }
+        }
+        int step = Math.max(1, payload.length / 32);
+        for (int i = 0; i < payload.length; i += step) {
+            h ^= (payload[i] & 0xFFL);
+            h *= 1099511628211L;
+        }
+        h ^= payload.length;
+
+        long now = System.currentTimeMillis();
+        synchronized (echoDedupLock) {
+            for (int i = 0; i < recentEchoHashes.length; i++) {
+                if (recentEchoHashes[i] == h && (now - recentEchoTimes[i]) < 120L) {
+                    return true;
+                }
+            }
+            recentEchoHashes[recentEchoCursor] = h;
+            recentEchoTimes[recentEchoCursor] = now;
+            recentEchoCursor = (recentEchoCursor + 1) % recentEchoHashes.length;
+            return false;
+        }
+    }
+
     private void sendSinglePresenceBeacon() {
         DatagramSocket sock = udpSocket;
         if (sock == null || sock.isClosed() || !udpRunning.get()) return;
 
         refreshSelfIps(false);
+        if (lanModeActive) {
+            detectLanNetworkInfo();
+            isGroupOwner = isLanHotspotHost;
+            currentRole = isLanHotspotHost ? "MASTER" : "CLIENT";
+            if (!lanGatewayIp.isEmpty()) {
+                groupOwnerAddress = lanGatewayIp;
+            } else if (!lanLocalIp.isEmpty()) {
+                groupOwnerAddress = lanLocalIp;
+            }
+
+            String ipField = !lanLocalIp.isEmpty() ? lanLocalIp : "0.0.0.0";
+            String lanHello = "DUALCOMM_LAN|" + sanitizeField(myStationId) + "|" + ipField + "|" + normalizeChannelValue(targetChannelName);
+            byte[] payload = lanHello.getBytes(StandardCharsets.UTF_8);
+
+            sendLanBroadcastAndGateway(sock, payload);
+            if (isLanHotspotHost) {
+                sendRosterUnicastToAllClients(sock, null);
+                relayToKnownClients(sock, payload, null);
+            }
+            return;
+        }
+
         String detectedP2p = findP2pLocalIp();
         if (detectedP2p != null && !detectedP2p.isEmpty()) {
             localP2pIp = detectedP2p;
@@ -1211,6 +1549,31 @@ public class DirectGroupPlugin extends Plugin {
         String helloStr = "DUALCOMM_HELLO|" + sanitizeField(myStationId) + "|" + normalizeChannelValue(targetChannelName);
         byte[] payload = helloStr.getBytes(StandardCharsets.UTF_8);
         sendUnicastToHost(sock, payload);
+    }
+
+    private void sendLanBroadcastAndGateway(DatagramSocket sock, byte[] payload) {
+        List<String> targets;
+        synchronized (lanBroadcastTargets) {
+            targets = new ArrayList<>(lanBroadcastTargets);
+        }
+        if (!targets.contains(GLOBAL_BROADCAST_IP)) {
+            targets.add(GLOBAL_BROADCAST_IP);
+        }
+        for (String targetIp : targets) {
+            if (targetIp == null || targetIp.trim().isEmpty()) continue;
+            try {
+                InetAddress addr = InetAddress.getByName(targetIp.trim());
+                sock.send(new DatagramPacket(payload, payload.length, addr, DIRECT_GROUP_PORT));
+            } catch (Exception ignored) {
+            }
+        }
+        if (!isLanHotspotHost && lanGatewayIp != null && !lanGatewayIp.isEmpty() && !cachedSelfIps.contains(lanGatewayIp)) {
+            try {
+                InetAddress gwAddr = InetAddress.getByName(lanGatewayIp);
+                sock.send(new DatagramPacket(payload, payload.length, gwAddr, DIRECT_GROUP_PORT));
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void sendUnicastToHost(DatagramSocket sock, byte[] payload) {
@@ -1235,6 +1598,11 @@ public class DirectGroupPlugin extends Plugin {
     }
 
     private void sendUdpTargets(DatagramSocket sock, byte[] payload) {
+        if (lanModeActive) {
+            sendLanBroadcastAndGateway(sock, payload);
+            relayToKnownClients(sock, payload, null);
+            return;
+        }
         if (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp)) {
             relayToKnownClients(sock, payload, null);
         } else {
@@ -1245,9 +1613,14 @@ public class DirectGroupPlugin extends Plugin {
     private String buildRosterJsonString() {
         JSONArray arr = new JSONArray();
         try {
-            String hostIp = (groupOwnerAddress != null && !groupOwnerAddress.trim().isEmpty() && !"0.0.0.0".equals(groupOwnerAddress.trim()))
-                ? groupOwnerAddress.trim()
-                : DEFAULT_GROUP_OWNER_IP;
+            String hostIp;
+            if (lanModeActive) {
+                hostIp = !lanLocalIp.isEmpty() ? lanLocalIp : (!lanGatewayIp.isEmpty() ? lanGatewayIp : "192.168.43.1");
+            } else {
+                hostIp = (groupOwnerAddress != null && !groupOwnerAddress.trim().isEmpty() && !"0.0.0.0".equals(groupOwnerAddress.trim()))
+                    ? groupOwnerAddress.trim()
+                    : DEFAULT_GROUP_OWNER_IP;
+            }
             JSONObject hostObj = new JSONObject();
             hostObj.put("ip", hostIp);
             hostObj.put("stationId", sanitizeField(myStationId));
@@ -1257,8 +1630,9 @@ public class DirectGroupPlugin extends Plugin {
             arr.put(hostObj);
 
             long now = System.currentTimeMillis();
+            long ttl = lanModeActive ? LAN_PEER_TTL_MS : PEER_TTL_MS;
             for (PeerInfo info : knownPeersMap.values()) {
-                if (now - info.lastSeenMs > PEER_TTL_MS) continue;
+                if (now - info.lastSeenMs > ttl) continue;
                 if (hostIp.equals(info.ip)) continue;
                 JSONObject cObj = new JSONObject();
                 cObj.put("ip", info.ip);
@@ -1329,18 +1703,27 @@ public class DirectGroupPlugin extends Plugin {
                     sendSinglePresenceBeacon();
 
                     long now = System.currentTimeMillis();
+                    long ttl = lanModeActive ? LAN_PEER_TTL_MS : PEER_TTL_MS;
                     boolean rosterChanged = false;
                     for (Map.Entry<String, PeerInfo> entry : knownPeersMap.entrySet()) {
-                        if (now - entry.getValue().lastSeenMs > PEER_TTL_MS) {
+                        if (now - entry.getValue().lastSeenMs > ttl) {
                             knownPeersMap.remove(entry.getKey());
                             rosterChanged = true;
                         }
                     }
                     if (rosterChanged) {
                         if (isConnected) {
-                            statusMessage = knownPeersMap.isEmpty()
-                                ? "TERHUBUNG • MENUNGGU REKAN..."
-                                : "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
+                            if (lanModeActive) {
+                                statusMessage = knownPeersMap.isEmpty()
+                                    ? (lanLocalIp.isEmpty()
+                                        ? "Hotspot / LAN aktif — mencari jaringan Wi-Fi lokal..."
+                                        : "Hotspot / LAN aktif (" + lanLocalIp + ") — menunggu rekan...")
+                                    : "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
+                            } else {
+                                statusMessage = knownPeersMap.isEmpty()
+                                    ? "TERHUBUNG • MENUNGGU REKAN..."
+                                    : "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
+                            }
                         }
                         emitPeerRosterUpdate();
                         emitStateChanged("ROSTER_UPDATED");
@@ -1414,8 +1797,48 @@ public class DirectGroupPlugin extends Plugin {
                 if (looksLikeDualcommControl) {
                     String str = new String(payload, StandardCharsets.UTF_8);
 
+                    // 0. MODE WI-FI BERSAMA / HOTSPOT LAN: "DUALCOMM_LAN|<stationId>|<localIp>|<channel>"
+                    if (str.startsWith("DUALCOMM_LAN|")) {
+                        if (!lanModeActive) continue;
+                        String[] parts = str.split("\\|");
+                        String reportedIp = parts.length >= 3 ? parts[2].trim() : "";
+                        String peerKeyIp = (!reportedIp.isEmpty() && !"0.0.0.0".equals(reportedIp) && !cachedSelfIps.contains(reportedIp))
+                            ? reportedIp
+                            : clientIp;
+                        if (peerKeyIp.isEmpty() || cachedSelfIps.contains(peerKeyIp)) {
+                            continue;
+                        }
+                        String fallbackName = "UNIT-" + peerKeyIp.substring(Math.max(0, peerKeyIp.lastIndexOf('.') + 1));
+                        String stationId = parts.length >= 2 && !parts[1].trim().isEmpty()
+                            ? sanitizeField(parts[1])
+                            : fallbackName;
+                        String peerCh = parts.length >= 4 ? normalizeChannelValue(parts[3]) : "";
+                        if (!peerCh.isEmpty() && !targetChannelName.isEmpty() && !peerCh.equals(targetChannelName)) {
+                            continue;
+                        }
+
+                        long now = System.currentTimeMillis();
+                        knownClientIps.put(clientIp, now);
+                        knownClientIps.put(peerKeyIp, now);
+                        knownPeersMap.put(peerKeyIp, new PeerInfo(peerKeyIp, stationId, peerCh.isEmpty() ? normalizeChannelValue(targetChannelName) : peerCh, now));
+                        isConnected = true;
+                        statusMessage = "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
+
+                        if (isLanHotspotHost) {
+                            sendRosterUnicastToAllClients(sock, clientIp);
+                            if (!isDuplicateLanEcho(payload, clientIp)) {
+                                relayToKnownClients(sock, payload, clientIp);
+                            }
+                        }
+
+                        emitPeerRosterUpdate();
+                        emitStateChanged("PEER_UPDATED");
+                        continue;
+                    }
+
                     // 1. CLIENT -> HOST: "DUALCOMM_HELLO|<stationId>|<channel>" atau "DUALCOMM_PEER|..."
                     if (str.startsWith("DUALCOMM_HELLO|") || str.startsWith("DUALCOMM_PEER|")) {
+                        if (lanModeActive) continue;
                         String[] parts = str.split("\\|");
                         String fallbackName = "UNIT-" + clientIp.substring(Math.max(0, clientIp.lastIndexOf('.') + 1));
                         String stationId = parts.length >= 2 && !parts[1].trim().isEmpty()
@@ -1479,7 +1902,8 @@ public class DirectGroupPlugin extends Plugin {
                                 JSONObject obj = arr.optJSONObject(i);
                                 if (obj == null) continue;
                                 String peerIp = obj.optString("ip", "").trim();
-                                if (peerIp.isEmpty() || cachedSelfIps.contains(peerIp) || peerIp.equals(localP2pIp)) {
+                                String selfIpCheck = lanModeActive ? lanLocalIp : localP2pIp;
+                                if (peerIp.isEmpty() || cachedSelfIps.contains(peerIp) || peerIp.equals(selfIpCheck)) {
                                     continue;
                                 }
                                 String peerCh = normalizeChannelValue(obj.optString("channel", myChNorm));
@@ -1490,8 +1914,12 @@ public class DirectGroupPlugin extends Plugin {
                                 String peerRole = obj.optString("role", "CLIENT");
                                 if ("MASTER".equalsIgnoreCase(peerRole)) {
                                     groupOwnerAddress = peerIp;
+                                    if (lanModeActive) {
+                                        lanGatewayIp = peerIp;
+                                    }
                                 }
                                 knownPeersMap.put(peerIp, new PeerInfo(peerIp, peerStation, peerCh, now));
+                                knownClientIps.put(peerIp, now);
                                 activeRemoteIps.add(peerIp);
                             }
 
@@ -1504,17 +1932,23 @@ public class DirectGroupPlugin extends Plugin {
                                 }
                             }
 
-                            if (!isConnected) {
-                                isConnected = true;
-                                isScanning = false;
-                                if ("SCANNING".equals(currentRole) || "IDLE".equals(currentRole)) {
-                                    isGroupOwner = false;
-                                    currentRole = "CLIENT";
-                                    String selfP2p = findP2pLocalIp();
-                                    if (selfP2p != null) localP2pIp = selfP2p;
+                            if (!lanModeActive) {
+                                if (!isConnected) {
+                                    isConnected = true;
+                                    isScanning = false;
+                                    if ("SCANNING".equals(currentRole) || "IDLE".equals(currentRole)) {
+                                        isGroupOwner = false;
+                                        currentRole = "CLIENT";
+                                        String selfP2p = findP2pLocalIp();
+                                        if (selfP2p != null) localP2pIp = selfP2p;
+                                    }
                                 }
+                                groupOwnerAddress = clientIp;
+                            } else if (!isLanHotspotHost) {
+                                lanGatewayIp = clientIp;
+                                groupOwnerAddress = clientIp;
                             }
-                            groupOwnerAddress = clientIp;
+
                             statusMessage = knownPeersMap.isEmpty()
                                 ? "TERHUBUNG • MENUNGGU REKAN..."
                                 : "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
@@ -1528,7 +1962,10 @@ public class DirectGroupPlugin extends Plugin {
                 }
 
                 // 3. HOST menerima paket audio/enkripsi dari clientIp -> catat clientIp, balas roster jika baru/berkala, dan relay unicast
-                if (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp)) {
+                boolean shouldActAsRelayHost = lanModeActive
+                    ? isLanHotspotHost
+                    : (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
+                if (shouldActAsRelayHost) {
                     long now = System.currentTimeMillis();
                     boolean isNewClient = !knownClientIps.containsKey(clientIp) || !knownPeersMap.containsKey(clientIp);
                     knownClientIps.put(clientIp, now);
@@ -1548,7 +1985,16 @@ public class DirectGroupPlugin extends Plugin {
                         lastRosterSyncOnDataMs = now;
                         sendRosterUnicastToClient(sock, clientIp);
                     }
-                    relayToKnownClients(sock, payload, clientIp);
+                    if (!lanModeActive || !isDuplicateLanEcho(payload, clientIp)) {
+                        relayToKnownClients(sock, payload, clientIp);
+                    }
+                } else if (lanModeActive) {
+                    long now = System.currentTimeMillis();
+                    knownClientIps.put(clientIp, now);
+                    PeerInfo existing = knownPeersMap.get(clientIp);
+                    if (existing != null) {
+                        knownPeersMap.put(clientIp, new PeerInfo(existing.ip, existing.stationId, existing.channel, now));
+                    }
                 }
 
                 JSObject rxData = new JSObject();
@@ -1564,10 +2010,11 @@ public class DirectGroupPlugin extends Plugin {
     private void relayToKnownClients(DatagramSocket sock, byte[] payload, String excludeIp) {
         if (knownClientIps.isEmpty()) return;
         long now = System.currentTimeMillis();
+        long ttl = lanModeActive ? LAN_PEER_TTL_MS : CLIENT_IP_TTL_MS;
         for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
             String clientIp = entry.getKey();
             Long seenAt = entry.getValue();
-            if (seenAt == null || now - seenAt > CLIENT_IP_TTL_MS) {
+            if (seenAt == null || now - seenAt > ttl) {
                 knownClientIps.remove(clientIp);
                 continue;
             }
@@ -1589,13 +2036,14 @@ public class DirectGroupPlugin extends Plugin {
         try {
             JSArray peerArray = new JSArray();
             int count = 1;
+            String hostIpCheck = lanModeActive ? lanGatewayIp : DEFAULT_GROUP_OWNER_IP;
             for (PeerInfo info : knownPeersMap.values()) {
                 JSObject p = new JSObject();
                 p.put("ip", info.ip);
                 p.put("stationId", info.stationId);
                 p.put("callsign", info.stationId);
                 p.put("channel", info.channel);
-                p.put("role", DEFAULT_GROUP_OWNER_IP.equals(info.ip) ? "MASTER" : "CLIENT");
+                p.put("role", (hostIpCheck != null && !hostIpCheck.isEmpty() && hostIpCheck.equals(info.ip)) ? "MASTER" : "CLIENT");
                 peerArray.put(p);
                 count++;
             }
@@ -1605,6 +2053,7 @@ public class DirectGroupPlugin extends Plugin {
             data.put("totalDevices", count);
             data.put("isConnected", isConnected);
             data.put("role", currentRole);
+            data.put("transportMode", lanModeActive ? "HOTSPOT_LAN" : "WIFI_DIRECT");
             data.put("statusMessage", statusMessage);
             notifyListeners("onPeerUpdated", data);
         } catch (Exception ignored) {
@@ -1704,15 +2153,25 @@ public class DirectGroupPlugin extends Plugin {
 
     private JSObject buildStateObject(String eventName) {
         JSObject obj = new JSObject();
-        obj.put("active", isConnected || isScanning || "MASTER".equals(currentRole) || "CLIENT".equals(currentRole) || "SCANNING".equals(currentRole));
+        boolean isActive = lanModeActive || isConnected || isScanning || "MASTER".equals(currentRole) || "CLIENT".equals(currentRole) || "SCANNING".equals(currentRole);
+        String resolvedLocalIp = lanModeActive
+            ? (lanLocalIp != null ? lanLocalIp : "")
+            : ((localP2pIp != null && !localP2pIp.isEmpty()) ? localP2pIp : (isGroupOwner ? groupOwnerAddress : ""));
+        String resolvedGoIp = lanModeActive
+            ? ((lanGatewayIp != null && !lanGatewayIp.isEmpty()) ? lanGatewayIp : resolvedLocalIp)
+            : groupOwnerAddress;
+
+        obj.put("active", isActive);
+        obj.put("transportMode", lanModeActive ? "HOTSPOT_LAN" : (isActive ? "WIFI_DIRECT" : "NONE"));
         obj.put("role", currentRole);
         obj.put("p2pRole", isConnected ? (isGroupOwner ? "HOST" : "CLIENT") : currentRole);
         obj.put("isConnected", isConnected);
         obj.put("isGroupOwner", isGroupOwner);
         obj.put("hasDiscoveredPeers", hasDiscoveredPeers);
-        obj.put("groupOwnerAddress", groupOwnerAddress);
-        obj.put("ip", groupOwnerAddress);
-        obj.put("localIp", (localP2pIp != null && !localP2pIp.isEmpty()) ? localP2pIp : (isGroupOwner ? groupOwnerAddress : ""));
+        obj.put("groupOwnerAddress", resolvedGoIp);
+        obj.put("ip", resolvedGoIp);
+        obj.put("localIp", resolvedLocalIp);
+        obj.put("broadcastIp", lanModeActive ? lanBroadcastIp : P2P_SUBNET_BROADCAST_IP);
         obj.put("port", DIRECT_GROUP_PORT);
         obj.put("isScanning", isScanning);
         obj.put("peerCount", knownPeersMap.size());

@@ -74,6 +74,7 @@ function decodeMulawToPcm16Buffer(mulawBytes: Uint8Array): ArrayBuffer {
 }
 
 export type DirectGroupModeRole = 'IDLE' | 'MASTER' | 'CLIENT';
+export type DirectGroupTransportMode = 'NONE' | 'WIFI_DIRECT' | 'HOTSPOT_LAN';
 
 export interface DirectGroupRosterMember {
   id: string;
@@ -90,6 +91,7 @@ export interface DirectGroupRosterMember {
 
 export interface DirectGroupStateSnapshot {
   active: boolean;
+  transportMode: DirectGroupTransportMode;
   role: DirectGroupModeRole;
   isConnecting: boolean;
   isConnected: boolean;
@@ -166,6 +168,12 @@ interface NativeDirectGroupPlugin {
     passcode: string;
     stationId?: string;
   }) => Promise<Record<string, unknown>>;
+  startHotspotLan?: (options: {
+    channelName: string;
+    passcode: string;
+    stationId?: string;
+  }) => Promise<Record<string, unknown>>;
+  stopHotspotLan?: () => Promise<Record<string, unknown>>;
   createMasterGroup?: (options: {
     channelName: string;
     passcode: string;
@@ -239,6 +247,7 @@ function extractNativeErrorMessage(err: unknown): string {
 class DirectGroupManager {
   private callbacks: DirectGroupCallbacks | null = null;
   private isActive = false;
+  private transportMode: DirectGroupTransportMode = 'NONE';
   private role: DirectGroupModeRole = 'IDLE';
   private isConnecting = false;
   private isConnected = false;
@@ -345,6 +354,7 @@ class DirectGroupManager {
     }
     if (payload.active === false && payload.isConnected === false && payload.role === 'IDLE') {
       this.isActive = false;
+      this.transportMode = 'NONE';
       this.isConnected = false;
       this.isConnecting = false;
       this.role = 'IDLE';
@@ -378,6 +388,11 @@ class DirectGroupManager {
   };
 
   private applyNativeState(detail: Record<string, unknown>): void {
+    const incomingTransport = String(detail.transportMode || '').trim().toUpperCase();
+    if (incomingTransport === 'HOTSPOT_LAN' || incomingTransport === 'WIFI_DIRECT') {
+      this.transportMode = incomingTransport;
+    }
+
     const goIp = String(detail.groupOwnerAddress || detail.ip || '').trim();
     if (goIp && goIp !== '0.0.0.0') {
       this.groupOwnerIp = goIp;
@@ -538,6 +553,7 @@ class DirectGroupManager {
     this.sessionGen += 1;
     this.clearErrorAlertSilent();
     this.isActive = true;
+    this.transportMode = 'WIFI_DIRECT';
     this.role = 'MASTER';
     this.isConnecting = false;
     this.isConnected = true;
@@ -585,6 +601,7 @@ class DirectGroupManager {
     this.sessionGen += 1;
     this.clearErrorAlertSilent();
     this.isActive = true;
+    this.transportMode = 'WIFI_DIRECT';
     this.role = 'IDLE';
     this.isConnecting = true;
     this.isConnected = false;
@@ -643,6 +660,7 @@ class DirectGroupManager {
     const myGen = ++this.sessionGen;
     this.clearErrorAlertSilent();
     this.isActive = true;
+    this.transportMode = 'WIFI_DIRECT';
     this.role = 'IDLE';
     this.isConnecting = true;
     this.isConnected = false;
@@ -707,9 +725,89 @@ class DirectGroupManager {
     this.sendPresencePacket();
   }
 
+  async startHotspotLan(channel: number, passcode: string): Promise<void> {
+    if (!this.callbacks) return;
+    this.resetTransport();
+    const myGen = ++this.sessionGen;
+    this.clearErrorAlertSilent();
+    this.isActive = true;
+    this.transportMode = 'HOTSPOT_LAN';
+    this.role = 'CLIENT';
+    this.isConnecting = false;
+    this.isConnected = true;
+    this.cachedChannel = channel;
+    this.cachedPasscode = (passcode || PASSCODE_HARIAN).trim().toUpperCase();
+    this.groupOwnerIp = '';
+    this.localIp = '';
+    this.masterId = null;
+    this.masterCallsign = null;
+    this.peersById.clear();
+    this.seenAudioSeqBySender.clear();
+    this.statusMessage = 'Hotspot / LAN aktif — mencari rekan...';
+    this.setupTransportLoops();
+    this.emitState();
+
+    void this.warmCrypto();
+
+    const plugin = directGroupPluginProxy();
+    if (plugin?.startHotspotLan) {
+      try {
+        const res = await plugin.startHotspotLan({
+          channelName: `CH${channel}`,
+          passcode: this.cachedPasscode,
+          stationId: this.callbacks.myCallsign,
+        });
+        if (myGen !== this.sessionGen || !this.isActive) return;
+        if (res && res.success === false && typeof res.message === 'string') {
+          this.abortWithNativeError(res.message);
+          return;
+        }
+        if (res) {
+          this.applyNativeState(res);
+        }
+      } catch (err) {
+        if (myGen !== this.sessionGen || !this.isActive) return;
+        this.abortWithNativeError(extractNativeErrorMessage(err));
+        return;
+      }
+    }
+
+    this.sendPresencePacket();
+  }
+
+  async stopHotspotLan(): Promise<void> {
+    this.sessionGen += 1;
+    this.isActive = false;
+    this.transportMode = 'NONE';
+    this.role = 'IDLE';
+    this.isConnecting = false;
+    this.isConnected = false;
+    this.localIp = '';
+    this.groupOwnerIp = '';
+    this.masterId = null;
+    this.masterCallsign = null;
+    this.peersById.clear();
+    this.seenAudioSeqBySender.clear();
+    this.resetTransport();
+
+    const plugin = directGroupPluginProxy();
+    if (plugin?.stopHotspotLan) {
+      try {
+        await plugin.stopHotspotLan();
+      } catch {
+        // Ignore native cleanup errors
+      }
+    }
+
+    this.statusMessage = 'Mode Hotspot / LAN nonaktif';
+    this.callbacks?.onRosterSynced([], null, []);
+    this.emitState();
+  }
+
   async leaveGroup(): Promise<void> {
     this.sessionGen += 1;
     this.isActive = false;
+    this.transportMode = 'NONE';
     this.role = 'IDLE';
     this.isConnecting = false;
     this.isConnected = false;
@@ -750,6 +848,7 @@ class DirectGroupManager {
     const list = this.getRosterList();
     return {
       active: this.isActive,
+      transportMode: this.transportMode,
       role: this.role,
       isConnecting: this.isConnecting,
       isConnected: this.isConnected,
@@ -782,6 +881,7 @@ class DirectGroupManager {
   private abortWithNativeError(message: string): void {
     this.sessionGen += 1;
     this.isActive = false;
+    this.transportMode = 'NONE';
     this.role = 'IDLE';
     this.isConnecting = false;
     this.isConnected = false;
