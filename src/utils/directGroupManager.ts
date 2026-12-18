@@ -286,6 +286,8 @@ class DirectGroupManager {
       if (plugin?.addListener && this.nativeListenerHandles.length === 0) {
         try {
           const audioHandle = plugin.addListener('onAudioRx', (payload) => {
+            if (payload?.type === 'DUALCOMM_AUDIO') return;
+            if (typeof payload?.text === 'string' && payload.text.startsWith('DUALCOMM_AUDIO|')) return;
             const b64 = typeof payload?.data === 'string' ? payload.data : '';
             if (b64 && this.isActive) {
               this.enqueueIncomingEncryptedBase64(b64);

@@ -137,6 +137,8 @@ import {
   UdpMeshPeer,
   UdpElectionStatus,
   UDP_MAX_GRID_USERS,
+  bytesToBase64,
+  base64ToBytes,
 } from './utils/udpMeshService';
 import {
   directGroupManager,
@@ -713,6 +715,10 @@ function App() {
     }
     return saved || 'GARUDA-1';
   });
+  const myCallsignRef = useRef<string>(myCallsign);
+  useEffect(() => {
+    myCallsignRef.current = myCallsign;
+  }, [myCallsign]);
 
   // Mode Koneksi HYBRID: OFFLINE_HOTSPOT (LAN P2P tanpa internet, iceServers: []) vs ONLINE_INTERNET (STUN/TURN + Cloud)
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>(() => {
@@ -1103,6 +1109,10 @@ function App() {
   const [micConstraintTier, setMicConstraintTier] = useState<string>('STANDBY');
   const [micErrorNotice, setMicErrorNotice] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
   // Default Echo Test to false so real Walkie-Talkie operation never echoes local speech
   const [echoTestMode, setEchoTestMode] = useState<boolean>(false);
   const [, setConnectedPeersCount] = useState<number>(0);
@@ -1309,9 +1319,166 @@ function App() {
   const voxThresholdRef = useRef<number>(voxThreshold);
   const voxHoldMsRef = useRef<number>(voxHoldMs);
   const rxGainBoostRef = useRef<number>(rxGainBoost);
+  const p2pAudio8kAccumRef = useRef<number[]>([]);
+  const p2pRxNextStartTimeRef = useRef<number>(0);
+  const p2pRxSilenceTimerRef = useRef<number | null>(null);
+  const p2pRxActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const p2pRxGainNodeRef = useRef<GainNode | null>(null);
+  const p2pRxTextDecoderRef = useRef<TextDecoder | null>(null);
   const opusBitrateKbpsRef = useRef<8 | 12 | 16 | 20>(opusBitrateKbps);
   const lastVoiceActiveTimeRef = useRef<number>(0);
   const voxVoiceFramesRef = useRef<number>(0);
+
+  // Top-level synchronous DirectGroup onAudioRx listener for DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm>
+  // Never uses .then() or await on addListener; decodes 8kHz mono Int16 PCM directly into AudioBufferSourceNode with jitter buffer.
+  useEffect(() => {
+    const plugin = directGroupPluginProxy();
+    if (!plugin?.addListener) return;
+
+    const audioRxHandle = plugin.addListener('onAudioRx', (payload) => {
+      try {
+        const data = (payload || {}) as Record<string, unknown>;
+        let senderStationId = '';
+        let senderChannelDigits = '';
+        let pcmBase64 = '';
+        let sampleRate = 8000;
+
+        if (data.type === 'DUALCOMM_AUDIO' && typeof data.pcmBase64 === 'string') {
+          senderStationId = String(data.stationId || '').trim().toUpperCase();
+          senderChannelDigits = String(data.channel || '').replace(/[^0-9]/g, '');
+          pcmBase64 = data.pcmBase64.trim();
+          const sr = Number(data.sampleRate);
+          if (Number.isFinite(sr) && sr >= 4000 && sr <= 48000) {
+            sampleRate = sr;
+          }
+        } else {
+          let rawText = typeof data.text === 'string' ? data.text : '';
+          if (!rawText && typeof data.data === 'string' && data.data.length > 0) {
+            const rawBytes = base64ToBytes(data.data);
+            if (
+              rawBytes &&
+              rawBytes.length >= 15 &&
+              rawBytes[0] === 68 && // 'D'
+              rawBytes[1] === 85 && // 'U'
+              rawBytes[2] === 65 && // 'A'
+              rawBytes[3] === 76 && // 'L'
+              rawBytes[4] === 67 && // 'C'
+              rawBytes[5] === 79 && // 'O'
+              rawBytes[6] === 77 && // 'M'
+              rawBytes[7] === 77 && // 'M'
+              rawBytes[8] === 95    // '_'
+            ) {
+              if (!p2pRxTextDecoderRef.current) {
+                p2pRxTextDecoderRef.current = new TextDecoder();
+              }
+              rawText = p2pRxTextDecoderRef.current.decode(rawBytes);
+            }
+          }
+          if (!rawText || !rawText.startsWith('DUALCOMM_AUDIO|')) return;
+          const parts = rawText.split('|');
+          if (parts.length < 4) return;
+          senderStationId = parts[1].trim().toUpperCase();
+          senderChannelDigits = parts[2].replace(/[^0-9]/g, '');
+          pcmBase64 = parts.slice(3).join('|').trim();
+        }
+
+        if (!senderStationId || !pcmBase64) return;
+        const selfCs = (myCallsignRef.current || '').trim().toUpperCase();
+        if (selfCs && senderStationId === selfCs) return;
+        if (senderChannelDigits && Number(senderChannelDigits) !== channelRef.current) return;
+
+        const pcmBytes = base64ToBytes(pcmBase64);
+        if (!pcmBytes || pcmBytes.byteLength < 2) return;
+
+        const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+        const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+        const floatSamples = new Float32Array(sampleCount);
+        let sumSq = 0;
+        for (let i = 0; i < sampleCount; i++) {
+          const s = view.getInt16(i * 2, true) / 32768;
+          floatSamples[i] = s;
+          sumSq += s * s;
+        }
+
+        const rms = Math.sqrt(sumSq / sampleCount);
+        const rxLevel = Math.min(100, Math.max(14, Math.round(Math.sqrt(Math.max(0, rms - 0.002)) * 165)));
+
+        // Immediately light up RX HUD indicator + center equalizer bars with real incoming audio level
+        setIncomingSpeaker((curr) => (curr === senderStationId ? curr : senderStationId));
+        liveAudioMeterStore.update({ rxLevel });
+
+        if (p2pRxSilenceTimerRef.current !== null) {
+          window.clearTimeout(p2pRxSilenceTimerRef.current);
+        }
+        p2pRxSilenceTimerRef.current = window.setTimeout(() => {
+          p2pRxSilenceTimerRef.current = null;
+          setIncomingSpeaker((curr) => (curr === senderStationId ? null : curr));
+          liveAudioMeterStore.update({ rxLevel: 0 }, true);
+        }, 900);
+
+        if (!soundEnabledRef.current) return;
+        if (commModeRef.current === 'PTT' && isTransmittingRef.current) return;
+
+        const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
+        if (!ctx) return;
+        audioCtxRef.current = ctx;
+        if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+          ctx.resume().catch(() => {});
+        }
+
+        if (!p2pRxGainNodeRef.current || p2pRxGainNodeRef.current.context !== ctx) {
+          const gainNode = ctx.createGain();
+          gainNode.gain.value = Math.max(1.0, Math.min(2.5, rxGainBoostRef.current || 1.8));
+          gainNode.connect(ctx.destination);
+          p2pRxGainNodeRef.current = gainNode;
+        } else {
+          p2pRxGainNodeRef.current.gain.value = Math.max(1.0, Math.min(2.5, rxGainBoostRef.current || 1.8));
+        }
+
+        const audioBuffer = ctx.createBuffer(1, floatSamples.length, sampleRate);
+        audioBuffer.copyToChannel(floatSamples, 0, 0);
+
+        const nowCtx = ctx.currentTime;
+        const JITTER_LEAD_SEC = 0.055;
+        const MAX_JITTER_DRIFT_SEC = 0.26;
+        if (
+          p2pRxNextStartTimeRef.current <= nowCtx + 0.005 ||
+          p2pRxNextStartTimeRef.current - nowCtx > MAX_JITTER_DRIFT_SEC
+        ) {
+          p2pRxNextStartTimeRef.current = nowCtx + JITTER_LEAD_SEC;
+        }
+
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(p2pRxGainNodeRef.current);
+        p2pRxActiveSourcesRef.current.add(source);
+        source.onended = () => {
+          p2pRxActiveSourcesRef.current.delete(source);
+          try {
+            source.disconnect();
+          } catch {
+            // Ignore cleanup error
+          }
+        };
+
+        const startAt = p2pRxNextStartTimeRef.current;
+        p2pRxNextStartTimeRef.current = startAt + audioBuffer.duration;
+        source.start(startAt);
+      } catch {
+        // Ignore malformed P2P audio packet
+      }
+    });
+
+    return () => {
+      if (p2pRxSilenceTimerRef.current !== null) {
+        window.clearTimeout(p2pRxSilenceTimerRef.current);
+        p2pRxSilenceTimerRef.current = null;
+      }
+      if (audioRxHandle && typeof audioRxHandle.remove === 'function') {
+        void audioRxHandle.remove().catch(() => {});
+      }
+    };
+  }, []);
   // Refs untuk Adaptive Noise Floor Calibration & Voice Pattern Verification
   const ambientNoiseFloorRef = useRef<number>(5);
   const noiseCalibrationSamplesRef = useRef<number[]>([]);
@@ -2222,6 +2389,7 @@ function App() {
     onlineTxInt16SampleCountRef.current = 0;
     onlineTxLastFlushTsRef.current = 0;
     onlineTxHasSpeechInSegmentRef.current = false;
+    p2pAudio8kAccumRef.current = [];
     udpMeshService.resetAudioTxState();
     if (pttStopRetryTimerRef.current) {
       window.clearTimeout(pttStopRetryTimerRef.current);
@@ -2779,9 +2947,58 @@ function App() {
         pcmBuffer,
       });
 
-      // 0. Zero-Hotspot Wi-Fi Direct & Wi-Fi Bersama Hotspot/LAN Star-Relay (:8765)
+      // 0. Zero-Hotspot Wi-Fi Direct (MTU-safe 8kHz mono Int16 PCM "DUALCOMM_AUDIO|...") vs Wi-Fi Bersama Star-Relay (:8765)
       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
+        if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
+          const plugin = directGroupPluginProxy();
+          if (plugin?.sendPacket) {
+            const inSamples = new Int16Array(pcmBuffer);
+            const targetRate = 8000;
+            const ratio = Math.max(1, frameSampleRate / targetRate);
+            const outCount = Math.floor(inSamples.length / ratio);
+            const accum = p2pAudio8kAccumRef.current;
+            for (let i = 0; i < outCount; i++) {
+              const startIdx = Math.floor(i * ratio);
+              const endIdx = Math.min(inSamples.length, Math.floor((i + 1) * ratio));
+              let sum = 0;
+              let cnt = 0;
+              for (let j = startIdx; j < endIdx; j++) {
+                sum += inSamples[j];
+                cnt++;
+              }
+              accum.push(cnt > 0 ? Math.round(sum / cnt) : inSamples[startIdx]);
+            }
+
+            // 40 ms @ 8 kHz mono Int16 = 320 samples = 640 raw bytes -> ~856 Base64 chars -> ~890 bytes total UDP (< 1400 MTU)
+            const CHUNK_SAMPLES_8K = 320;
+            const MAX_AUDIO_UDP_BYTES = 1380;
+            const cleanStationId = myCallsign.trim().replace(/\|/g, '-').toUpperCase().slice(0, 16) || 'UNIT-P2P';
+            const channelTag = `CH${channel}`;
+            while (accum.length >= CHUNK_SAMPLES_8K) {
+              const chunk = accum.splice(0, CHUNK_SAMPLES_8K);
+              const chunkInt16 = new Int16Array(CHUNK_SAMPLES_8K);
+              for (let k = 0; k < CHUNK_SAMPLES_8K; k++) {
+                chunkInt16[k] = chunk[k];
+              }
+              const pcmBytes = new Uint8Array(chunkInt16.buffer);
+              const pcmB64 = bytesToBase64(pcmBytes);
+              const frameText = `DUALCOMM_AUDIO|${cleanStationId}|${channelTag}|${pcmB64}`;
+              if (frameText.length <= MAX_AUDIO_UDP_BYTES) {
+                try {
+                  void plugin.sendPacket({
+                    text: frameText,
+                    stationId: cleanStationId,
+                    channelName: channelTag,
+                  });
+                } catch {
+                  // Ignore UDP send error
+                }
+              }
+            }
+          }
+        } else {
+          directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
+        }
       }
 
       // 1. Local BroadcastChannel
@@ -4961,6 +5178,7 @@ function App() {
       onlineTxInt16SampleCountRef.current = 0;
       onlineTxLastFlushTsRef.current = txStartTs;
       onlineTxHasSpeechInSegmentRef.current = false;
+      p2pAudio8kAccumRef.current = [];
 
       if (!isConference) {
         rxCooldownUntilRef.current = 0;
@@ -5192,6 +5410,10 @@ function App() {
                         100,
                         Math.round(Math.sqrt(Math.max(0, rms - 0.004)) * 125)
                       );
+                      liveAudioMeterStore.update({
+                        micLevel: Math.max(18, energy),
+                        voxInputLevel: energy,
+                      });
                       if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
                         if (commModeRef.current === 'CONFERENCE') {
                           const gateThreshold = Math.max(
@@ -5367,6 +5589,7 @@ function App() {
     setConferenceGateActive(false);
     voxVoiceFramesRef.current = 0;
     voiceOnsetStartTimeRef.current = 0;
+    p2pAudio8kAccumRef.current = [];
     setMicLevel(0, true);
 
     if (txWorkletNodeRef.current) {
@@ -8347,7 +8570,8 @@ function App() {
                     isSelf: false,
                     isSpeaking:
                       (commMode === 'CONFERENCE' && conferenceActiveSpeakers.includes(m.callsign)) ||
-                      incomingSpeaker === m.callsign ||
+                      (Boolean(incomingSpeaker) &&
+                        incomingSpeaker!.toUpperCase() === m.callsign.toUpperCase()) ||
                       m.isTalking,
                     isTargeted: Boolean(m.isTargeted),
                   })),
@@ -8419,6 +8643,8 @@ function App() {
           {/* 7. CENTERPIECE: TOMBOL UTAMA PTT TAP-TO-TOGGLE + RX ORANGE (KIRI) & TX CYAN (KANAN) */}
           {(() => {
             const isPttLockedByRemote = commMode === 'PTT' && Boolean(pttLockedCallsign);
+            const activeRxStation = !isTransmitting ? incomingSpeaker || pttLockedCallsign : null;
+            const isReceivingAudio = Boolean(activeRxStation);
             return (
               <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
                 <div className="flex items-center justify-center gap-2.5 sm:gap-4 shrink-0">
@@ -8439,30 +8665,30 @@ function App() {
                     onClick={handlePttToggle}
                     aria-pressed={isTransmitting}
                     aria-label={
-                      isPttLockedByRemote
-                        ? `SALURAN SIBUK • ${pttLockedCallsign} BICARA`
+                      isReceivingAudio
+                        ? `MENERIMA: ${activeRxStation}`
                         : isTransmitting
                         ? 'MIC AKTIF • SEDANG BICARA'
                         : 'SIAP BICARA'
                     }
                     className={`w-[104px] h-[104px] sm:w-[122px] sm:h-[122px] rounded-full border-[3px] flex items-center justify-center select-none touch-manipulation relative ${
-                      isPttLockedByRemote
-                        ? 'border-[#F97316] bg-[#231206]/85 shadow-[0_0_16px_rgba(249,115,22,0.45)] cursor-not-allowed opacity-90'
+                      isReceivingAudio
+                        ? 'border-[#F97316] bg-[#231206]/85 shadow-[0_0_16px_rgba(249,115,22,0.45)] opacity-95'
                         : isTransmitting
-                        ? 'ptt-ring-active border-[#7DD3FC] cursor-pointer'
-                        : 'ptt-ring-outer border-[#38BDF8] cursor-pointer'
-                    }`}
+                        ? 'ptt-ring-active border-[#7DD3FC]'
+                        : 'ptt-ring-outer border-[#38BDF8]'
+                    } ${isPttLockedByRemote ? 'cursor-not-allowed' : 'cursor-pointer'}`}
                   >
                     <div
                       className={`w-[88px] h-[88px] sm:w-[104px] sm:h-[104px] rounded-full border-2 flex flex-col items-center justify-center px-1.5 text-center gap-0.5 ${
-                        isPttLockedByRemote
+                        isReceivingAudio
                           ? 'bg-[#2a1507] border-[#F97316]/80'
                           : isTransmitting
                           ? 'bg-[#0e3268] border-[#7DD3FC]'
                           : 'bg-[#0a2247] border-[#38BDF8]/70'
                       }`}
                     >
-                      {isPttLockedByRemote ? (
+                      {isReceivingAudio ? (
                         <Radio className="w-5 h-5 sm:w-6 sm:h-6 text-[#FF8C00] shrink-0" />
                       ) : isTransmitting ? (
                         <Mic className="w-5 h-5 sm:w-6 sm:h-6 text-[#7DD3FC] shrink-0" />
@@ -8471,12 +8697,12 @@ function App() {
                       )}
 
                       <span className="font-tactical text-[10.5px] sm:text-[12px] font-extrabold tracking-wide text-white leading-[1.08] max-w-full truncate">
-                        {isPttLockedByRemote ? (
+                        {isReceivingAudio ? (
                           <>
-                            SALURAN SIBUK
+                            MENERIMA:
                             <br />
                             <span className="text-[#FDBA74] text-[9.5px] sm:text-[10.5px]">
-                              {pttLockedCallsign} BICARA
+                              {activeRxStation}
                             </span>
                           </>
                         ) : isTransmitting ? (
@@ -8490,8 +8716,10 @@ function App() {
                       </span>
 
                       <span className="font-telemetry text-[6.6px] sm:text-[7.2px] font-bold text-sky-200/90 leading-[1.1]">
-                        {isPttLockedByRemote
-                          ? 'TUNGGU PEMBICARA SELESAI'
+                        {isReceivingAudio
+                          ? isPttLockedByRemote
+                            ? 'TUNGGU PEMBICARA SELESAI'
+                            : 'AUDIO MASUK P2P'
                           : isTransmitting
                           ? 'TEKAN LAGI UNTUK TUTUP MIC'
                           : 'TEKAN UNTUK BICARA'}
@@ -8518,16 +8746,16 @@ function App() {
                   onClick={handlePttToggle}
                   aria-pressed={isTransmitting}
                   className={`w-full max-w-[440px] h-[32px] sm:h-[36px] px-3 rounded-xl border font-tactical text-[11.5px] sm:text-[13px] font-extrabold tracking-wide flex items-center justify-center gap-2 select-none touch-manipulation shrink-0 ${
-                    isPttLockedByRemote
-                      ? 'bg-[#2a1507] border-[#F97316]/85 text-[#FED7AA] shadow-[0_0_12px_rgba(249,115,22,0.35)] cursor-not-allowed opacity-90'
+                    isReceivingAudio
+                      ? 'bg-[#2a1507] border-[#F97316]/85 text-[#FED7AA] shadow-[0_0_12px_rgba(249,115,22,0.35)] opacity-95'
                       : isTransmitting
-                      ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white shadow-[0_0_14px_rgba(56,189,248,0.45)] cursor-pointer'
-                      : 'cyan-btn-glow border-[#7DD3FC] text-[#071426] cursor-pointer'
-                  }`}
+                      ? 'bg-[#1D4ED8] border-[#7DD3FC] text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
+                      : 'cyan-btn-glow border-[#7DD3FC] text-[#071426]'
+                  } ${isPttLockedByRemote ? 'cursor-not-allowed' : 'cursor-pointer'}`}
                 >
                   <span className="truncate">
-                    {isPttLockedByRemote
-                      ? `SALURAN SIBUK • ${pttLockedCallsign} BICARA`
+                    {isReceivingAudio
+                      ? `MENERIMA: ${activeRxStation}`
                       : isTransmitting
                       ? 'MIC AKTIF • SEDANG BICARA — TEKAN LAGI UNTUK TUTUP MIC'
                       : 'SIAP BICARA • TEKAN UNTUK BICARA'}
@@ -8936,7 +9164,8 @@ function App() {
                       const isSpeakingNow =
                         (commMode === 'CONFERENCE' &&
                           conferenceActiveSpeakers.includes(member.callsign)) ||
-                        incomingSpeaker === member.callsign ||
+                        (Boolean(incomingSpeaker) &&
+                          incomingSpeaker!.toUpperCase() === member.callsign.toUpperCase()) ||
                         member.isTalking;
                       const isTargetedOrSelected =
                         selectedMemberId === member.id || member.isTargeted;

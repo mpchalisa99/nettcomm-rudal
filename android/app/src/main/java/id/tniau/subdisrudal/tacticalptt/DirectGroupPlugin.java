@@ -79,6 +79,7 @@ public class DirectGroupPlugin extends Plugin {
     public static final String P2P_SUBNET_BROADCAST_IP = "192.168.49.255";
     public static final String GLOBAL_BROADCAST_IP = "255.255.255.255";
     private static final int MAX_UDP_PACKET_BYTES = 8192;
+    private static final int MAX_AUDIO_UDP_MTU_BYTES = 1400;
     private static final long CLIENT_IP_TTL_MS = 5000L;
     private static final long PEER_TTL_MS = 5000L;
     private static final long LAN_PEER_TTL_MS = 5000L;
@@ -934,7 +935,10 @@ public class DirectGroupPlugin extends Plugin {
                 payloadBytes = textData.getBytes(StandardCharsets.UTF_8);
             }
 
-            if (payloadBytes != null && payloadBytes.length > 0 && payloadBytes.length <= MAX_UDP_PACKET_BYTES) {
+            int maxAllowedBytes = (textData != null && textData.startsWith("DUALCOMM_AUDIO|"))
+                ? MAX_AUDIO_UDP_MTU_BYTES
+                : MAX_UDP_PACKET_BYTES;
+            if (payloadBytes != null && payloadBytes.length > 0 && payloadBytes.length <= maxAllowedBytes) {
                 if (!udpRunning.get()) {
                     startUdpTransportAsync();
                 }
@@ -2156,7 +2160,34 @@ public class DirectGroupPlugin extends Plugin {
                     }
                 }
 
-                // 3. HOST menerima paket audio/enkripsi dari clientIp -> catat di activeClients, balas roster jika baru/berkala, dan relay unicast ke client lain
+                // 3. Parse metadata jika paket audio PCM langsung ("DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm>")
+                boolean isDirectPcmAudio = false;
+                String directAudioText = null;
+                String directAudioStationId = null;
+                String directAudioChannel = null;
+                String directAudioPcmB64 = null;
+                if (looksLikeDualcommControl) {
+                    String audioCheckStr = new String(payload, StandardCharsets.UTF_8);
+                    if (audioCheckStr.startsWith("DUALCOMM_AUDIO|")) {
+                        if (len > MAX_AUDIO_UDP_MTU_BYTES) {
+                            continue;
+                        }
+                        String[] aParts = audioCheckStr.split("\\|", 4);
+                        if (aParts.length < 4 || aParts[3].trim().isEmpty()) {
+                            continue;
+                        }
+                        directAudioStationId = sanitizeField(aParts[1]);
+                        directAudioChannel = normalizeChannelValue(aParts[2]);
+                        directAudioPcmB64 = aParts[3].trim();
+                        if (!directAudioChannel.isEmpty() && !targetChannelName.isEmpty() && !directAudioChannel.equals(normalizeChannelValue(targetChannelName))) {
+                            continue;
+                        }
+                        isDirectPcmAudio = true;
+                        directAudioText = audioCheckStr;
+                    }
+                }
+
+                // 4. HOST menerima paket audio/enkripsi dari clientIp -> catat di activeClients, balas roster jika baru/berkala, dan relay unicast ke client lain
                 boolean shouldActAsRelayHost = lanModeActive
                     ? isLanHotspotHost
                     : (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
@@ -2166,7 +2197,7 @@ public class DirectGroupPlugin extends Plugin {
                         ? (!activeClients.containsKey(clientIp) || !knownPeersMap.containsKey(clientIp))
                         : (!knownClientIps.containsKey(clientIp) || !knownPeersMap.containsKey(clientIp));
                     if (!lanModeActive) {
-                        registerOrUpdateActiveClient(clientIp, null, null);
+                        registerOrUpdateActiveClient(clientIp, directAudioStationId, directAudioChannel);
                     } else {
                         knownClientIps.put(clientIp, now);
                         if (!knownPeersMap.containsKey(clientIp)) {
@@ -2203,6 +2234,14 @@ public class DirectGroupPlugin extends Plugin {
                 JSObject rxData = new JSObject();
                 rxData.put("data", Base64.encodeToString(payload, Base64.NO_WRAP));
                 rxData.put("senderIp", clientIp);
+                if (isDirectPcmAudio) {
+                    rxData.put("type", "DUALCOMM_AUDIO");
+                    rxData.put("text", directAudioText);
+                    rxData.put("stationId", directAudioStationId);
+                    rxData.put("channel", directAudioChannel);
+                    rxData.put("pcmBase64", directAudioPcmB64);
+                    rxData.put("sampleRate", 8000);
+                }
                 notifyListeners("onAudioRx", rxData);
             } catch (Exception e) {
                 if (!udpRunning.get()) break;
