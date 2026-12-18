@@ -190,7 +190,7 @@ interface NativeDirectGroupPlugin {
     text?: string;
     stationId?: string;
     channelName?: string;
-  }) => Promise<{ ok: boolean; port: number; targetIp: string }>;
+  }) => Promise<{ ok?: boolean; success?: boolean; port?: number; targetIp?: string; txCount?: number; rxCount?: number }>;
   addListener?: (
     eventName: string,
     listenerFunc: (data: Record<string, unknown>) => void

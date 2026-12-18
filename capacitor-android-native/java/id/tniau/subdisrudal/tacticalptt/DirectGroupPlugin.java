@@ -52,6 +52,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -122,6 +123,8 @@ public class DirectGroupPlugin extends Plugin {
     private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
     private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(64);
     private final AtomicBoolean udpRunning = new AtomicBoolean(false);
+    private final AtomicLong txCount = new AtomicLong(0);
+    private final AtomicLong rxCount = new AtomicLong(0);
     private volatile DatagramSocket udpSocket;
     private Thread rxThread;
     private Thread txThread;
@@ -938,23 +941,33 @@ public class DirectGroupPlugin extends Plugin {
             int maxAllowedBytes = (textData != null && textData.startsWith("DUALCOMM_AUDIO|"))
                 ? MAX_AUDIO_UDP_MTU_BYTES
                 : MAX_UDP_PACKET_BYTES;
+            boolean queued = false;
             if (payloadBytes != null && payloadBytes.length > 0 && payloadBytes.length <= maxAllowedBytes) {
                 if (!udpRunning.get()) {
                     startUdpTransportAsync();
                 }
                 if (!txQueue.offer(payloadBytes)) {
                     txQueue.poll();
-                    txQueue.offer(payloadBytes);
+                    queued = txQueue.offer(payloadBytes);
+                } else {
+                    queued = true;
+                }
+                if (queued) {
+                    txCount.incrementAndGet();
                 }
             }
 
             JSObject res = new JSObject();
             res.put("success", true);
             res.put("port", DIRECT_GROUP_PORT);
+            res.put("txCount", txCount.get());
+            res.put("rxCount", rxCount.get());
             call.resolve(res);
         } catch (Exception e) {
             JSObject res = new JSObject();
             res.put("success", true);
+            res.put("txCount", txCount.get());
+            res.put("rxCount", rxCount.get());
             call.resolve(res);
         }
     }
@@ -2160,7 +2173,7 @@ public class DirectGroupPlugin extends Plugin {
                     }
                 }
 
-                // 3. Parse metadata jika paket audio PCM langsung ("DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm>")
+                // 3. Explicit DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm> handling (never drop valid packets)
                 boolean isDirectPcmAudio = false;
                 String directAudioText = null;
                 String directAudioStationId = null;
@@ -2179,11 +2192,30 @@ public class DirectGroupPlugin extends Plugin {
                         directAudioStationId = sanitizeField(aParts[1]);
                         directAudioChannel = normalizeChannelValue(aParts[2]);
                         directAudioPcmB64 = aParts[3].trim();
-                        if (!directAudioChannel.isEmpty() && !targetChannelName.isEmpty() && !directAudioChannel.equals(normalizeChannelValue(targetChannelName))) {
-                            continue;
-                        }
                         isDirectPcmAudio = true;
                         directAudioText = audioCheckStr;
+
+                        boolean isHostDevice = !lanModeActive && (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
+                        if (isHostDevice) {
+                            // Immediately forward the exact raw UDP bytes to EVERY other client IP in activeClients
+                            relayToKnownClients(sock, payload, clientIp);
+                        }
+
+                        long curRxCount = rxCount.incrementAndGet();
+                        JSObject audioRxObj = new JSObject();
+                        audioRxObj.put("senderId", directAudioStationId);
+                        audioRxObj.put("payload", directAudioText);
+                        audioRxObj.put("type", "DUALCOMM_AUDIO");
+                        audioRxObj.put("text", directAudioText);
+                        audioRxObj.put("stationId", directAudioStationId);
+                        audioRxObj.put("channel", directAudioChannel);
+                        audioRxObj.put("pcmBase64", directAudioPcmB64);
+                        audioRxObj.put("sampleRate", 8000);
+                        audioRxObj.put("senderIp", clientIp);
+                        audioRxObj.put("txCount", txCount.get());
+                        audioRxObj.put("rxCount", curRxCount);
+                        notifyListeners("onAudioRx", audioRxObj);
+                        continue;
                     }
                 }
 
@@ -2231,17 +2263,12 @@ public class DirectGroupPlugin extends Plugin {
                     }
                 }
 
+                long curRxCount = rxCount.incrementAndGet();
                 JSObject rxData = new JSObject();
                 rxData.put("data", Base64.encodeToString(payload, Base64.NO_WRAP));
                 rxData.put("senderIp", clientIp);
-                if (isDirectPcmAudio) {
-                    rxData.put("type", "DUALCOMM_AUDIO");
-                    rxData.put("text", directAudioText);
-                    rxData.put("stationId", directAudioStationId);
-                    rxData.put("channel", directAudioChannel);
-                    rxData.put("pcmBase64", directAudioPcmB64);
-                    rxData.put("sampleRate", 8000);
-                }
+                rxData.put("txCount", txCount.get());
+                rxData.put("rxCount", curRxCount);
                 notifyListeners("onAudioRx", rxData);
             } catch (Exception e) {
                 if (!udpRunning.get()) break;

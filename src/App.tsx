@@ -1325,6 +1325,20 @@ function App() {
   const p2pRxActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const p2pRxGainNodeRef = useRef<GainNode | null>(null);
   const p2pRxTextDecoderRef = useRef<TextDecoder | null>(null);
+  const p2pTxSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const p2pTxProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const p2pTxZeroGainRef = useRef<GainNode | null>(null);
+  const p2pTxActiveRef = useRef<boolean>(false);
+  const p2pTxCountRef = useRef<number>(0);
+  const p2pRxCountRef = useRef<number>(0);
+  const p2pLastLvlRef = useRef<number>(0);
+  const p2pAudioDebugSpanRef = useRef<HTMLDivElement | null>(null);
+  const updateP2pAudioDebugDom = useCallback(() => {
+    const el = p2pAudioDebugSpanRef.current;
+    if (el) {
+      el.textContent = `TX: ${p2pTxCountRef.current} pkt | RX: ${p2pRxCountRef.current} pkt | LVL: ${p2pLastLvlRef.current}%`;
+    }
+  }, []);
   const opusBitrateKbpsRef = useRef<8 | 12 | 16 | 20>(opusBitrateKbps);
   const lastVoiceActiveTimeRef = useRef<number>(0);
   const voxVoiceFramesRef = useRef<number>(0);
@@ -1335,16 +1349,23 @@ function App() {
     const plugin = directGroupPluginProxy();
     if (!plugin?.addListener) return;
 
-    const audioRxHandle = plugin.addListener('onAudioRx', (payload) => {
+    const audioRxHandle = plugin.addListener('onAudioRx', (eventData) => {
       try {
-        const data = (payload || {}) as Record<string, unknown>;
+        const data = (eventData || {}) as Record<string, unknown>;
         let senderStationId = '';
         let senderChannelDigits = '';
         let pcmBase64 = '';
         let sampleRate = 8000;
 
+        if (typeof data.txCount === 'number' && Number.isFinite(data.txCount)) {
+          p2pTxCountRef.current = data.txCount;
+        }
+        if (typeof data.rxCount === 'number' && Number.isFinite(data.rxCount)) {
+          p2pRxCountRef.current = data.rxCount;
+        }
+
         if (data.type === 'DUALCOMM_AUDIO' && typeof data.pcmBase64 === 'string') {
-          senderStationId = String(data.stationId || '').trim().toUpperCase();
+          senderStationId = String(data.senderId || data.stationId || '').trim().toUpperCase();
           senderChannelDigits = String(data.channel || '').replace(/[^0-9]/g, '');
           pcmBase64 = data.pcmBase64.trim();
           const sr = Number(data.sampleRate);
@@ -1352,7 +1373,12 @@ function App() {
             sampleRate = sr;
           }
         } else {
-          let rawText = typeof data.text === 'string' ? data.text : '';
+          let rawText =
+            typeof data.payload === 'string'
+              ? data.payload
+              : typeof data.text === 'string'
+              ? data.text
+              : '';
           if (!rawText && typeof data.data === 'string' && data.data.length > 0) {
             const rawBytes = base64ToBytes(data.data);
             if (
@@ -1377,7 +1403,7 @@ function App() {
           if (!rawText || !rawText.startsWith('DUALCOMM_AUDIO|')) return;
           const parts = rawText.split('|');
           if (parts.length < 4) return;
-          senderStationId = parts[1].trim().toUpperCase();
+          senderStationId = String(data.senderId || parts[1] || '').trim().toUpperCase();
           senderChannelDigits = parts[2].replace(/[^0-9]/g, '');
           pcmBase64 = parts.slice(3).join('|').trim();
         }
@@ -1386,6 +1412,10 @@ function App() {
         const selfCs = (myCallsignRef.current || '').trim().toUpperCase();
         if (selfCs && senderStationId === selfCs) return;
         if (senderChannelDigits && Number(senderChannelDigits) !== channelRef.current) return;
+
+        if (typeof data.rxCount !== 'number') {
+          p2pRxCountRef.current += 1;
+        }
 
         const pcmBytes = base64ToBytes(pcmBase64);
         if (!pcmBytes || pcmBytes.byteLength < 2) return;
@@ -1401,7 +1431,9 @@ function App() {
         }
 
         const rms = Math.sqrt(sumSq / sampleCount);
-        const rxLevel = Math.min(100, Math.max(14, Math.round(Math.sqrt(Math.max(0, rms - 0.002)) * 165)));
+        const rxLevel = Math.min(100, Math.max(8, Math.round(Math.sqrt(Math.max(0, rms)) * 180)));
+        p2pLastLvlRef.current = rxLevel;
+        updateP2pAudioDebugDom();
 
         // Immediately light up RX HUD indicator + center equalizer bars with real incoming audio level
         setIncomingSpeaker((curr) => (curr === senderStationId ? curr : senderStationId));
@@ -1414,6 +1446,10 @@ function App() {
           p2pRxSilenceTimerRef.current = null;
           setIncomingSpeaker((curr) => (curr === senderStationId ? null : curr));
           liveAudioMeterStore.update({ rxLevel: 0 }, true);
+          if (!p2pTxActiveRef.current) {
+            p2pLastLvlRef.current = 0;
+            updateP2pAudioDebugDom();
+          }
         }, 900);
 
         if (!soundEnabledRef.current) return;
@@ -1439,8 +1475,8 @@ function App() {
         audioBuffer.copyToChannel(floatSamples, 0, 0);
 
         const nowCtx = ctx.currentTime;
-        const JITTER_LEAD_SEC = 0.055;
-        const MAX_JITTER_DRIFT_SEC = 0.26;
+        const JITTER_LEAD_SEC = 0.05;
+        const MAX_JITTER_DRIFT_SEC = 0.25;
         if (
           p2pRxNextStartTimeRef.current <= nowCtx + 0.005 ||
           p2pRxNextStartTimeRef.current - nowCtx > MAX_JITTER_DRIFT_SEC
@@ -1478,7 +1514,7 @@ function App() {
         void audioRxHandle.remove().catch(() => {});
       }
     };
-  }, []);
+  }, [updateP2pAudioDebugDom]);
   // Refs untuk Adaptive Noise Floor Calibration & Voice Pattern Verification
   const ambientNoiseFloorRef = useRef<number>(5);
   const noiseCalibrationSamplesRef = useRef<number[]>([]);
@@ -2390,6 +2426,19 @@ function App() {
     onlineTxLastFlushTsRef.current = 0;
     onlineTxHasSpeechInSegmentRef.current = false;
     p2pAudio8kAccumRef.current = [];
+    p2pTxActiveRef.current = false;
+    try {
+      p2pTxProcessorRef.current?.disconnect();
+      p2pTxSourceRef.current?.disconnect();
+      p2pTxZeroGainRef.current?.disconnect();
+    } catch {
+      // Ignore P2P TX disconnect error
+    }
+    p2pTxProcessorRef.current = null;
+    p2pTxSourceRef.current = null;
+    p2pTxZeroGainRef.current = null;
+    p2pLastLvlRef.current = 0;
+    updateP2pAudioDebugDom();
     udpMeshService.resetAudioTxState();
     if (pttStopRetryTimerRef.current) {
       window.clearTimeout(pttStopRetryTimerRef.current);
@@ -2947,58 +2996,12 @@ function App() {
         pcmBuffer,
       });
 
-      // 0. Zero-Hotspot Wi-Fi Direct (MTU-safe 8kHz mono Int16 PCM "DUALCOMM_AUDIO|...") vs Wi-Fi Bersama Star-Relay (:8765)
-      if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
-        if (offlineTransportTypeRef.current === 'WIFI_DIRECT') {
-          const plugin = directGroupPluginProxy();
-          if (plugin?.sendPacket) {
-            const inSamples = new Int16Array(pcmBuffer);
-            const targetRate = 8000;
-            const ratio = Math.max(1, frameSampleRate / targetRate);
-            const outCount = Math.floor(inSamples.length / ratio);
-            const accum = p2pAudio8kAccumRef.current;
-            for (let i = 0; i < outCount; i++) {
-              const startIdx = Math.floor(i * ratio);
-              const endIdx = Math.min(inSamples.length, Math.floor((i + 1) * ratio));
-              let sum = 0;
-              let cnt = 0;
-              for (let j = startIdx; j < endIdx; j++) {
-                sum += inSamples[j];
-                cnt++;
-              }
-              accum.push(cnt > 0 ? Math.round(sum / cnt) : inSamples[startIdx]);
-            }
-
-            // 40 ms @ 8 kHz mono Int16 = 320 samples = 640 raw bytes -> ~856 Base64 chars -> ~890 bytes total UDP (< 1400 MTU)
-            const CHUNK_SAMPLES_8K = 320;
-            const MAX_AUDIO_UDP_BYTES = 1380;
-            const cleanStationId = myCallsign.trim().replace(/\|/g, '-').toUpperCase().slice(0, 16) || 'UNIT-P2P';
-            const channelTag = `CH${channel}`;
-            while (accum.length >= CHUNK_SAMPLES_8K) {
-              const chunk = accum.splice(0, CHUNK_SAMPLES_8K);
-              const chunkInt16 = new Int16Array(CHUNK_SAMPLES_8K);
-              for (let k = 0; k < CHUNK_SAMPLES_8K; k++) {
-                chunkInt16[k] = chunk[k];
-              }
-              const pcmBytes = new Uint8Array(chunkInt16.buffer);
-              const pcmB64 = bytesToBase64(pcmBytes);
-              const frameText = `DUALCOMM_AUDIO|${cleanStationId}|${channelTag}|${pcmB64}`;
-              if (frameText.length <= MAX_AUDIO_UDP_BYTES) {
-                try {
-                  void plugin.sendPacket({
-                    text: frameText,
-                    stationId: cleanStationId,
-                    channelName: channelTag,
-                  });
-                } catch {
-                  // Ignore UDP send error
-                }
-              }
-            }
-          }
-        } else {
-          directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
-        }
+      // 0. Wi-Fi Bersama Hotspot/LAN Star-Relay (:8765); Wi-Fi Direct uses dedicated 256-sample 8kHz PCM ScriptProcessor TX
+      if (
+        connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
+        offlineTransportTypeRef.current !== 'WIFI_DIRECT'
+      ) {
+        directGroupManager.sendAudioFrame(channel, pcmBuffer, txBinarySeqRef.current & 0xffff);
       }
 
       // 1. Local BroadcastChannel
@@ -5196,6 +5199,157 @@ function App() {
         }
       }
 
+      // Dedicated ultra-reliable Wi-Fi Direct 8kHz mono Int16 PCM TX (256 samples = 512B raw / ~684B Base64 -> <900B UDP packet)
+      if (
+        connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
+        offlineTransportTypeRef.current === 'WIFI_DIRECT'
+      ) {
+        try {
+          p2pTxActiveRef.current = true;
+          p2pAudio8kAccumRef.current = [];
+          try {
+            p2pTxProcessorRef.current?.disconnect();
+            p2pTxSourceRef.current?.disconnect();
+            p2pTxZeroGainRef.current?.disconnect();
+          } catch {
+            // Ignore cleanup warning
+          }
+
+          let stream = mediaStreamRef.current;
+          const hasLive = stream?.getAudioTracks().some((t) => t.readyState === 'live');
+          if (!stream || !hasLive) {
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true },
+              });
+            } catch {
+              stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            }
+            mediaStreamRef.current = stream;
+            setMicPermissionState('granted');
+            setMicErrorNotice(null);
+          }
+
+          if (stream && isTransmittingRef.current && p2pTxActiveRef.current) {
+            stream.getAudioTracks().forEach((t) => {
+              t.enabled = true;
+            });
+            const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
+            if (ctx) {
+              audioCtxRef.current = ctx;
+              if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+                await ctx.resume().catch(() => {});
+              }
+              const source = ctx.createMediaStreamSource(stream);
+              const processor = ctx.createScriptProcessor(1024, 1, 1);
+              const zeroGain = ctx.createGain();
+              zeroGain.gain.value = 0;
+
+              const inRate = ctx.sampleRate || 48000;
+              const targetRate = 8000;
+              const step = Math.max(1, inRate / targetRate);
+              const CHUNK_SAMPLES_8K = 256;
+              const MAX_AUDIO_UDP_BYTES = 900;
+              let accSum = 0;
+              let accPos = 0;
+
+              processor.onaudioprocess = (ev) => {
+                if (!isTransmittingRef.current || !p2pTxActiveRef.current) return;
+                const input = ev.inputBuffer.getChannelData(0);
+                const accum = p2pAudio8kAccumRef.current;
+                for (let i = 0; i < input.length; i++) {
+                  const sIn = input[i];
+                  const remaining = step - accPos;
+                  if (remaining > 1.0) {
+                    accSum += sIn;
+                    accPos += 1.0;
+                  } else {
+                    const outSample = Math.max(-1, Math.min(1, (accSum + sIn * remaining) / step));
+                    accum.push(outSample < 0 ? Math.round(outSample * 0x8000) : Math.round(outSample * 0x7fff));
+                    const leftover = 1.0 - remaining;
+                    accSum = sIn * leftover;
+                    accPos = leftover;
+                  }
+                }
+
+                const plugin = directGroupPluginProxy();
+                const cleanStationId =
+                  (myCallsignRef.current || 'UNIT-P2P')
+                    .trim()
+                    .replace(/\|/g, '-')
+                    .toUpperCase()
+                    .slice(0, 16) || 'UNIT-P2P';
+                const channelTag = `CH${channelRef.current}`;
+
+                while (accum.length >= CHUNK_SAMPLES_8K) {
+                  const chunk = accum.splice(0, CHUNK_SAMPLES_8K);
+                  const chunkInt16 = new Int16Array(CHUNK_SAMPLES_8K);
+                  let sumSq = 0;
+                  for (let k = 0; k < CHUNK_SAMPLES_8K; k++) {
+                    const val = chunk[k];
+                    chunkInt16[k] = val;
+                    const norm = val / 32768;
+                    sumSq += norm * norm;
+                  }
+                  const rms = Math.sqrt(sumSq / CHUNK_SAMPLES_8K);
+                  const rmsPct = Math.min(100, Math.round(Math.sqrt(Math.max(0, rms)) * 180));
+                  p2pLastLvlRef.current = rmsPct;
+                  liveAudioMeterStore.update({
+                    micLevel: Math.max(6, rmsPct),
+                    voxInputLevel: rmsPct,
+                  });
+
+                  const pcmBytes = new Uint8Array(chunkInt16.buffer);
+                  const pcmB64 = bytesToBase64(pcmBytes);
+                  const frameText = `DUALCOMM_AUDIO|${cleanStationId}|${channelTag}|${pcmB64}`;
+                  if (plugin?.sendPacket && frameText.length < MAX_AUDIO_UDP_BYTES) {
+                    p2pTxCountRef.current += 1;
+                    updateP2pAudioDebugDom();
+                    try {
+                      void plugin
+                        .sendPacket({
+                          text: frameText,
+                          stationId: cleanStationId,
+                          channelName: channelTag,
+                        })
+                        .then((res) => {
+                          if (res && typeof res.txCount === 'number' && Number.isFinite(res.txCount)) {
+                            p2pTxCountRef.current = res.txCount;
+                          }
+                          if (res && typeof res.rxCount === 'number' && Number.isFinite(res.rxCount)) {
+                            p2pRxCountRef.current = res.rxCount;
+                          }
+                          updateP2pAudioDebugDom();
+                        })
+                        .catch(() => {});
+                    } catch {
+                      // Ignore UDP send error
+                    }
+                  } else {
+                    updateP2pAudioDebugDom();
+                  }
+                }
+              };
+
+              source.connect(processor);
+              processor.connect(zeroGain);
+              zeroGain.connect(ctx.destination);
+              p2pTxSourceRef.current = source;
+              p2pTxProcessorRef.current = processor;
+              p2pTxZeroGainRef.current = zeroGain;
+              return;
+            }
+          }
+        } catch (err) {
+          p2pTxActiveRef.current = false;
+          setMicPermissionState('denied');
+          setMicErrorNotice(
+            `Izin mikrofon ditolak: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        return;
+      }
+
       try {
         const analyser = await ensureWebAudioVoxGraph();
         const stream = mediaStreamRef.current;
@@ -5590,6 +5744,19 @@ function App() {
     voxVoiceFramesRef.current = 0;
     voiceOnsetStartTimeRef.current = 0;
     p2pAudio8kAccumRef.current = [];
+    p2pTxActiveRef.current = false;
+    try {
+      p2pTxProcessorRef.current?.disconnect();
+      p2pTxSourceRef.current?.disconnect();
+      p2pTxZeroGainRef.current?.disconnect();
+    } catch {
+      // Ignore P2P TX disconnect error
+    }
+    p2pTxProcessorRef.current = null;
+    p2pTxSourceRef.current = null;
+    p2pTxZeroGainRef.current = null;
+    p2pLastLvlRef.current = 0;
+    updateP2pAudioDebugDom();
     setMicLevel(0, true);
 
     if (txWorkletNodeRef.current) {
@@ -8647,6 +8814,14 @@ function App() {
             const isReceivingAudio = Boolean(activeRxStation);
             return (
               <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
+                {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT' && (
+                  <div
+                    ref={p2pAudioDebugSpanRef}
+                    className="font-telemetry text-[9.5px] font-extrabold tracking-wide text-[#7DD3FC] bg-[#061326]/85 border border-[#38BDF8]/40 rounded-md px-2 py-0.5 shrink-0 select-none"
+                  >
+                    {`TX: ${p2pTxCountRef.current} pkt | RX: ${p2pRxCountRef.current} pkt | LVL: ${p2pLastLvlRef.current}%`}
+                  </div>
+                )}
                 <div className="flex items-center justify-center gap-2.5 sm:gap-4 shrink-0">
                   <PttSoundWaveSideBars
                     side="left"
