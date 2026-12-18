@@ -1708,25 +1708,43 @@ function App() {
     releaseRemotePttLockRef.current(undefined, undefined, true);
   }, []);
 
-  const handleToggleOfflineConnect = useCallback(() => {
-    if (directGroupState.active) {
-      handleLeaveDirectGroup();
-      return;
+  const handleCreateMasterDirectGroup = useCallback(() => {
+    try {
+      const effectivePass = (
+        (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
+        PASSCODE_HARIAN
+      )
+        .trim()
+        .toUpperCase();
+      setConnectionMode('OFFLINE_HOTSPOT');
+      setOfflineTransportType('WIFI_DIRECT');
+      setDirectGroupActionMode('MASTER');
+      directGroupActionModeRef.current = 'MASTER';
+      attachDirectGroupWithCallbacks();
+      void directGroupManager.createMasterGroup(channelRef.current, effectivePass);
+    } catch (err) {
+      alert('Error: ' + (err instanceof Error ? err.message : String(err)));
     }
-    const effectivePass = (
-      (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
-      PASSCODE_HARIAN
-    )
-      .trim()
-      .toUpperCase();
-    setConnectionMode('OFFLINE_HOTSPOT');
-    setOfflineTransportType('WIFI_DIRECT');
-    setDirectGroupActionMode('CLIENT');
-    directGroupActionModeRef.current = 'CLIENT';
-    attachDirectGroupWithCallbacks();
-    void directGroupManager.autoConnectOffline(channelRef.current, effectivePass);
-    setActiveBottomModal(null);
-  }, [passcodeInput, attachDirectGroupWithCallbacks, directGroupState.active, handleLeaveDirectGroup]);
+  }, [passcodeInput, attachDirectGroupWithCallbacks]);
+
+  const handleJoinClientDirectGroup = useCallback(() => {
+    try {
+      const effectivePass = (
+        (isPasscodeAuthenticatedRef.current ? activePasscodeRef.current : passcodeInput) ||
+        PASSCODE_HARIAN
+      )
+        .trim()
+        .toUpperCase();
+      setConnectionMode('OFFLINE_HOTSPOT');
+      setOfflineTransportType('WIFI_DIRECT');
+      setDirectGroupActionMode('CLIENT');
+      directGroupActionModeRef.current = 'CLIENT';
+      attachDirectGroupWithCallbacks();
+      void directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
+    } catch (err) {
+      alert('Error: ' + (err instanceof Error ? err.message : String(err)));
+    }
+  }, [passcodeInput, attachDirectGroupWithCallbacks]);
 
   const handleToggleHotspotLanConnect = useCallback(() => {
     const snap = directGroupManager.getSnapshot();
@@ -3812,7 +3830,11 @@ function App() {
       directGroupManager.updateSessionCredentials(channelRef.current, effectivePass, myCallsign);
 
       if (!directGroupManager.getSnapshot().active && directGroupActionModeRef.current) {
-        void directGroupManager.autoConnectOffline(channelRef.current, effectivePass);
+        if (directGroupActionModeRef.current === 'MASTER') {
+          void directGroupManager.createMasterGroup(channelRef.current, effectivePass);
+        } else {
+          void directGroupManager.joinMasterGroup(channelRef.current, effectivePass);
+        }
       }
 
       const handleDirectBeforeUnload = () => {
@@ -6771,8 +6793,8 @@ function App() {
   const isP2pClientConnected =
     isWifiDirectMode &&
     ((effectiveDirectConnected && effectiveDirectRole === 'CLIENT') ||
-      p2pStatus.statusMessage.toUpperCase().includes('CLIENT') ||
-      directGroupState.statusMessage.toUpperCase().includes('CLIENT'));
+      (p2pStatus.isConnected && p2pStatus.role === 'CLIENT') ||
+      (directGroupState.isConnected && directGroupState.role === 'CLIENT'));
   const hudPeers: TacticalMember[] = (() => {
     if (!isWifiDirectMode && !isHotspotLanMode) return activeChannelPeers;
     const merged: TacticalMember[] = [...activeChannelPeers];
@@ -7646,8 +7668,11 @@ function App() {
         directGroupState={directGroupState}
         directGroupActionMode={directGroupActionMode}
         directGroupQrDataUrl={directGroupQrDataUrl}
-        onToggleOfflineConnect={() => {
-          void handleToggleOfflineConnect();
+        onCreateMasterDirectGroup={() => {
+          handleCreateMasterDirectGroup();
+        }}
+        onJoinClientDirectGroup={() => {
+          handleJoinClientDirectGroup();
         }}
         onToggleHotspotLanConnect={() => {
           void handleToggleHotspotLanConnect();
@@ -9081,18 +9106,33 @@ function App() {
                         </span>
                       </div>
 
-                      <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          onClick={handleToggleOfflineConnect}
-                          className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
-                            directGroupState.active
-                              ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
-                              : 'cyan-btn-glow text-[#02182b]'
+                          onClick={handleCreateMasterDirectGroup}
+                          aria-pressed={directGroupState.active && directGroupActionMode === 'MASTER'}
+                          className={`py-3 px-2.5 rounded-xl font-tactical font-bold text-[11px] leading-tight flex flex-col items-center justify-center gap-1 cursor-pointer shadow-lg transition-all border ${
+                            directGroupState.active && directGroupActionMode === 'MASTER'
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-300'
+                              : 'cyan-btn-glow text-[#02182b] border-[#00E5FF]'
                           }`}
                         >
-                          <Wifi className="w-4 h-4" />
-                          <span>{directGroupState.active ? 'PUTUSKAN OFFLINE' : 'HUBUNGKAN OFFLINE'}</span>
+                          <Crown className="w-4 h-4 shrink-0" />
+                          <span className="text-center">BUAT GRUP (HP-1 INDUK)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleJoinClientDirectGroup}
+                          aria-pressed={directGroupState.active && directGroupActionMode === 'CLIENT'}
+                          className={`py-3 px-2.5 rounded-xl font-tactical font-bold text-[11px] leading-tight flex flex-col items-center justify-center gap-1 cursor-pointer shadow-lg transition-all border ${
+                            directGroupState.active && directGroupActionMode === 'CLIENT'
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-300'
+                              : 'bg-[#102d5c] hover:bg-[#163b75] text-white border-[#00E5FF]/80'
+                          }`}
+                        >
+                          <Users className="w-4 h-4 shrink-0 text-[#00E5FF]" />
+                          <span className="text-center">GABUNG GRUP (HP-2..8 CLIENT)</span>
                         </button>
                       </div>
 

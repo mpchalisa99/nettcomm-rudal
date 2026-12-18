@@ -430,6 +430,10 @@ class DirectGroupManager {
       }
     } else if (nativeRole === 'CLIENT') {
       this.role = 'CLIENT';
+    } else if (nativeRole === 'MASTER_PENDING') {
+      this.role = 'MASTER';
+      this.isConnecting = true;
+      this.isConnected = false;
     } else if (nativeRole === 'SCANNING' || nativeRole === 'IDLE') {
       this.role = 'IDLE';
     }
@@ -550,21 +554,22 @@ class DirectGroupManager {
   async createMasterGroup(channel: number, passcode: string): Promise<void> {
     if (!this.callbacks) return;
     this.resetTransport();
-    this.sessionGen += 1;
+    const myGen = ++this.sessionGen;
     this.clearErrorAlertSilent();
     this.isActive = true;
     this.transportMode = 'WIFI_DIRECT';
     this.role = 'MASTER';
-    this.isConnecting = false;
-    this.isConnected = true;
+    this.isConnecting = true;
+    this.isConnected = false;
     this.cachedChannel = channel;
     this.cachedPasscode = (passcode || PASSCODE_HARIAN).trim().toUpperCase();
     this.groupOwnerIp = DIRECT_GROUP_GO_IP;
+    this.localIp = '';
     this.masterId = this.callbacks.myId;
     this.masterCallsign = this.callbacks.myCallsign;
     this.peersById.clear();
     this.seenAudioSeqBySender.clear();
-    this.statusMessage = `MASTER P2P aktif (${DIRECT_GROUP_GO_IP}:${DIRECT_GROUP_PORT})`;
+    this.statusMessage = 'MEMBENTUK GRUP (HP-1 INDUK)...';
     this.setupTransportLoops();
     this.emitState();
 
@@ -585,11 +590,24 @@ class DirectGroupManager {
           passcode: this.cachedPasscode,
           stationId: this.callbacks.myCallsign,
         });
-        this.applyNativeState(res);
+        if (myGen !== this.sessionGen || !this.isActive) return;
+        if (res && res.success === false && typeof res.message === 'string') {
+          this.abortWithNativeError(res.message);
+          return;
+        }
+        this.applyNativeState(res || {});
       } catch (err) {
+        if (myGen !== this.sessionGen || !this.isActive) return;
         this.abortWithNativeError(extractNativeErrorMessage(err));
         return;
       }
+    } else {
+      this.role = 'MASTER';
+      this.localIp = DIRECT_GROUP_GO_IP;
+      this.isConnected = true;
+      this.isConnecting = false;
+      this.statusMessage = `TERHUBUNG • MENUNGGU REKAN...`;
+      this.emitState();
     }
 
     this.sendPresencePacket();

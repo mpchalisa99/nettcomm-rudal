@@ -33,7 +33,8 @@ interface TacticalAuthScreenProps {
   directGroupState: DirectGroupStateSnapshot;
   directGroupActionMode: 'MASTER' | 'CLIENT' | null;
   directGroupQrDataUrl: string;
-  onToggleOfflineConnect: () => void;
+  onCreateMasterDirectGroup: () => void;
+  onJoinClientDirectGroup: () => void;
   onToggleHotspotLanConnect: () => void;
   onLeaveDirectGroup: () => void;
   setupRole?: NetworkRole;
@@ -73,7 +74,8 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
   directGroupState,
   directGroupActionMode,
   directGroupQrDataUrl,
-  onToggleOfflineConnect,
+  onCreateMasterDirectGroup,
+  onJoinClientDirectGroup,
   onToggleHotspotLanConnect,
   onLeaveDirectGroup,
   isPasscodeAuthenticated,
@@ -270,18 +272,33 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   </div>
                 </div>
 
-                <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={onToggleOfflineConnect}
-                    className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
-                      directGroupState.active
-                        ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
-                        : 'cyan-btn-glow text-[#02182b]'
+                    onClick={onCreateMasterDirectGroup}
+                    aria-pressed={directGroupState.active && directGroupActionMode === 'MASTER'}
+                    className={`py-3 px-2.5 rounded-xl font-tactical font-bold text-[11px] leading-tight flex flex-col items-center justify-center gap-1 cursor-pointer shadow-lg transition-all border ${
+                      directGroupState.active && directGroupActionMode === 'MASTER'
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-300'
+                        : 'cyan-btn-glow text-[#02182b] border-[#00E5FF]'
                     }`}
                   >
-                    <Wifi className="w-4 h-4" />
-                    <span>{directGroupState.active ? 'PUTUSKAN OFFLINE' : 'HUBUNGKAN OFFLINE'}</span>
+                    <Crown className="w-4 h-4 shrink-0" />
+                    <span className="text-center">BUAT GRUP (HP-1 INDUK)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onJoinClientDirectGroup}
+                    aria-pressed={directGroupState.active && directGroupActionMode === 'CLIENT'}
+                    className={`py-3 px-2.5 rounded-xl font-tactical font-bold text-[11px] leading-tight flex flex-col items-center justify-center gap-1 cursor-pointer shadow-lg transition-all border ${
+                      directGroupState.active && directGroupActionMode === 'CLIENT'
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-300'
+                        : 'bg-[#102d5c] hover:bg-[#163b75] text-white border-[#00E5FF]/80'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 shrink-0 text-[#00E5FF]" />
+                    <span className="text-center">GABUNG GRUP (HP-2..8 CLIENT)</span>
                   </button>
                 </div>
 
@@ -344,7 +361,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                         CH {String(channel).padStart(2, '0')} • SANDI: {displayPasscode}
                       </div>
                       <div className="text-[10px] text-sky-200/80 leading-tight">
-                        Perangkat lain pilih Wi-Fi Direct lalu tekan HUBUNGKAN OFFLINE.
+                        Perangkat lain pilih Wi-Fi Direct lalu tekan GABUNG GRUP (HP-2..8 CLIENT).
                       </div>
                     </div>
                   </div>
