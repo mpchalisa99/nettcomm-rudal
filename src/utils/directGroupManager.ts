@@ -191,6 +191,11 @@ interface NativeDirectGroupPlugin {
     stationId?: string;
     channelName?: string;
   }) => Promise<{ ok?: boolean; success?: boolean; port?: number; targetIp?: string; txCount?: number; rxCount?: number }>;
+  startNativeTx?: (options: {
+    stationId: string;
+    channel: string;
+  }) => Promise<{ success?: boolean; active?: boolean; txCount?: number; rxCount?: number; message?: string }>;
+  stopNativeTx?: () => Promise<{ success?: boolean; active?: boolean; txCount?: number; rxCount?: number }>;
   addListener?: (
     eventName: string,
     listenerFunc: (data: Record<string, unknown>) => void

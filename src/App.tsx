@@ -1343,11 +1343,44 @@ function App() {
   const lastVoiceActiveTimeRef = useRef<number>(0);
   const voxVoiceFramesRef = useRef<number>(0);
 
-  // Top-level synchronous DirectGroup onAudioRx listener for DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm>
-  // Never uses .then() or await on addListener; decodes 8kHz mono Int16 PCM directly into AudioBufferSourceNode with jitter buffer.
+  // Top-level synchronous DirectGroup onTxLevel & onAudioRx listeners for native Java AudioRecord/AudioTrack
+  // Never uses .then() or await on addListener.
   useEffect(() => {
     const plugin = directGroupPluginProxy();
     if (!plugin?.addListener) return;
+
+    const txLevelHandle = plugin.addListener('onTxLevel', (eventData) => {
+      try {
+        const data = (eventData || {}) as Record<string, unknown>;
+        if (typeof data.txCount === 'number' && Number.isFinite(data.txCount)) {
+          p2pTxCountRef.current = data.txCount;
+        }
+        if (typeof data.rxCount === 'number' && Number.isFinite(data.rxCount)) {
+          p2pRxCountRef.current = data.rxCount;
+        }
+        const rmsRaw = typeof data.rms === 'number' && Number.isFinite(data.rms) ? data.rms : 0;
+        const rmsPct = Math.max(0, Math.min(100, Math.round(rmsRaw)));
+        if (p2pTxActiveRef.current || rmsPct > 0) {
+          p2pLastLvlRef.current = rmsPct;
+          liveAudioMeterStore.update({
+            micLevel: rmsPct,
+            voxInputLevel: rmsPct,
+          });
+        } else if (p2pRxSilenceTimerRef.current === null) {
+          p2pLastLvlRef.current = 0;
+          liveAudioMeterStore.update({
+            micLevel: 0,
+            voxInputLevel: 0,
+          }, true);
+        }
+        updateP2pAudioDebugDom();
+        if (typeof data.error === 'string' && data.error.trim().length > 0) {
+          setMicErrorNotice(data.error.trim());
+        }
+      } catch {
+        // Ignore malformed onTxLevel event
+      }
+    });
 
     const audioRxHandle = plugin.addListener('onAudioRx', (eventData) => {
       try {
@@ -1362,6 +1395,49 @@ function App() {
         }
         if (typeof data.rxCount === 'number' && Number.isFinite(data.rxCount)) {
           p2pRxCountRef.current = data.rxCount;
+        }
+
+        // Fast path: audio was already decoded and played natively via Java AudioTrack
+        const isNativePlayed =
+          data.nativePlayed === true ||
+          (data.type === 'DUALCOMM_AUDIO' &&
+            typeof data.pcmBase64 !== 'string' &&
+            typeof data.rms === 'number');
+
+        if (isNativePlayed) {
+          senderStationId = String(data.senderId || data.stationId || '').trim().toUpperCase();
+          senderChannelDigits = String(data.channel || '').replace(/[^0-9]/g, '');
+          if (!senderStationId) return;
+          const selfCs = (myCallsignRef.current || '').trim().toUpperCase();
+          if (selfCs && senderStationId === selfCs) return;
+          if (senderChannelDigits && Number(senderChannelDigits) !== channelRef.current) return;
+
+          if (typeof data.rxCount !== 'number') {
+            p2pRxCountRef.current += 1;
+          }
+          const rxLevel = Math.max(
+            0,
+            Math.min(100, Math.round(typeof data.rms === 'number' && Number.isFinite(data.rms) ? data.rms : 0))
+          );
+          p2pLastLvlRef.current = rxLevel;
+          updateP2pAudioDebugDom();
+
+          setIncomingSpeaker((curr) => (curr === senderStationId ? curr : senderStationId));
+          liveAudioMeterStore.update({ rxLevel });
+
+          if (p2pRxSilenceTimerRef.current !== null) {
+            window.clearTimeout(p2pRxSilenceTimerRef.current);
+          }
+          p2pRxSilenceTimerRef.current = window.setTimeout(() => {
+            p2pRxSilenceTimerRef.current = null;
+            setIncomingSpeaker((curr) => (curr === senderStationId ? null : curr));
+            liveAudioMeterStore.update({ rxLevel: 0 }, true);
+            if (!p2pTxActiveRef.current) {
+              p2pLastLvlRef.current = 0;
+              updateP2pAudioDebugDom();
+            }
+          }, 900);
+          return;
         }
 
         if (data.type === 'DUALCOMM_AUDIO' && typeof data.pcmBase64 === 'string') {
@@ -1509,6 +1585,9 @@ function App() {
       if (p2pRxSilenceTimerRef.current !== null) {
         window.clearTimeout(p2pRxSilenceTimerRef.current);
         p2pRxSilenceTimerRef.current = null;
+      }
+      if (txLevelHandle && typeof txLevelHandle.remove === 'function') {
+        void txLevelHandle.remove().catch(() => {});
       }
       if (audioRxHandle && typeof audioRxHandle.remove === 'function') {
         void audioRxHandle.remove().catch(() => {});
@@ -2426,7 +2505,29 @@ function App() {
     onlineTxLastFlushTsRef.current = 0;
     onlineTxHasSpeechInSegmentRef.current = false;
     p2pAudio8kAccumRef.current = [];
+    const wasNativeP2pTx = p2pTxActiveRef.current;
     p2pTxActiveRef.current = false;
+    if (
+      wasNativeP2pTx ||
+      (connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
+        offlineTransportTypeRef.current === 'WIFI_DIRECT')
+    ) {
+      const plugin = directGroupPluginProxy();
+      if (plugin?.stopNativeTx) {
+        void plugin
+          .stopNativeTx()
+          .then((res) => {
+            if (res && typeof res.txCount === 'number' && Number.isFinite(res.txCount)) {
+              p2pTxCountRef.current = res.txCount;
+            }
+            if (res && typeof res.rxCount === 'number' && Number.isFinite(res.rxCount)) {
+              p2pRxCountRef.current = res.rxCount;
+            }
+            updateP2pAudioDebugDom();
+          })
+          .catch(() => {});
+      }
+    }
     try {
       p2pTxProcessorRef.current?.disconnect();
       p2pTxSourceRef.current?.disconnect();
@@ -5199,155 +5300,59 @@ function App() {
         }
       }
 
-      // Dedicated ultra-reliable Wi-Fi Direct 8kHz mono Int16 PCM TX (256 samples = 512B raw / ~684B Base64 -> <900B UDP packet)
+      // Dedicated native Java AudioRecord TX for Wi-Fi Direct (bypasses Android WebView getUserMedia/AudioContext completely)
       if (
         connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
         offlineTransportTypeRef.current === 'WIFI_DIRECT'
       ) {
-        try {
+        const plugin = directGroupPluginProxy();
+        const cleanStationId =
+          (myCallsignRef.current || 'UNIT-P2P')
+            .trim()
+            .replace(/\|/g, '-')
+            .toUpperCase()
+            .slice(0, 16) || 'UNIT-P2P';
+        const channelTag = `CH${channelRef.current}`;
+
+        if (plugin?.startNativeTx) {
           p2pTxActiveRef.current = true;
           p2pAudio8kAccumRef.current = [];
+          setMicErrorNotice(null);
+          updateP2pAudioDebugDom();
           try {
-            p2pTxProcessorRef.current?.disconnect();
-            p2pTxSourceRef.current?.disconnect();
-            p2pTxZeroGainRef.current?.disconnect();
-          } catch {
-            // Ignore cleanup warning
-          }
-
-          let stream = mediaStreamRef.current;
-          const hasLive = stream?.getAudioTracks().some((t) => t.readyState === 'live');
-          if (!stream || !hasLive) {
-            try {
-              stream = await navigator.mediaDevices.getUserMedia({
-                audio: { echoCancellation: true, noiseSuppression: true },
-              });
-            } catch {
-              stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            }
-            mediaStreamRef.current = stream;
-            setMicPermissionState('granted');
-            setMicErrorNotice(null);
-          }
-
-          if (stream && isTransmittingRef.current && p2pTxActiveRef.current) {
-            stream.getAudioTracks().forEach((t) => {
-              t.enabled = true;
+            const res = await plugin.startNativeTx({
+              stationId: cleanStationId,
+              channel: channelTag,
             });
-            const ctx = getOrCreateCompatibleAudioContext(audioCtxRef.current);
-            if (ctx) {
-              audioCtxRef.current = ctx;
-              if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
-                await ctx.resume().catch(() => {});
-              }
-              const source = ctx.createMediaStreamSource(stream);
-              const processor = ctx.createScriptProcessor(1024, 1, 1);
-              const zeroGain = ctx.createGain();
-              zeroGain.gain.value = 0;
-
-              const inRate = ctx.sampleRate || 48000;
-              const targetRate = 8000;
-              const step = Math.max(1, inRate / targetRate);
-              const CHUNK_SAMPLES_8K = 256;
-              const MAX_AUDIO_UDP_BYTES = 900;
-              let accSum = 0;
-              let accPos = 0;
-
-              processor.onaudioprocess = (ev) => {
-                if (!isTransmittingRef.current || !p2pTxActiveRef.current) return;
-                const input = ev.inputBuffer.getChannelData(0);
-                const accum = p2pAudio8kAccumRef.current;
-                for (let i = 0; i < input.length; i++) {
-                  const sIn = input[i];
-                  const remaining = step - accPos;
-                  if (remaining > 1.0) {
-                    accSum += sIn;
-                    accPos += 1.0;
-                  } else {
-                    const outSample = Math.max(-1, Math.min(1, (accSum + sIn * remaining) / step));
-                    accum.push(outSample < 0 ? Math.round(outSample * 0x8000) : Math.round(outSample * 0x7fff));
-                    const leftover = 1.0 - remaining;
-                    accSum = sIn * leftover;
-                    accPos = leftover;
-                  }
-                }
-
-                const plugin = directGroupPluginProxy();
-                const cleanStationId =
-                  (myCallsignRef.current || 'UNIT-P2P')
-                    .trim()
-                    .replace(/\|/g, '-')
-                    .toUpperCase()
-                    .slice(0, 16) || 'UNIT-P2P';
-                const channelTag = `CH${channelRef.current}`;
-
-                while (accum.length >= CHUNK_SAMPLES_8K) {
-                  const chunk = accum.splice(0, CHUNK_SAMPLES_8K);
-                  const chunkInt16 = new Int16Array(CHUNK_SAMPLES_8K);
-                  let sumSq = 0;
-                  for (let k = 0; k < CHUNK_SAMPLES_8K; k++) {
-                    const val = chunk[k];
-                    chunkInt16[k] = val;
-                    const norm = val / 32768;
-                    sumSq += norm * norm;
-                  }
-                  const rms = Math.sqrt(sumSq / CHUNK_SAMPLES_8K);
-                  const rmsPct = Math.min(100, Math.round(Math.sqrt(Math.max(0, rms)) * 180));
-                  p2pLastLvlRef.current = rmsPct;
-                  liveAudioMeterStore.update({
-                    micLevel: Math.max(6, rmsPct),
-                    voxInputLevel: rmsPct,
-                  });
-
-                  const pcmBytes = new Uint8Array(chunkInt16.buffer);
-                  const pcmB64 = bytesToBase64(pcmBytes);
-                  const frameText = `DUALCOMM_AUDIO|${cleanStationId}|${channelTag}|${pcmB64}`;
-                  if (plugin?.sendPacket && frameText.length < MAX_AUDIO_UDP_BYTES) {
-                    p2pTxCountRef.current += 1;
-                    updateP2pAudioDebugDom();
-                    try {
-                      void plugin
-                        .sendPacket({
-                          text: frameText,
-                          stationId: cleanStationId,
-                          channelName: channelTag,
-                        })
-                        .then((res) => {
-                          if (res && typeof res.txCount === 'number' && Number.isFinite(res.txCount)) {
-                            p2pTxCountRef.current = res.txCount;
-                          }
-                          if (res && typeof res.rxCount === 'number' && Number.isFinite(res.rxCount)) {
-                            p2pRxCountRef.current = res.rxCount;
-                          }
-                          updateP2pAudioDebugDom();
-                        })
-                        .catch(() => {});
-                    } catch {
-                      // Ignore UDP send error
-                    }
-                  } else {
-                    updateP2pAudioDebugDom();
-                  }
-                }
-              };
-
-              source.connect(processor);
-              processor.connect(zeroGain);
-              zeroGain.connect(ctx.destination);
-              p2pTxSourceRef.current = source;
-              p2pTxProcessorRef.current = processor;
-              p2pTxZeroGainRef.current = zeroGain;
-              return;
+            if (res && typeof res.txCount === 'number' && Number.isFinite(res.txCount)) {
+              p2pTxCountRef.current = res.txCount;
             }
+            if (res && typeof res.rxCount === 'number' && Number.isFinite(res.rxCount)) {
+              p2pRxCountRef.current = res.rxCount;
+            }
+            if (res && res.success === false) {
+              p2pTxActiveRef.current = false;
+              setMicPermissionState('denied');
+              setMicErrorNotice(
+                res.message || 'Izin mikrofon (RECORD_AUDIO) diperlukan untuk PTT Wi-Fi Direct.'
+              );
+            } else {
+              setMicPermissionState('granted');
+              if (!isTransmittingRef.current) {
+                p2pTxActiveRef.current = false;
+                void plugin.stopNativeTx?.().catch(() => {});
+              }
+            }
+            updateP2pAudioDebugDom();
+          } catch (err) {
+            p2pTxActiveRef.current = false;
+            setMicPermissionState('denied');
+            setMicErrorNotice(
+              `Gagal memulai mikrofon native: ${err instanceof Error ? err.message : String(err)}`
+            );
           }
-        } catch (err) {
-          p2pTxActiveRef.current = false;
-          setMicPermissionState('denied');
-          setMicErrorNotice(
-            `Izin mikrofon ditolak: ${err instanceof Error ? err.message : String(err)}`
-          );
+          return;
         }
-        return;
       }
 
       try {
@@ -5744,7 +5749,29 @@ function App() {
     voxVoiceFramesRef.current = 0;
     voiceOnsetStartTimeRef.current = 0;
     p2pAudio8kAccumRef.current = [];
+    const wasNativeP2pTx = p2pTxActiveRef.current;
     p2pTxActiveRef.current = false;
+    if (
+      wasNativeP2pTx ||
+      (connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
+        offlineTransportTypeRef.current === 'WIFI_DIRECT')
+    ) {
+      const plugin = directGroupPluginProxy();
+      if (plugin?.stopNativeTx) {
+        void plugin
+          .stopNativeTx()
+          .then((res) => {
+            if (res && typeof res.txCount === 'number' && Number.isFinite(res.txCount)) {
+              p2pTxCountRef.current = res.txCount;
+            }
+            if (res && typeof res.rxCount === 'number' && Number.isFinite(res.rxCount)) {
+              p2pRxCountRef.current = res.rxCount;
+            }
+            updateP2pAudioDebugDom();
+          })
+          .catch(() => {});
+      }
+    }
     try {
       p2pTxProcessorRef.current?.disconnect();
       p2pTxSourceRef.current?.disconnect();

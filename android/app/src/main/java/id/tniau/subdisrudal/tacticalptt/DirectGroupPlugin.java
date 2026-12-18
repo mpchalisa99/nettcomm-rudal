@@ -8,6 +8,12 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.location.LocationManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
 import android.net.DhcpInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WpsInfo;
@@ -20,6 +26,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSArray;
@@ -122,13 +129,20 @@ public class DirectGroupPlugin extends Plugin {
 
     private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
     private final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<>(64);
+    private static final int NATIVE_AUDIO_SAMPLE_RATE = 16000;
+    private static final int NATIVE_AUDIO_FRAME_SAMPLES = 320; // 20ms @ 16kHz mono Int16 = 640B raw (~856B Base64)
     private final AtomicBoolean udpRunning = new AtomicBoolean(false);
+    private final AtomicBoolean nativeTxRunning = new AtomicBoolean(false);
     private final AtomicLong txCount = new AtomicLong(0);
     private final AtomicLong rxCount = new AtomicLong(0);
+    private final Object audioTrackLock = new Object();
     private volatile DatagramSocket udpSocket;
     private Thread rxThread;
     private Thread txThread;
     private Thread beaconThread;
+    private Thread nativeTxThread;
+    private AudioRecord audioRecord;
+    private AudioTrack audioTrack;
     private WifiManager.MulticastLock multicastLock;
 
     private WifiP2pManager wifiP2pManager;
@@ -185,6 +199,8 @@ public class DirectGroupPlugin extends Plugin {
     protected void handleOnDestroy() {
         try {
             cancelPendingScanTimeout();
+            stopNativeTxInternal();
+            releaseNativeAudioTrack();
             stopUdpTransportAsync();
             unregisterP2pReceiver();
         } catch (Exception ignored) {
@@ -883,6 +899,8 @@ public class DirectGroupPlugin extends Plugin {
             knownPeersMap.clear();
             discoveredPeers.clear();
             statusMessage = "Siap Wi-Fi Direct P2P";
+            stopNativeTxInternal();
+            releaseNativeAudioTrack();
             stopUdpTransportAsync();
 
             final WifiP2pManager mgr = wifiP2pManager;
@@ -969,6 +987,331 @@ public class DirectGroupPlugin extends Plugin {
             res.put("txCount", txCount.get());
             res.put("rxCount", rxCount.get());
             call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void startNativeTx(final PluginCall call) {
+        try {
+            String callStation = call.getString("stationId");
+            String callCh = call.getString("channel");
+            if (callCh == null || callCh.trim().isEmpty()) {
+                callCh = call.getString("channelName");
+            }
+            if (callStation != null && !callStation.trim().isEmpty()) {
+                myStationId = sanitizeField(callStation);
+            }
+            if (callCh != null && !callCh.trim().isEmpty()) {
+                targetChannelName = normalizeChannelValue(callCh);
+            }
+
+            Context ctx = getContext();
+            if (ctx != null && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+                if (getActivity() != null) {
+                    ActivityCompat.requestPermissions(
+                        getActivity(),
+                        new String[] { Manifest.permission.RECORD_AUDIO },
+                        9003
+                    );
+                }
+                JSObject err = new JSObject();
+                err.put("success", false);
+                err.put("active", false);
+                err.put("message", "Izin mikrofon (RECORD_AUDIO) belum diberikan.");
+                err.put("txCount", txCount.get());
+                err.put("rxCount", rxCount.get());
+                call.resolve(err);
+                return;
+            }
+
+            if (!udpRunning.get()) {
+                startUdpTransportAsync();
+            }
+            ensureNativeAudioTrack();
+            startNativeTxInternal();
+
+            JSObject res = new JSObject();
+            res.put("success", true);
+            res.put("active", true);
+            res.put("txCount", txCount.get());
+            res.put("rxCount", rxCount.get());
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("active", false);
+            err.put("message", safeExceptionMessage(e, "Gagal memulai AudioRecord."));
+            err.put("txCount", txCount.get());
+            err.put("rxCount", rxCount.get());
+            call.resolve(err);
+        }
+    }
+
+    @PluginMethod
+    public void stopNativeTx(final PluginCall call) {
+        try {
+            stopNativeTxInternal();
+            JSObject res = new JSObject();
+            res.put("success", true);
+            res.put("active", false);
+            res.put("txCount", txCount.get());
+            res.put("rxCount", rxCount.get());
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = new JSObject();
+            res.put("success", true);
+            res.put("active", false);
+            res.put("txCount", txCount.get());
+            res.put("rxCount", rxCount.get());
+            call.resolve(res);
+        }
+    }
+
+    private void ensureNativeAudioTrack() {
+        if (lanModeActive) return;
+        synchronized (audioTrackLock) {
+            try {
+                if (audioTrack != null && audioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
+                    if (audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        audioTrack.play();
+                    }
+                    return;
+                }
+                int minBuf = AudioTrack.getMinBufferSize(
+                    NATIVE_AUDIO_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufferSize = Math.max(minBuf > 0 ? minBuf : 0, NATIVE_AUDIO_FRAME_SAMPLES * 2 * 6);
+                AudioTrack track = null;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    AudioFormat fmt = new AudioFormat.Builder()
+                        .setSampleRate(NATIVE_AUDIO_SAMPLE_RATE)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build();
+                    track = new AudioTrack(attrs, fmt, bufferSize, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+                } else {
+                    track = new AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        NATIVE_AUDIO_SAMPLE_RATE,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSize,
+                        AudioTrack.MODE_STREAM
+                    );
+                }
+                if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                    track.play();
+                    audioTrack = track;
+                } else {
+                    track.release();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void writeNativeAudioTrack(byte[] pcmBytes) {
+        if (pcmBytes == null || pcmBytes.length < 2) return;
+        if (nativeTxRunning.get()) return; // Half-duplex guard against speaker-to-mic feedback
+        synchronized (audioTrackLock) {
+            try {
+                if (audioTrack == null || audioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
+                    ensureNativeAudioTrack();
+                }
+                if (audioTrack != null && audioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
+                    if (audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        audioTrack.play();
+                    }
+                    audioTrack.write(pcmBytes, 0, pcmBytes.length);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void releaseNativeAudioTrack() {
+        synchronized (audioTrackLock) {
+            AudioTrack old = audioTrack;
+            audioTrack = null;
+            if (old != null) {
+                try {
+                    old.pause();
+                    old.flush();
+                    old.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    old.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startNativeTxInternal() {
+        stopNativeTxInternal();
+        nativeTxRunning.set(true);
+
+        nativeTxThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                AudioRecord rec = null;
+                try {
+                    int minBuf = AudioRecord.getMinBufferSize(
+                        NATIVE_AUDIO_SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    );
+                    int bufferSize = Math.max(minBuf > 0 ? minBuf : 0, NATIVE_AUDIO_FRAME_SAMPLES * 2 * 4);
+
+                    int[] sources = new int[] {
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        MediaRecorder.AudioSource.MIC
+                    };
+                    for (int src : sources) {
+                        try {
+                            AudioRecord candidate = new AudioRecord(
+                                src,
+                                NATIVE_AUDIO_SAMPLE_RATE,
+                                AudioFormat.CHANNEL_IN_MONO,
+                                AudioFormat.ENCODING_PCM_16BIT,
+                                bufferSize
+                            );
+                            if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                                rec = candidate;
+                                break;
+                            } else {
+                                candidate.release();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    if (rec == null) {
+                        JSObject errEvt = new JSObject();
+                        errEvt.put("rms", 0);
+                        errEvt.put("txCount", txCount.get());
+                        errEvt.put("rxCount", rxCount.get());
+                        errEvt.put("error", "AudioRecord gagal diinisialisasi.");
+                        notifyListeners("onTxLevel", errEvt);
+                        return;
+                    }
+
+                    audioRecord = rec;
+                    rec.startRecording();
+
+                    short[] shortBuf = new short[NATIVE_AUDIO_FRAME_SAMPLES];
+                    byte[] pcmBytes = new byte[NATIVE_AUDIO_FRAME_SAMPLES * 2];
+                    long lastLevelEmitMs = 0L;
+
+                    while (nativeTxRunning.get()) {
+                        int read = rec.read(shortBuf, 0, NATIVE_AUDIO_FRAME_SAMPLES);
+                        if (read <= 0) {
+                            continue;
+                        }
+
+                        double sumSq = 0.0;
+                        byte[] frameBytes = (read == NATIVE_AUDIO_FRAME_SAMPLES) ? pcmBytes : new byte[read * 2];
+                        for (int i = 0; i < read; i++) {
+                            short s = shortBuf[i];
+                            frameBytes[i * 2] = (byte) (s & 0xFF);
+                            frameBytes[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
+                            double norm = s / 32768.0;
+                            sumSq += norm * norm;
+                        }
+
+                        double rmsRaw = Math.sqrt(sumSq / read);
+                        int rmsPct = Math.min(100, (int) Math.round(Math.sqrt(Math.max(0.0, rmsRaw)) * 180.0));
+
+                        String b64 = Base64.encodeToString(frameBytes, Base64.NO_WRAP);
+                        String pktStr = "DUALCOMM_AUDIO|"
+                            + sanitizeField(myStationId)
+                            + "|"
+                            + normalizeChannelValue(targetChannelName)
+                            + "|"
+                            + rmsPct
+                            + "|"
+                            + b64;
+                        byte[] payloadBytes = pktStr.getBytes(StandardCharsets.UTF_8);
+
+                        DatagramSocket sock = udpSocket;
+                        if (sock != null && !sock.isClosed() && payloadBytes.length <= MAX_AUDIO_UDP_MTU_BYTES) {
+                            refreshSelfIps(false);
+                            boolean isHostRole = !lanModeActive && (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
+                            if (isHostRole) {
+                                relayToKnownClients(sock, payloadBytes, null);
+                            } else {
+                                sendUnicastToHost(sock, payloadBytes);
+                            }
+                            txCount.incrementAndGet();
+                        }
+
+                        long now = System.currentTimeMillis();
+                        if (now - lastLevelEmitMs >= 100L) {
+                            lastLevelEmitMs = now;
+                            JSObject lvlEvt = new JSObject();
+                            lvlEvt.put("rms", rmsPct);
+                            lvlEvt.put("txCount", txCount.get());
+                            lvlEvt.put("rxCount", rxCount.get());
+                            notifyListeners("onTxLevel", lvlEvt);
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    nativeTxRunning.set(false);
+                    if (rec != null) {
+                        try {
+                            rec.stop();
+                        } catch (Exception ignored) {
+                        }
+                        try {
+                            rec.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    audioRecord = null;
+                    JSObject endEvt = new JSObject();
+                    endEvt.put("rms", 0);
+                    endEvt.put("txCount", txCount.get());
+                    endEvt.put("rxCount", rxCount.get());
+                    notifyListeners("onTxLevel", endEvt);
+                }
+            }
+        }, "Direct-Native-TX");
+        nativeTxThread.setDaemon(true);
+        nativeTxThread.start();
+    }
+
+    private void stopNativeTxInternal() {
+        nativeTxRunning.set(false);
+        Thread t = nativeTxThread;
+        nativeTxThread = null;
+        if (t != null && t.isAlive()) {
+            t.interrupt();
+            try {
+                t.join(250L);
+            } catch (Exception ignored) {
+            }
+        }
+        AudioRecord rec = audioRecord;
+        audioRecord = null;
+        if (rec != null) {
+            try {
+                rec.stop();
+            } catch (Exception ignored) {
+            }
+            try {
+                rec.release();
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -1408,6 +1751,9 @@ public class DirectGroupPlugin extends Plugin {
                 rxThread.start();
 
                 startBeaconLoop();
+                if (!lanModeActive) {
+                    ensureNativeAudioTrack();
+                }
             } catch (Exception ignored) {
                 stopUdpTransportSync();
             }
@@ -2173,27 +2519,38 @@ public class DirectGroupPlugin extends Plugin {
                     }
                 }
 
-                // 3. Explicit DUALCOMM_AUDIO|<stationId>|<channel>|<base64Pcm> handling (never drop valid packets)
-                boolean isDirectPcmAudio = false;
-                String directAudioText = null;
-                String directAudioStationId = null;
-                String directAudioChannel = null;
-                String directAudioPcmB64 = null;
+                // 3. Explicit DUALCOMM_AUDIO|<stationId>|<channel>|<rms>|<base64Pcm> (and 4-part fallback)
+                // Immediately relays raw bytes on HOST and plays decoded PCM directly via native AudioTrack
                 if (looksLikeDualcommControl) {
                     String audioCheckStr = new String(payload, StandardCharsets.UTF_8);
                     if (audioCheckStr.startsWith("DUALCOMM_AUDIO|")) {
                         if (len > MAX_AUDIO_UDP_MTU_BYTES) {
                             continue;
                         }
-                        String[] aParts = audioCheckStr.split("\\|", 4);
-                        if (aParts.length < 4 || aParts[3].trim().isEmpty()) {
-                            continue;
+                        String[] aParts = audioCheckStr.split("\\|", 5);
+                        String directAudioStationId = "";
+                        String directAudioChannel = "";
+                        int directAudioRms = -1;
+                        String directAudioPcmB64 = "";
+
+                        if (aParts.length >= 5 && !aParts[4].trim().isEmpty()) {
+                            directAudioStationId = sanitizeField(aParts[1]);
+                            directAudioChannel = normalizeChannelValue(aParts[2]);
+                            try {
+                                directAudioRms = Math.max(0, Math.min(100, Integer.parseInt(aParts[3].trim())));
+                            } catch (Exception ignored) {
+                                directAudioRms = -1;
+                            }
+                            directAudioPcmB64 = aParts[4].trim();
+                        } else {
+                            String[] legacyParts = audioCheckStr.split("\\|", 4);
+                            if (legacyParts.length < 4 || legacyParts[3].trim().isEmpty()) {
+                                continue;
+                            }
+                            directAudioStationId = sanitizeField(legacyParts[1]);
+                            directAudioChannel = normalizeChannelValue(legacyParts[2]);
+                            directAudioPcmB64 = legacyParts[3].trim();
                         }
-                        directAudioStationId = sanitizeField(aParts[1]);
-                        directAudioChannel = normalizeChannelValue(aParts[2]);
-                        directAudioPcmB64 = aParts[3].trim();
-                        isDirectPcmAudio = true;
-                        directAudioText = audioCheckStr;
 
                         boolean isHostDevice = !lanModeActive && (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
                         if (isHostDevice) {
@@ -2201,20 +2558,45 @@ public class DirectGroupPlugin extends Plugin {
                             relayToKnownClients(sock, payload, clientIp);
                         }
 
-                        long curRxCount = rxCount.incrementAndGet();
-                        JSObject audioRxObj = new JSObject();
-                        audioRxObj.put("senderId", directAudioStationId);
-                        audioRxObj.put("payload", directAudioText);
-                        audioRxObj.put("type", "DUALCOMM_AUDIO");
-                        audioRxObj.put("text", directAudioText);
-                        audioRxObj.put("stationId", directAudioStationId);
-                        audioRxObj.put("channel", directAudioChannel);
-                        audioRxObj.put("pcmBase64", directAudioPcmB64);
-                        audioRxObj.put("sampleRate", 8000);
-                        audioRxObj.put("senderIp", clientIp);
-                        audioRxObj.put("txCount", txCount.get());
-                        audioRxObj.put("rxCount", curRxCount);
-                        notifyListeners("onAudioRx", audioRxObj);
+                        String selfSanitized = sanitizeField(myStationId);
+                        if (!selfSanitized.equals(directAudioStationId)) {
+                            byte[] pcmBytes = null;
+                            try {
+                                pcmBytes = Base64.decode(directAudioPcmB64, Base64.DEFAULT);
+                            } catch (Exception ignored) {
+                            }
+
+                            if (pcmBytes != null && pcmBytes.length >= 2) {
+                                if (directAudioRms < 0) {
+                                    int sampleCount = pcmBytes.length / 2;
+                                    double sumSq = 0.0;
+                                    for (int i = 0; i < sampleCount; i++) {
+                                        int lo = pcmBytes[i * 2] & 0xFF;
+                                        int hi = pcmBytes[i * 2 + 1];
+                                        short s = (short) ((hi << 8) | lo);
+                                        double norm = s / 32768.0;
+                                        sumSq += norm * norm;
+                                    }
+                                    double rmsRaw = Math.sqrt(sumSq / sampleCount);
+                                    directAudioRms = Math.min(100, (int) Math.round(Math.sqrt(Math.max(0.0, rmsRaw)) * 180.0));
+                                }
+
+                                writeNativeAudioTrack(pcmBytes);
+                            }
+
+                            long curRxCount = rxCount.incrementAndGet();
+                            JSObject audioRxObj = new JSObject();
+                            audioRxObj.put("senderId", directAudioStationId);
+                            audioRxObj.put("stationId", directAudioStationId);
+                            audioRxObj.put("channel", directAudioChannel);
+                            audioRxObj.put("rms", Math.max(0, directAudioRms));
+                            audioRxObj.put("nativePlayed", true);
+                            audioRxObj.put("type", "DUALCOMM_AUDIO");
+                            audioRxObj.put("senderIp", clientIp);
+                            audioRxObj.put("txCount", txCount.get());
+                            audioRxObj.put("rxCount", curRxCount);
+                            notifyListeners("onAudioRx", audioRxObj);
+                        }
                         continue;
                     }
                 }
@@ -2229,7 +2611,7 @@ public class DirectGroupPlugin extends Plugin {
                         ? (!activeClients.containsKey(clientIp) || !knownPeersMap.containsKey(clientIp))
                         : (!knownClientIps.containsKey(clientIp) || !knownPeersMap.containsKey(clientIp));
                     if (!lanModeActive) {
-                        registerOrUpdateActiveClient(clientIp, directAudioStationId, directAudioChannel);
+                        registerOrUpdateActiveClient(clientIp, null, null);
                     } else {
                         knownClientIps.put(clientIp, now);
                         if (!knownPeersMap.containsKey(clientIp)) {
