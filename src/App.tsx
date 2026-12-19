@@ -795,20 +795,12 @@ function App() {
   const [isNativeBgServiceActive, setIsNativeBgServiceActive] = useState<boolean>(false);
   const [isConnectingAuthSubmit, setIsConnectingAuthSubmit] = useState<boolean>(false);
   const [capacityWarningNotice, setCapacityWarningNotice] = useState<string | null>(null);
-  const [offlineTransportType, setOfflineTransportType] = useState<OfflineTransportType>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_OFFLINE_TRANSPORT_KEY);
-      if (saved === 'WIFI_DIRECT' || saved === 'HOTSPOT') return saved;
-    } catch {
-      // Ignore storage error
-    }
-    return 'HOTSPOT';
-  });
-  const offlineTransportTypeRef = useRef<OfflineTransportType>(offlineTransportType);
+  const [offlineTransportType, setOfflineTransportType] = useState<OfflineTransportType>(() => 'WIFI_DIRECT');
+  const offlineTransportTypeRef = useRef<OfflineTransportType>('WIFI_DIRECT');
   useEffect(() => {
-    offlineTransportTypeRef.current = offlineTransportType;
+    offlineTransportTypeRef.current = 'WIFI_DIRECT';
     try {
-      localStorage.setItem(STORAGE_OFFLINE_TRANSPORT_KEY, offlineTransportType);
+      localStorage.setItem(STORAGE_OFFLINE_TRANSPORT_KEY, 'WIFI_DIRECT');
     } catch {
       // Ignore storage error
     }
@@ -2507,11 +2499,7 @@ function App() {
     p2pAudio8kAccumRef.current = [];
     const wasNativeP2pTx = p2pTxActiveRef.current;
     p2pTxActiveRef.current = false;
-    if (
-      wasNativeP2pTx ||
-      (connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
-        offlineTransportTypeRef.current === 'WIFI_DIRECT')
-    ) {
+    if (wasNativeP2pTx || connectionModeRef.current === 'OFFLINE_HOTSPOT') {
       const plugin = directGroupPluginProxy();
       if (plugin?.stopNativeTx) {
         void plugin
@@ -4128,14 +4116,14 @@ function App() {
     }
 
     // ------------------------------------------------------------------------
-    // BRANCH A1: MODE OFFLINE DIRECT GROUP (UDP P2P :8765)
+    // BRANCH A: MODE TERPADU "TANPA INTERNET" (OFFLINE TAKTIS - UDP :8765)
     // ------------------------------------------------------------------------
-    if (connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT') {
+    if (connectionMode === 'OFFLINE_HOTSPOT') {
       const rxSilenceTimers = udpRxSilenceTimersRef.current;
 
       setIsHotspotLanHubConnected(true);
       setOfflineSignalingState('CONNECTED');
-      setOfflineSignalingMessage(`WIFI-DIRECT • UDP :${DIRECT_GROUP_PORT}`);
+      setOfflineSignalingMessage(`TANPA INTERNET • UDP :${DIRECT_GROUP_PORT}`);
       setPingMs(12);
       setPingDelta(1);
       ensureRxPlaybackGraph();
@@ -4167,55 +4155,6 @@ function App() {
       return () => {
         isCancelled = true;
         window.removeEventListener('beforeunload', handleDirectBeforeUnload);
-        rxSilenceTimers.forEach((t) => window.clearTimeout(t));
-        rxSilenceTimers.clear();
-        if (popupChatTimerRef.current) {
-          window.clearTimeout(popupChatTimerRef.current);
-          popupChatTimerRef.current = null;
-        }
-        broadcastChannelRef.current?.close();
-        setIsHotspotLanHubConnected(false);
-      };
-    }
-
-    // ------------------------------------------------------------------------
-    // BRANCH A2: MODE WI-FI BERSAMA / HOTSPOT LAN (ZERO-CONFIG UDP :8765 + HOST ECHO)
-    // ------------------------------------------------------------------------
-    if (connectionMode === 'OFFLINE_HOTSPOT') {
-      const rxSilenceTimers = udpRxSilenceTimersRef.current;
-
-      udpMeshService.stop();
-      setIsHotspotLanHubConnected(true);
-      setOfflineSignalingState('CONNECTED');
-      setOfflineSignalingMessage(`WIFI BERSAMA • HOTSPOT/LAN (:${DIRECT_GROUP_PORT})`);
-      setPingMs(12);
-      setPingDelta(1);
-      ensureRxPlaybackGraph();
-      syncRxSpeakerGain();
-
-      attachDirectGroupWithCallbacks();
-      const effectivePass = (
-        activePasscodeRef.current ||
-        PASSCODE_HARIAN
-      )
-        .trim()
-        .toUpperCase();
-      directGroupManager.updateSessionCredentials(channelRef.current, effectivePass, myCallsign);
-
-      const snap = directGroupManager.getSnapshot();
-      if (!hotspotLanDisabledByUserRef.current && (!snap.active || snap.transportMode !== 'HOTSPOT_LAN')) {
-        void directGroupManager.startHotspotLan(channelRef.current, effectivePass);
-      }
-
-      const handleLanBeforeUnload = () => {
-        if (isMinimizedModeRef.current || keepAliveEnabledRef.current) return;
-        void directGroupManager.stopHotspotLan();
-      };
-      window.addEventListener('beforeunload', handleLanBeforeUnload);
-
-      return () => {
-        isCancelled = true;
-        window.removeEventListener('beforeunload', handleLanBeforeUnload);
         rxSilenceTimers.forEach((t) => window.clearTimeout(t));
         rxSilenceTimers.clear();
         if (popupChatTimerRef.current) {
@@ -4647,20 +4586,14 @@ function App() {
   // Peran ditentukan otomatis (Auto-Master Election & Failover / Direct Wi-Fi / Hotspot LAN)
   const isMasterDevice = electionStatus.role === 'MASTER' || role === 'MASTER';
   const permanentRoleLabel =
-    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
+    connectionMode === 'OFFLINE_HOTSPOT'
       ? effectiveDirectConnected && effectiveDirectRole === 'MASTER'
-        ? 'HOST P2P (192.168.49.1)'
+        ? `HOST (${effectiveDirectLocalIp || '192.168.49.1'})`
         : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
-        ? `CLIENT P2P (${effectiveDirectLocalIp || '192.168.49.x'})`
+        ? `CLIENT (${effectiveDirectLocalIp || 'OFFLINE'})`
         : effectiveDirectActive
         ? 'MENCARI REKAN...'
-        : 'WIFI-DIRECT SIAP'
-      : connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT'
-      ? effectiveDirectActive && effectiveDirectRole === 'MASTER'
-        ? `HOTSPOT HOST (${effectiveDirectLocalIp || 'LAN'})`
-        : effectiveDirectActive
-        ? `LAN CLIENT (${effectiveDirectLocalIp || 'LAN'})`
-        : 'WIFI BERSAMA NONAKTIF'
+        : 'TANPA INTERNET SIAP'
       : electionStatus.role === 'PROBING'
       ? 'PROBING...'
       : isMasterDevice
@@ -5300,11 +5233,8 @@ function App() {
         }
       }
 
-      // Dedicated native Java AudioRecord TX for Wi-Fi Direct (bypasses Android WebView getUserMedia/AudioContext completely)
-      if (
-        connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
-        offlineTransportTypeRef.current === 'WIFI_DIRECT'
-      ) {
+      // Dedicated native Java AudioRecord TX for unified TANPA INTERNET mode (bypasses Android WebView getUserMedia/AudioContext completely)
+      if (connectionModeRef.current === 'OFFLINE_HOTSPOT') {
         const plugin = directGroupPluginProxy();
         const cleanStationId =
           (myCallsignRef.current || 'UNIT-P2P')
@@ -5334,7 +5264,7 @@ function App() {
               p2pTxActiveRef.current = false;
               setMicPermissionState('denied');
               setMicErrorNotice(
-                res.message || 'Izin mikrofon (RECORD_AUDIO) diperlukan untuk PTT Wi-Fi Direct.'
+                res.message || 'Izin mikrofon (RECORD_AUDIO) diperlukan untuk PTT Tanpa Internet.'
               );
             } else {
               setMicPermissionState('granted');
@@ -5751,11 +5681,7 @@ function App() {
     p2pAudio8kAccumRef.current = [];
     const wasNativeP2pTx = p2pTxActiveRef.current;
     p2pTxActiveRef.current = false;
-    if (
-      wasNativeP2pTx ||
-      (connectionModeRef.current === 'OFFLINE_HOTSPOT' &&
-        offlineTransportTypeRef.current === 'WIFI_DIRECT')
-    ) {
+    if (wasNativeP2pTx || connectionModeRef.current === 'OFFLINE_HOTSPOT') {
       const plugin = directGroupPluginProxy();
       if (plugin?.stopNativeTx) {
         void plugin
@@ -7203,10 +7129,8 @@ function App() {
   const isHighLatency = pingMs > 150;
   // Filter real peers strictly by currentChannel without closing sockets
   const activeChannelPeers = members.filter((m) => m.channel === channel);
-  const isWifiDirectMode =
-    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT';
-  const isHotspotLanMode =
-    connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT';
+  const isWifiDirectMode = connectionMode === 'OFFLINE_HOTSPOT';
+  const isHotspotLanMode = false;
   const isP2pClientConnected =
     isWifiDirectMode &&
     ((effectiveDirectConnected && effectiveDirectRole === 'CLIENT') ||
@@ -8078,9 +8002,9 @@ function App() {
           setConnectionMode(mode);
           if (passcodeError) setPasscodeError(null);
         }}
-        offlineTransportType={offlineTransportType}
-        onChangeOfflineTransportType={(transport) => {
-          setOfflineTransportType(transport);
+        offlineTransportType="WIFI_DIRECT"
+        onChangeOfflineTransportType={() => {
+          setOfflineTransportType('WIFI_DIRECT');
         }}
         directGroupState={directGroupState}
         directGroupActionMode={directGroupActionMode}
@@ -8430,20 +8354,14 @@ function App() {
                     : 'bg-amber-950/65 border-amber-400/75 text-amber-300'
                 }`}
               >
-                {isWifiDirectMode
+                {connectionMode === 'OFFLINE_HOTSPOT'
                   ? effectiveDirectConnected && effectiveDirectRole === 'MASTER'
-                    ? 'HOST P2P (192.168.49.1)'
+                    ? `HOST (${effectiveDirectLocalIp || '192.168.49.1'})`
                     : effectiveDirectConnected && effectiveDirectRole === 'CLIENT'
-                    ? `CLIENT P2P (${effectiveDirectLocalIp || '192.168.49.x'})`
+                    ? `CLIENT (${effectiveDirectLocalIp || 'OFFLINE'})`
                     : effectiveDirectActive
                     ? 'MENCARI REKAN...'
-                    : 'WIFI-DIRECT SIAP'
-                  : isHotspotLanMode
-                  ? effectiveDirectActive && effectiveDirectRole === 'MASTER'
-                    ? `HOTSPOT HOST (${effectiveDirectLocalIp || 'LAN'})`
-                    : effectiveDirectActive
-                    ? `LAN CLIENT (${effectiveDirectLocalIp || 'LAN'})`
-                    : 'WIFI BERSAMA NONAKTIF'
+                    : 'TANPA INTERNET SIAP'
                   : `NET ROLE: ${
                       electionStatus.role === 'MASTER'
                         ? 'MASTER (AUTO)'
@@ -8456,11 +8374,9 @@ function App() {
                 PEERS: <strong className="text-white">{hudPeers.length}</strong> •{' '}
                 {connectionMode === 'ONLINE_INTERNET'
                   ? 'INTERNET'
-                  : offlineTransportType === 'WIFI_DIRECT'
-                  ? 'WIFI-DIRECT'
-                  : 'WIFI BERSAMA'}{' '}
+                  : 'TANPA INTERNET'}{' '}
                 (
-                {isWifiDirectMode || isHotspotLanMode
+                {connectionMode === 'OFFLINE_HOTSPOT'
                   ? effectiveDirectLocalIp || detectedLanIpRef.current || localIp
                   : detectedLanIpRef.current || localIp}
                 )
@@ -8841,7 +8757,7 @@ function App() {
             const isReceivingAudio = Boolean(activeRxStation);
             return (
               <section className="flex-1 min-h-0 flex flex-col items-center justify-center gap-1 overflow-hidden py-0.5">
-                {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT' && (
+                {connectionMode === 'OFFLINE_HOTSPOT' && (
                   <div
                     ref={p2pAudioDebugSpanRef}
                     className="font-telemetry text-[9.5px] font-extrabold tracking-wide text-[#7DD3FC] bg-[#061326]/85 border border-[#38BDF8]/40 rounded-md px-2 py-0.5 shrink-0 select-none"
@@ -9136,9 +9052,7 @@ function App() {
                   <div className="font-telemetry text-[11px] font-bold text-cyan-200 mt-0.5">
                     {connectionMode === 'ONLINE_INTERNET'
                       ? 'Internet'
-                      : offlineTransportType === 'WIFI_DIRECT'
-                      ? 'Wi-Fi Direct'
-                      : 'Wi-Fi Bersama'}{' '}
+                      : 'Tanpa Internet'}{' '}
                     ({myCallsign}) • {activeChannelPeers.length} anggota aktif
                   </div>
                 </div>
@@ -9479,58 +9393,42 @@ function App() {
               {/* MODAL 1B: CARI HP & CARA TERHUBUNG (1-LANGKAH RAMAH PENGGUNA AWAM) */}
               {activeBottomModal === 'connect' && (
                 <div className="space-y-3.5 text-xs">
-                  <div className="grid grid-cols-3 gap-1.5">
+                  <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => {
                         setConnectionMode('OFFLINE_HOTSPOT');
                         setOfflineTransportType('WIFI_DIRECT');
                       }}
-                      className={`p-2 rounded-xl border-2 text-left cursor-pointer ${
-                        connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT'
+                      className={`p-2.5 rounded-xl border-2 text-left cursor-pointer ${
+                        connectionMode === 'OFFLINE_HOTSPOT'
                           ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
                           : 'bg-[#03192e] border-[#2563EB]/45 text-sky-200'
                       }`}
                     >
-                      <div className="font-extrabold text-[11.5px]">Wi-Fi Direct</div>
-                      <div className="text-[9.5px] text-sky-200/80">Tanpa Hotspot</div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConnectionMode('OFFLINE_HOTSPOT');
-                        setOfflineTransportType('HOTSPOT');
-                      }}
-                      className={`p-2 rounded-xl border-2 text-left cursor-pointer ${
-                        connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT'
-                          ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
-                          : 'bg-[#03192e] border-[#2563EB]/45 text-sky-200'
-                      }`}
-                    >
-                      <div className="font-extrabold text-[11.5px]">Wi-Fi Bersama</div>
-                      <div className="text-[9.5px] text-sky-200/80">Tanpa Internet</div>
+                      <div className="font-extrabold text-[11.5px]">TANPA INTERNET</div>
+                      <div className="text-[9.5px] text-sky-200/80">Offline Taktis</div>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => setConnectionMode('ONLINE_INTERNET')}
-                      className={`p-2 rounded-xl border-2 text-left cursor-pointer ${
+                      className={`p-2.5 rounded-xl border-2 text-left cursor-pointer ${
                         connectionMode === 'ONLINE_INTERNET'
                           ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
                           : 'bg-[#03192e] border-[#2563EB]/45 text-sky-200'
                       }`}
                     >
-                      <div className="font-extrabold text-[11.5px]">Internet</div>
-                      <div className="text-[9.5px] text-sky-200/80">Online</div>
+                      <div className="font-extrabold text-[11.5px]">INTERNET</div>
+                      <div className="text-[9.5px] text-sky-200/80">Online Global</div>
                     </button>
                   </div>
 
-                  {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'WIFI_DIRECT' && (
+                  {connectionMode === 'OFFLINE_HOTSPOT' && (
                     <div className="p-3 rounded-xl bg-[#03192e] border border-[#00E5FF]/60 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-extrabold text-[#00E5FF]">
-                          WI-FI DIRECT P2P (UDP PORT {DIRECT_GROUP_PORT})
+                          TANPA INTERNET • UDP PORT {DIRECT_GROUP_PORT}
                         </span>
                         <span className="font-telemetry text-[10px] font-bold text-sky-200">
                           CH {String(channel).padStart(2, '0')}
@@ -9549,7 +9447,7 @@ function App() {
                           }`}
                         >
                           <Crown className="w-4 h-4 shrink-0" />
-                          <span className="text-center">BUAT GRUP (HP-1 INDUK)</span>
+                          <span className="text-center">BUAT GRUP (HOST / HP-1)</span>
                         </button>
 
                         <button
@@ -9563,7 +9461,7 @@ function App() {
                           }`}
                         >
                           <Users className="w-4 h-4 shrink-0 text-[#00E5FF]" />
-                          <span className="text-center">GABUNG GRUP (HP-2..8 CLIENT)</span>
+                          <span className="text-center">GABUNG GRUP (CLIENT / HP-2+)</span>
                         </button>
                       </div>
 
@@ -9592,10 +9490,10 @@ function App() {
                             </div>
                             <div className="font-telemetry text-[10px] text-sky-200/85 mt-0.5">
                               {directGroupState.isConnected && directGroupState.role === 'MASTER'
-                                ? 'P2P HOST AKTIF (192.168.49.1)'
+                                ? `HOST OFFLINE AKTIF (${directGroupState.localIp || '192.168.49.1'})`
                                 : directGroupState.isConnected && directGroupState.role === 'CLIENT'
-                                ? `P2P CLIENT TERHUBUNG (${directGroupState.localIp || '192.168.49.x'})`
-                                : 'MEMINDAI JARINGAN P2P...'}
+                                ? `CLIENT OFFLINE TERHUBUNG (${directGroupState.localIp || 'OFFLINE'})`
+                                : 'MEMINDAI JARINGAN OFFLINE...'}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -9627,14 +9525,14 @@ function App() {
                             <div className="p-1 rounded-lg bg-white shrink-0">
                               <img
                                 src={directGroupQrDataUrl}
-                                alt="QR Grup Direct"
+                                alt="QR Grup Offline"
                                 className="w-18 h-18 object-contain"
                               />
                             </div>
                           )}
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="font-telemetry text-[10px] font-extrabold text-[#00E5FF]">
-                              GRUP P2P • {directGroupState.groupOwnerIp}:{directGroupState.port}
+                              GRUP OFFLINE • {directGroupState.groupOwnerIp}:{directGroupState.port}
                             </div>
                             <div className="text-[11.5px] font-extrabold text-white">
                               CH {String(channel).padStart(2, '0')} • SANDI:{' '}
@@ -9646,56 +9544,6 @@ function App() {
                           </div>
                         </div>
                       )}
-                    </div>
-                  )}
-
-                  {connectionMode === 'OFFLINE_HOTSPOT' && offlineTransportType === 'HOTSPOT' && (
-                    <div className="p-3 rounded-xl bg-[#03192e] border border-[#00E5FF]/60 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-extrabold text-[#00E5FF]">
-                          WI-FI BERSAMA • HOTSPOT / LAN (PORT {DIRECT_GROUP_PORT})
-                        </span>
-                        <span className="font-telemetry text-[10px] font-bold text-sky-200">
-                          CH {String(channel).padStart(2, '0')}
-                        </span>
-                      </div>
-
-                      <p className="text-sky-100 leading-snug break-words">
-                        Pastikan semua HP tersambung ke Wi-Fi atau Hotspot yang sama tanpa internet. Tidak perlu IP manual atau pilih Host/Client.
-                      </p>
-
-                      <button
-                        type="button"
-                        onClick={handleToggleHotspotLanConnect}
-                        className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
-                          directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                            ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
-                            : 'cyan-btn-glow text-[#02182b]'
-                        }`}
-                      >
-                        <Wifi className="w-4 h-4 shrink-0" />
-                        <span>
-                          {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                            ? 'NONAKTIFKAN'
-                            : 'AKTIFKAN MODE HOTSPOT / LAN'}
-                        </span>
-                      </button>
-
-                      <div className="px-3 py-2.5 rounded-lg bg-[#0d2a56] border border-[#00E5FF] space-y-1">
-                        <div className="flex items-start gap-2 text-xs font-extrabold text-[#00E5FF]">
-                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span className="leading-snug break-words">
-                            {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                              ? hudPeers.length > 0
-                                ? `TERHUBUNG (${hotspotLanTotalDevices} HP) • SIAP TX/RX`
-                                : directGroupState.statusMessage
-                              : 'Mode Hotspot / LAN siap diaktifkan'}
-                          </span>
-                        </div>
-                        <div className="font-telemetry text-[10px] text-sky-200/85 leading-snug break-words">
-                          IP Lokal: {effectiveDirectLocalIp || 'Deteksi otomatis saat aktif'} • Rekan: {hudPeers.length} HP • AES-256-GCM
-                        </div>
-                      </div>
                     </div>
                   )}
 

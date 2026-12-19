@@ -1069,7 +1069,6 @@ public class DirectGroupPlugin extends Plugin {
     }
 
     private void ensureNativeAudioTrack() {
-        if (lanModeActive) return;
         synchronized (audioTrackLock) {
             try {
                 if (audioTrack != null && audioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
@@ -1245,11 +1244,27 @@ public class DirectGroupPlugin extends Plugin {
                         DatagramSocket sock = udpSocket;
                         if (sock != null && !sock.isClosed() && payloadBytes.length <= MAX_AUDIO_UDP_MTU_BYTES) {
                             refreshSelfIps(false);
-                            boolean isHostRole = !lanModeActive && (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
+                            boolean isHostRole = lanModeActive
+                                ? (isLanHotspotHost || isGroupOwner)
+                                : (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
                             if (isHostRole) {
                                 relayToKnownClients(sock, payloadBytes, null);
+                            } else if (lanModeActive) {
+                                relayToKnownClients(sock, payloadBytes, null);
+                                if (!lanGatewayIp.isEmpty() && !cachedSelfIps.contains(lanGatewayIp) && !activeClients.containsKey(lanGatewayIp)) {
+                                    try {
+                                        sock.send(new DatagramPacket(payloadBytes, payloadBytes.length, InetAddress.getByName(lanGatewayIp), DIRECT_GROUP_PORT));
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                                if (activeClients.isEmpty()) {
+                                    sendLanBroadcastAndGateway(sock, payloadBytes);
+                                }
                             } else {
                                 sendUnicastToHost(sock, payloadBytes);
+                                if ((localP2pIp == null || localP2pIp.isEmpty()) && !activeClients.isEmpty()) {
+                                    relayToKnownClients(sock, payloadBytes, null);
+                                }
                             }
                             txCount.incrementAndGet();
                         }
@@ -1751,9 +1766,7 @@ public class DirectGroupPlugin extends Plugin {
                 rxThread.start();
 
                 startBeaconLoop();
-                if (!lanModeActive) {
-                    ensureNativeAudioTrack();
-                }
+                ensureNativeAudioTrack();
             } catch (Exception ignored) {
                 stopUdpTransportSync();
             }
@@ -2038,6 +2051,14 @@ public class DirectGroupPlugin extends Plugin {
         String helloStr = "DUALCOMM_HELLO|" + sanitizeField(myStationId) + "|" + normalizeChannelValue(targetChannelName);
         byte[] payload = helloStr.getBytes(StandardCharsets.UTF_8);
         sendUnicastToHost(sock, payload);
+
+        // If not yet on 192.168.49.x Wi-Fi Direct subnet, also probe local Hotspot/Wi-Fi subnet
+        if (localP2pIp == null || localP2pIp.isEmpty()) {
+            detectLanNetworkInfo();
+            if (!lanLocalIp.isEmpty()) {
+                sendLanBroadcastAndGateway(sock, payload);
+            }
+        }
     }
 
     private void sendLanBroadcastAndGateway(DatagramSocket sock, byte[] payload) {
@@ -2380,6 +2401,7 @@ public class DirectGroupPlugin extends Plugin {
                         long now = System.currentTimeMillis();
                         knownClientIps.put(clientIp, now);
                         knownClientIps.put(peerKeyIp, now);
+                        registerOrUpdateActiveClient(peerKeyIp, stationId, peerCh);
                         knownPeersMap.put(peerKeyIp, new PeerInfo(peerKeyIp, stationId, peerCh.isEmpty() ? normalizeChannelValue(targetChannelName) : peerCh, now));
                         isConnected = true;
                         statusMessage = "TERHUBUNG (" + (knownPeersMap.size() + 1) + " HP) • SIAP TX/RX";
@@ -2398,7 +2420,6 @@ public class DirectGroupPlugin extends Plugin {
 
                     // 1. CLIENT -> HOST: "DUALCOMM_HELLO|<stationId>|<channel>" atau "DUALCOMM_PEER|..."
                     if (str.startsWith("DUALCOMM_HELLO|") || str.startsWith("DUALCOMM_PEER|")) {
-                        if (lanModeActive) continue;
                         String[] parts = str.split("\\|");
                         String fallbackName = "UNIT-" + clientIp.substring(Math.max(0, clientIp.lastIndexOf('.') + 1));
                         String stationId = parts.length >= 2 && !parts[1].trim().isEmpty()
@@ -2552,8 +2573,13 @@ public class DirectGroupPlugin extends Plugin {
                             directAudioPcmB64 = legacyParts[3].trim();
                         }
 
-                        boolean isHostDevice = !lanModeActive && (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
+                        boolean isHostDevice = lanModeActive
+                            ? (isLanHotspotHost || isGroupOwner)
+                            : (isGroupOwner || DEFAULT_GROUP_OWNER_IP.equals(localP2pIp));
                         if (isHostDevice) {
+                            if (!clientIp.isEmpty() && !cachedSelfIps.contains(clientIp)) {
+                                registerOrUpdateActiveClient(clientIp, directAudioStationId, directAudioChannel);
+                            }
                             // Immediately forward the exact raw UDP bytes to EVERY other client IP in activeClients
                             relayToKnownClients(sock, payload, clientIp);
                         }
@@ -2660,12 +2686,14 @@ public class DirectGroupPlugin extends Plugin {
 
     private void relayToKnownClients(DatagramSocket sock, byte[] payload, String excludeIp) {
         long now = System.currentTimeMillis();
-        if (!lanModeActive) {
-            if (activeClients.isEmpty()) return;
+        long ttl = lanModeActive ? LAN_PEER_TTL_MS : CLIENT_IP_TTL_MS;
+        Set<String> sentTargets = new HashSet<>();
+
+        if (!activeClients.isEmpty()) {
             for (Map.Entry<String, ClientInfo> entry : activeClients.entrySet()) {
                 String clientIp = entry.getKey();
                 ClientInfo info = entry.getValue();
-                if (info == null || now - info.lastSeenMillis > CLIENT_IP_TTL_MS) {
+                if (info == null || now - info.lastSeenMillis > ttl) {
                     activeClients.remove(clientIp);
                     knownClientIps.remove(clientIp);
                     knownPeersMap.remove(clientIp);
@@ -2677,33 +2705,31 @@ public class DirectGroupPlugin extends Plugin {
                 if (cachedSelfIps.contains(clientIp)) {
                     continue;
                 }
+                sentTargets.add(clientIp);
                 try {
                     InetAddress target = InetAddress.getByName(clientIp);
                     sock.send(new DatagramPacket(payload, payload.length, target, DIRECT_GROUP_PORT));
                 } catch (Exception ignored) {
                 }
             }
-            return;
         }
 
-        if (knownClientIps.isEmpty()) return;
-        for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
-            String clientIp = entry.getKey();
-            Long seenAt = entry.getValue();
-            if (seenAt == null || now - seenAt > LAN_PEER_TTL_MS) {
-                knownClientIps.remove(clientIp);
-                continue;
-            }
-            if (excludeIp != null && excludeIp.equals(clientIp)) {
-                continue;
-            }
-            if (cachedSelfIps.contains(clientIp)) {
-                continue;
-            }
-            try {
-                InetAddress target = InetAddress.getByName(clientIp);
-                sock.send(new DatagramPacket(payload, payload.length, target, DIRECT_GROUP_PORT));
-            } catch (Exception ignored) {
+        if (lanModeActive && !knownClientIps.isEmpty()) {
+            for (Map.Entry<String, Long> entry : knownClientIps.entrySet()) {
+                String clientIp = entry.getKey();
+                Long seenAt = entry.getValue();
+                if (seenAt == null || now - seenAt > LAN_PEER_TTL_MS) {
+                    knownClientIps.remove(clientIp);
+                    continue;
+                }
+                if (sentTargets.contains(clientIp) || (excludeIp != null && excludeIp.equals(clientIp)) || cachedSelfIps.contains(clientIp)) {
+                    continue;
+                }
+                try {
+                    InetAddress target = InetAddress.getByName(clientIp);
+                    sock.send(new DatagramPacket(payload, payload.length, target, DIRECT_GROUP_PORT));
+                } catch (Exception ignored) {
+                }
             }
         }
     }

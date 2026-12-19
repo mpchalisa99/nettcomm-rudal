@@ -12,7 +12,6 @@ import {
   QrCode,
   Radio,
   ShieldAlert,
-  Smartphone,
   Upload,
   Users,
   Wifi,
@@ -99,24 +98,19 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
 }) => {
   const [showQrBadge, setShowQrBadge] = useState<boolean>(true);
   const isOffline = connectionMode === 'OFFLINE_HOTSPOT';
-  const selectedNetworkKey: 'WIFI_DIRECT' | 'WIFI_BERSAMA' | 'ONLINE' = !isOffline
-    ? 'ONLINE'
-    : offlineTransportType === 'WIFI_DIRECT'
-    ? 'WIFI_DIRECT'
-    : 'WIFI_BERSAMA';
+  const selectedNetworkKey: 'TANPA_INTERNET' | 'ONLINE' = isOffline
+    ? 'TANPA_INTERNET'
+    : 'ONLINE';
 
   const effectivePasscode = isPasscodeAuthenticated ? PASSCODE_HARIAN : passcodeInput;
   const displayPasscode = (effectivePasscode || PASSCODE_HARIAN).trim().toUpperCase();
   const isMasterSelected =
     directGroupState.isConnected && directGroupState.role === 'MASTER';
 
-  const selectNetworkChoice = (choice: 'WIFI_DIRECT' | 'WIFI_BERSAMA' | 'ONLINE') => {
-    if (choice === 'WIFI_DIRECT') {
+  const selectNetworkChoice = (choice: 'TANPA_INTERNET' | 'ONLINE') => {
+    if (choice === 'TANPA_INTERNET') {
       onChangeConnectionMode('OFFLINE_HOTSPOT');
       onChangeOfflineTransportType('WIFI_DIRECT');
-    } else if (choice === 'WIFI_BERSAMA') {
-      onChangeConnectionMode('OFFLINE_HOTSPOT');
-      onChangeOfflineTransportType('HOTSPOT');
     } else {
       onChangeConnectionMode('ONLINE_INTERNET');
     }
@@ -160,19 +154,19 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
         )}
 
         <form onSubmit={onSubmit} className="space-y-3">
-          {/* 1. 3 Pilihan Cara Terhubung */}
+          {/* 1. 2 Pilihan Mode Koneksi */}
           <div className="space-y-2">
             <label className="block text-xs font-bold text-sky-100">
-              1. Pilih Cara Terhubung
+              1. Pilih Mode Koneksi
             </label>
 
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => selectNetworkChoice('WIFI_DIRECT')}
-                aria-pressed={selectedNetworkKey === 'WIFI_DIRECT'}
-                className={`p-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 min-h-[72px] ${
-                  selectedNetworkKey === 'WIFI_DIRECT'
+                onClick={() => selectNetworkChoice('TANPA_INTERNET')}
+                aria-pressed={selectedNetworkKey === 'TANPA_INTERNET'}
+                className={`p-2.5 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 min-h-[72px] ${
+                  selectedNetworkKey === 'TANPA_INTERNET'
                     ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
                     : 'bg-[#071529] border-[#2563EB]/40 text-sky-200 hover:border-[#00E5FF]/60'
                 }`}
@@ -180,39 +174,14 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 <div className="flex items-center justify-between gap-1">
                   <Wifi
                     className={`w-4 h-4 shrink-0 ${
-                      selectedNetworkKey === 'WIFI_DIRECT' ? 'text-[#00E5FF]' : 'text-sky-300/70'
+                      selectedNetworkKey === 'TANPA_INTERNET' ? 'text-[#00E5FF]' : 'text-sky-300/70'
                     }`}
                   />
                 </div>
                 <div>
-                  <div className="text-[11.5px] font-extrabold leading-tight">Wi-Fi Direct</div>
+                  <div className="text-[11.5px] font-extrabold leading-tight">TANPA INTERNET</div>
                   <div className="text-[9.5px] text-sky-200/85 leading-tight mt-0.5">
-                    Zero-Hotspot
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => selectNetworkChoice('WIFI_BERSAMA')}
-                aria-pressed={selectedNetworkKey === 'WIFI_BERSAMA'}
-                className={`p-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 min-h-[72px] ${
-                  selectedNetworkKey === 'WIFI_BERSAMA'
-                    ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
-                    : 'bg-[#071529] border-[#2563EB]/40 text-sky-200 hover:border-[#00E5FF]/60'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <Smartphone
-                    className={`w-4 h-4 shrink-0 ${
-                      selectedNetworkKey === 'WIFI_BERSAMA' ? 'text-[#00E5FF]' : 'text-sky-300/70'
-                    }`}
-                  />
-                </div>
-                <div>
-                  <div className="text-[11.5px] font-extrabold leading-tight">Wi-Fi Bersama</div>
-                  <div className="text-[9.5px] text-sky-200/85 leading-tight mt-0.5">
-                    Tanpa Internet
+                    Offline Taktis
                   </div>
                 </div>
               </button>
@@ -221,7 +190,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                 type="button"
                 onClick={() => selectNetworkChoice('ONLINE')}
                 aria-pressed={selectedNetworkKey === 'ONLINE'}
-                className={`p-2 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 min-h-[72px] ${
+                className={`p-2.5 rounded-xl border-2 text-left cursor-pointer flex flex-col justify-between gap-1 min-h-[72px] ${
                   selectedNetworkKey === 'ONLINE'
                     ? 'bg-[#2563EB]/40 border-[#00E5FF] text-white'
                     : 'bg-[#071529] border-[#2563EB]/40 text-sky-200 hover:border-[#00E5FF]/60'
@@ -235,19 +204,21 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                   />
                 </div>
                 <div>
-                  <div className="text-[11.5px] font-extrabold leading-tight">Internet</div>
-                  <div className="text-[9.5px] text-sky-200/85 leading-tight mt-0.5">Online</div>
+                  <div className="text-[11.5px] font-extrabold leading-tight">INTERNET</div>
+                  <div className="text-[9.5px] text-sky-200/85 leading-tight mt-0.5">
+                    Online Global
+                  </div>
                 </div>
               </button>
             </div>
 
-            {/* Alur Zero-Hotspot Wi-Fi Direct: BUAT GRUP (AUTO MASTER) vs GABUNG GRUP (AUTO CLIENT) */}
-            {selectedNetworkKey === 'WIFI_DIRECT' && (
+            {/* Alur Terpadu TANPA INTERNET (Wi-Fi Direct / Hotspot Lokal, Native Java UDP :8765) */}
+            {selectedNetworkKey === 'TANPA_INTERNET' && (
               <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#00E5FF]">
                     <Radio className="w-3.5 h-3.5 shrink-0" />
-                    <span>GRUP LANGSUNG (TANPA HOTSPOT)</span>
+                    <span>TANPA INTERNET • OFFLINE TAKTIS</span>
                   </div>
                   <div className="flex items-center gap-1 bg-[#0c203d] border border-[#2563EB]/60 rounded-lg px-1 py-0.5">
                     <button
@@ -284,7 +255,7 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                     }`}
                   >
                     <Crown className="w-4 h-4 shrink-0" />
-                    <span className="text-center">BUAT GRUP (HP-1 INDUK)</span>
+                    <span className="text-center">BUAT GRUP (HOST / HP-1)</span>
                   </button>
 
                   <button
@@ -298,11 +269,11 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                     }`}
                   >
                     <Users className="w-4 h-4 shrink-0 text-[#00E5FF]" />
-                    <span className="text-center">GABUNG GRUP (HP-2..8 CLIENT)</span>
+                    <span className="text-center">GABUNG GRUP (CLIENT / HP-2+)</span>
                   </button>
                 </div>
 
-                {/* Peringatan Taktis Hardware/Izin Wi-Fi Direct */}
+                {/* Peringatan Taktis Hardware/Izin Offline */}
                 {directGroupState.errorAlert && (
                   <div className="px-2.5 py-2 rounded-lg bg-red-950/95 border border-red-400 text-red-100 text-[11px] font-bold flex items-center gap-2">
                     <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
@@ -348,58 +319,24 @@ export const TacticalAuthScreen: React.FC<TacticalAuthScreenProps> = ({
                       <div className="p-1 rounded-lg bg-white shrink-0">
                         <img
                           src={directGroupQrDataUrl}
-                          alt="QR Grup Direct"
+                          alt="QR Grup Offline"
                           className="w-16 h-16 object-contain"
                         />
                       </div>
                     )}
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="font-telemetry text-[10px] font-extrabold text-[#00E5FF]">
-                        GRUP HOST P2P • {directGroupState.groupOwnerIp}:{directGroupState.port}
+                        HOST OFFLINE • {directGroupState.groupOwnerIp}:{directGroupState.port}
                       </div>
                       <div className="text-[11px] font-extrabold text-white">
                         CH {String(channel).padStart(2, '0')} • SANDI: {displayPasscode}
                       </div>
                       <div className="text-[10px] text-sky-200/80 leading-tight">
-                        Perangkat lain pilih Wi-Fi Direct lalu tekan GABUNG GRUP (HP-2..8 CLIENT).
+                        Perangkat lain pilih TANPA INTERNET lalu tekan GABUNG GRUP (CLIENT / HP-2+).
                       </div>
                     </div>
                   </div>
                 )}
-              </div>
-            )}
-
-            {selectedNetworkKey === 'WIFI_BERSAMA' && (
-              <div className="p-3 rounded-xl bg-[#071529] border border-[#00E5FF]/60 space-y-2.5">
-                <p className="text-[11.5px] text-sky-100 leading-snug break-words">
-                  Sambungkan semua HP ke Wi-Fi atau Hotspot yang sama tanpa internet, lalu aktifkan di bawah.
-                </p>
-
-                <button
-                  type="button"
-                  onClick={onToggleHotspotLanConnect}
-                  className={`w-full py-3.5 px-4 rounded-xl font-tactical font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-all ${
-                    directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                      ? 'bg-red-600 hover:bg-red-500 text-white border border-red-400'
-                      : 'cyan-btn-glow text-[#02182b]'
-                  }`}
-                >
-                  <Wifi className="w-4 h-4 shrink-0" />
-                  <span>
-                    {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                      ? 'NONAKTIFKAN'
-                      : 'AKTIFKAN MODE HOTSPOT / LAN'}
-                  </span>
-                </button>
-
-                <div className="px-2.5 py-2 rounded-lg bg-[#0d2a56] border border-[#00E5FF]/70 flex items-start gap-2 text-[11px]">
-                  <CheckCircle2 className="w-4 h-4 text-[#00E5FF] shrink-0 mt-0.5" />
-                  <span className="text-white font-bold leading-snug break-words">
-                    {directGroupState.active && directGroupState.transportMode === 'HOTSPOT_LAN'
-                      ? directGroupState.statusMessage
-                      : 'Siap Wi-Fi Bersama / Hotspot LAN (AES-256-GCM)'}
-                  </span>
-                </div>
               </div>
             )}
 
